@@ -1,0 +1,397 @@
+"""HTML report generation from hmmmph annotation results."""
+
+from __future__ import annotations
+
+import base64
+import io
+from collections import defaultdict
+from datetime import date as _date
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+from jinja2 import Template
+from matplotlib.font_manager import FontProperties
+from matplotlib.patheffects import AbstractPathEffect
+from matplotlib.textpath import TextPath
+from matplotlib.transforms import Affine2D
+
+from hmmmph.io import load_motifs
+
+# ── DNA alphabet ──────────────────────────────────────────────────────────────
+
+_ALPHABET = "ACGT"
+_COLORS = {"A": "#109648", "C": "#255C99", "G": "#F7B32B", "T": "#D62839"}
+_FONT = FontProperties(weight="bold")
+
+# ── Logo rendering (adapted from FiNeMo) ─────────────────────────────────────
+
+
+class _LogoGlyph(AbstractPathEffect):
+    """Path effect that renders a letter as a unit-height, width-normalised glyph."""
+
+    def __init__(self, glyph, ref_glyph="E", font_props=None, offset=(0.0, 0.0), **kwargs):
+        super().__init__(offset)
+        path_orig = TextPath((0, 0), glyph, size=1, prop=font_props)
+        dims = path_orig.get_extents()
+        ref_dims = TextPath((0, 0), ref_glyph, size=1, prop=font_props).get_extents()
+        h_scale = 1 / dims.height
+        ref_width = max(dims.width, ref_dims.width)
+        w_scale = 1 / ref_width
+        w_shift = (1 - dims.width / ref_width) / 2
+        stretch = (
+            Affine2D()
+            .translate(tx=-dims.x0, ty=-dims.y0)
+            .scale(sx=w_scale, sy=h_scale)
+            .translate(tx=w_shift, ty=0)
+        )
+        self.path = stretch.transform_path(path_orig)
+        self._gc = kwargs
+
+    def draw_path(self, renderer, gc, tpath, affine, rgbFace):
+        return renderer.draw_path(gc, self.path, affine, rgbFace)
+
+
+def _render_logo(ax, heights: np.ndarray) -> None:
+    """Draw a (4, L) CWM as a stacked sequence logo on *ax*."""
+    pos = np.clip(heights, 0, None)
+    neg = np.clip(heights, None, 0)
+    pos_ord = np.argsort(pos, axis=0)
+    neg_ord = np.argsort(neg, axis=0)[::-1, :]
+    pos_cum = np.take_along_axis(
+        np.cumsum(np.take_along_axis(pos, pos_ord, axis=0), axis=0),
+        np.argsort(pos_ord, axis=0),
+        axis=0,
+    )
+    neg_cum = np.take_along_axis(
+        np.cumsum(np.take_along_axis(neg, neg_ord, axis=0), axis=0),
+        np.argsort(neg_ord, axis=0),
+        axis=0,
+    )
+    bottoms = pos_cum + neg_cum - heights
+    x = np.arange(heights.shape[1])
+    for glyph, height, bottom in zip(_ALPHABET, heights, bottoms):
+        ax.bar(
+            x,
+            height,
+            0.95,
+            bottom=bottom,
+            path_effects=[_LogoGlyph(glyph, font_props=_FONT)],
+            color=_COLORS[glyph],
+        )
+    ax.axhline(zorder=-1, linewidth=0.5, color="black")
+    ax.margins(x=0, y=0)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+
+def _trim_cwm(cwm: np.ndarray, trim_frac: float = 0.08) -> np.ndarray:
+    """Trim columns at each end where total |contribution| < trim_frac * peak."""
+    col_mag = np.abs(cwm).sum(axis=0)
+    threshold = trim_frac * col_mag.max() if col_mag.max() > 0 else 0.0
+    above = np.where(col_mag > threshold)[0]
+    if len(above) == 0:
+        return cwm
+    return cwm[:, above[0] : above[-1] + 1]
+
+
+# ── Figure → base64 PNG ───────────────────────────────────────────────────────
+
+
+def _fig_to_b64(fig) -> str:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=100, bbox_inches="tight")
+    plt.close(fig)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+# ── Individual plot builders ──────────────────────────────────────────────────
+
+
+def _logo_b64(cwm: np.ndarray, height_inches: float = 1.5) -> str:
+    cwm_trimmed = _trim_cwm(cwm)
+    L = cwm_trimmed.shape[1]
+    fig, ax = plt.subplots(figsize=(max(L * 0.35, 2), height_inches))
+    _render_logo(ax, cwm_trimmed)
+    fig.tight_layout(pad=0.2)
+    return _fig_to_b64(fig)
+
+
+def _alpha_hist_b64(alphas: np.ndarray) -> str:
+    fig, ax = plt.subplots(figsize=(4, 2.2))
+    if len(alphas) > 0:
+        ax.hist(
+            alphas,
+            bins=min(50, max(5, len(alphas) // 5)),
+            color="#4C8BB5",
+            edgecolor="white",
+            linewidth=0.5,
+        )
+    ax.set_xlabel("α", fontsize=9)
+    ax.set_ylabel("Count", fontsize=9)
+    ax.tick_params(labelsize=8)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    fig.tight_layout(pad=0.4)
+    return _fig_to_b64(fig)
+
+
+def _cooccurrence_b64(matrix: np.ndarray, names: list[str]) -> str:
+    n = len(names)
+    diag = np.diag(matrix).astype(float)
+    diag[diag == 0] = 1.0
+    norm = matrix / np.sqrt(diag[:, None] * diag[None, :])
+    short = [_abbrev(name) for name in names]
+    size = max(4.0, n * 0.45)
+    fig, ax = plt.subplots(figsize=(size, size), layout="constrained")
+    cax = ax.imshow(norm, vmin=0, vmax=1, cmap="Blues", aspect="equal")
+    ax.set_xticks(range(n))
+    ax.set_xticklabels(short, rotation=90, fontsize=max(5, 9 - n // 5))
+    ax.set_yticks(range(n))
+    ax.set_yticklabels(short, fontsize=max(5, 9 - n // 5))
+    fig.colorbar(cax, ax=ax, shrink=0.6, label="Normalised co-occurrence")
+    return _fig_to_b64(fig)
+
+
+def _abbrev(name: str) -> str:
+    """pos_pattern_0 → +/0, neg_pattern_1 → -/1."""
+    try:
+        parts = name.rsplit("_", 1)
+        num = parts[-1]
+        sign = "+" if "pos" in parts[0] else "-"
+        return f"{sign}/{num}"
+    except (ValueError, IndexError):
+        return name
+
+
+# ── HTML template ─────────────────────────────────────────────────────────────
+
+_TEMPLATE = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>hmmmph Report</title>
+<style>
+* { box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+       max-width: 1200px; margin: 0 auto; padding: 24px; color: #222; }
+h1 { border-bottom: 2px solid #333; padding-bottom: 0.3em; margin-bottom: 0.2em; }
+h2 { color: #333; margin-top: 2.2em; border-bottom: 1px solid #ddd; padding-bottom: 0.2em; }
+h3 { color: #555; font-size: 0.9em; margin: 0.8em 0 0.3em; font-weight: 600; }
+.meta { color: #888; font-size: 0.88em; margin-bottom: 2em; }
+.cards { display: flex; gap: 1em; flex-wrap: wrap; margin: 1em 0 2em; }
+.card { background: #f6f6f6; border-radius: 6px; padding: 1em 1.6em; min-width: 170px; }
+.card .val { font-size: 2em; font-weight: 700; color: #222; }
+.card .lbl { font-size: 0.82em; color: #888; margin-top: 0.2em; }
+table { border-collapse: collapse; width: 100%; font-size: 0.88em; margin-top: 0.5em; }
+th { background: #f0f0f0; text-align: left; padding: 8px 10px;
+     font-weight: 600; border-bottom: 2px solid #ccc; white-space: nowrap; }
+td { padding: 6px 10px; border-bottom: 1px solid #eee; vertical-align: middle; }
+tr:hover td { background: #fafafa; }
+img.thumb { height: 38px; display: block; }
+img.logo { max-width: 100%; display: block; margin: 0.4em 0; }
+img.hist { max-width: 380px; display: block; }
+img.heatmap { max-width: 580px; display: block; margin: 1em 0; }
+.motif-section { margin: 2em 0; padding-top: 1.6em; }
+.motif-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 2em; margin-top: 0.8em; }
+@media (max-width: 700px) { .motif-grid { grid-template-columns: 1fr; } }
+code { background: #f0f0f0; padding: 1px 5px; border-radius: 3px; font-size: 0.9em; }
+</style>
+</head>
+<body>
+
+<h1>hmmmph Annotation Report</h1>
+<p class="meta">
+  Generated {{ date }}
+  &nbsp;|&nbsp; {{ n_motifs }} motifs
+  &nbsp;|&nbsp; {{ n_seqs_total }} sequences
+</p>
+
+<h2>Overview</h2>
+<div class="cards">
+  <div class="card">
+    <div class="val">{{ total_annotations }}</div>
+    <div class="lbl">Total annotations</div>
+  </div>
+  <div class="card">
+    <div class="val">{{ n_seqs_annotated }}</div>
+    <div class="lbl">Sequences with ≥1 hit</div>
+  </div>
+  <div class="card">
+    <div class="val">{{ "%.2f"|format(annotations_per_seq) }}</div>
+    <div class="lbl">Annotations / sequence</div>
+  </div>
+</div>
+
+<h2>Motif Summary</h2>
+<table>
+<thead><tr>
+  <th>Motif</th>
+  <th>CWM logo</th>
+  <th>Hits</th>
+  <th>Seqs with hit</th>
+  <th>Mean α</th>
+  <th>Median α</th>
+</tr></thead>
+<tbody>
+{% for row in summary_rows %}
+<tr>
+  <td><code>{{ row.name }}</code></td>
+  <td><img class="thumb" src="data:image/png;base64,{{ row.logo_b64 }}" alt="{{ row.name }}"></td>
+  <td>{{ row.hit_count }}</td>
+  <td>{{ row.seq_count }} ({{ row.seq_pct }}%)</td>
+  <td>{{ "%.3f"|format(row.mean_alpha) }}</td>
+  <td>{{ "%.3f"|format(row.median_alpha) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+
+{% if cooccurrence_b64 %}
+<h2>Motif Co-occurrence</h2>
+<p style="color:#888;font-size:0.85em;margin:0.3em 0 0.6em;">
+  Entry (i, j) = fraction of sequences containing motif i that also contain motif j
+  (normalised by geometric mean of individual hit counts).
+</p>
+<img class="heatmap" src="data:image/png;base64,{{ cooccurrence_b64 }}" alt="Co-occurrence heatmap">
+{% endif %}
+
+<h2>Per-Motif Detail</h2>
+{% for motif in motif_details %}
+<div class="motif-section">
+  <h2 style="margin-top:0"><code>{{ motif.name }}</code></h2>
+  <h3>Contribution weight matrix</h3>
+  <img class="logo" src="data:image/png;base64,{{ motif.logo_b64 }}" alt="{{ motif.name }} CWM logo">
+  <div class="motif-grid">
+    <div>
+      <h3>Alpha distribution &mdash; {{ motif.hit_count }} hits</h3>
+      <img class="hist" src="data:image/png;base64,{{ motif.alpha_hist_b64 }}" alt="alpha distribution">
+    </div>
+  </div>
+</div>
+{% endfor %}
+
+</body>
+</html>
+"""
+
+
+# ── Public API ────────────────────────────────────────────────────────────────
+
+
+def write_report(
+    annotations_path: str | Path,
+    motifs_path: str | Path,
+    output_path: str | Path,
+    pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+) -> None:
+    """Generate a self-contained HTML report from hmmmph annotation results.
+
+    Parameters
+    ----------
+    annotations_path:
+        TSV file produced by ``hmmmph annotate``.
+    motifs_path:
+        TFModisco HDF5 file used during annotation.
+    output_path:
+        Destination ``.html`` file (created or overwritten).
+    pattern_groups:
+        HDF5 groups to load motif logos from.
+    """
+    # ── parse TSV ─────────────────────────────────────────────────────────────
+    alphas_by_motif: dict[str, list[float]] = defaultdict(list)
+    seqs_by_motif: dict[str, set[str]] = defaultdict(set)
+    all_seq_ids: set[str] = set()
+
+    with open(annotations_path) as fh:
+        fh.readline()  # skip header
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 5:
+                continue
+            seq_id, motif_name, _start, _end, alpha_str = parts[:5]
+            all_seq_ids.add(seq_id)
+            alphas_by_motif[motif_name].append(float(alpha_str))
+            seqs_by_motif[motif_name].add(seq_id)
+
+    n_seqs_total = len(all_seq_ids)
+    seqs_annotated = set().union(*seqs_by_motif.values()) if seqs_by_motif else set()
+    total_annotations = sum(len(v) for v in alphas_by_motif.values())
+    annotations_per_seq = total_annotations / n_seqs_total if n_seqs_total else 0.0
+
+    # ── load motifs ───────────────────────────────────────────────────────────
+    motifs = load_motifs(motifs_path, pattern_groups=pattern_groups)
+
+    # ── summary table rows ────────────────────────────────────────────────────
+    summary_rows = []
+    for m in motifs:
+        alphas = np.array(alphas_by_motif.get(m.name, []))
+        hit_count = len(alphas)
+        seq_count = len(seqs_by_motif.get(m.name, set()))
+        summary_rows.append(
+            dict(
+                name=m.name,
+                logo_b64=_logo_b64(m.mean_hyp_contrib),
+                hit_count=hit_count,
+                seq_count=seq_count,
+                seq_pct=f"{100 * seq_count / n_seqs_total:.1f}" if n_seqs_total else "0.0",
+                mean_alpha=float(alphas.mean()) if hit_count else 0.0,
+                median_alpha=float(np.median(alphas)) if hit_count else 0.0,
+            )
+        )
+
+    # ── co-occurrence matrix ──────────────────────────────────────────────────
+    cooccurrence_b64 = ""
+    motif_names = [m.name for m in motifs]
+    n = len(motifs)
+    if n >= 2:
+        name_to_idx = {name: i for i, name in enumerate(motif_names)}
+        matrix = np.zeros((n, n), dtype=int)
+        for seq_id in all_seq_ids:
+            present = [
+                name_to_idx[name]
+                for name in motif_names
+                if seq_id in seqs_by_motif.get(name, set())
+            ]
+            for i in present:
+                matrix[i, i] += 1
+            for a in range(len(present)):
+                for b in range(a + 1, len(present)):
+                    matrix[present[a], present[b]] += 1
+                    matrix[present[b], present[a]] += 1
+        cooccurrence_b64 = _cooccurrence_b64(matrix, motif_names)
+
+    # ── per-motif detail ──────────────────────────────────────────────────────
+    motif_details = []
+    for row, m in zip(summary_rows, motifs):
+        alphas = np.array(alphas_by_motif.get(m.name, []))
+        motif_details.append(
+            dict(
+                name=row["name"],
+                logo_b64=row["logo_b64"],
+                hit_count=row["hit_count"],
+                alpha_hist_b64=_alpha_hist_b64(alphas),
+            )
+        )
+
+    # ── render HTML ───────────────────────────────────────────────────────────
+    html = Template(_TEMPLATE).render(
+        date=_date.today().isoformat(),
+        n_motifs=n,
+        n_seqs_total=n_seqs_total,
+        total_annotations=total_annotations,
+        n_seqs_annotated=len(seqs_annotated),
+        annotations_per_seq=annotations_per_seq,
+        summary_rows=summary_rows,
+        cooccurrence_b64=cooccurrence_b64,
+        motif_details=motif_details,
+    )
+
+    with open(output_path, "w") as fh:
+        fh.write(html)

@@ -1,0 +1,256 @@
+import numpy as np
+import pytest  # noqa
+
+from hmmmph.emission import score_matrix
+from hmmmph.types import AttributionMap, Motif
+from hmmmph.viterbi import annotate, viterbi, _viterbi_dp, _viterbi_dp_np, _viterbi_dp_scalar
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def make_motif(L: int = 6, seed: int = 0) -> Motif:
+    rng = np.random.default_rng(seed)
+    pwm = rng.dirichlet(np.ones(4) * 2, size=L).T  # (4, L)
+    mhc = rng.standard_normal((4, L))
+    return Motif(name=f"motif_{seed}", pwm=pwm, mean_hyp_contrib=mhc)
+
+
+def make_planted_attr_map(
+    motif: Motif,
+    planted: int,
+    N: int,
+    true_alpha: float = 3.0,
+    sigma2: float = 0.01,
+    seed: int = 0,
+) -> AttributionMap:
+    """Attribution map with motif signal planted at a known position."""
+    rng = np.random.default_rng(seed)
+    L = motif.length
+    consensus = motif.pwm.argmax(axis=0)
+
+    seq_arr = rng.choice(list("ACGT"), size=N)
+    for j in range(L):
+        seq_arr[planted + j] = "ACGT"[consensus[j]]
+    seq = "".join(seq_arr)
+
+    attr = rng.standard_normal((4, N)) * np.sqrt(sigma2) * 0.1
+    attr[:, planted : planted + L] = true_alpha * motif.mean_hyp_contrib
+
+    return AttributionMap(sequence=seq, attributions=attr)
+
+
+# ---------------------------------------------------------------------------
+# viterbi()
+# ---------------------------------------------------------------------------
+
+
+class TestViterbi:
+    def test_no_motifs_returns_empty(self):
+        scores = np.zeros((1, 10))  # K=0, background row only
+        alphas = np.zeros((0, 10))
+        result = viterbi(scores, alphas, [], trans_motif=0.1)
+        assert result == []
+
+    def test_motif_longer_than_sequence_returns_empty(self):
+        motif = make_motif(L=10)
+        attr_map = AttributionMap(sequence="ACGT", attributions=np.zeros((4, 4)))
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=1.0, sigma2_bg=1.0)
+        result = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        assert result == []
+
+    def test_returns_list_of_annotations(self):
+        motif = make_motif(L=4)
+        attr_map = make_planted_attr_map(motif, planted=5, N=20)
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=0.01, sigma2_bg=1.0)
+        result = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        assert isinstance(result, list)
+        for ann in result:
+            assert ann.motif_name == motif.name
+            assert ann.end - ann.start == motif.length
+
+    def test_single_planted_motif_recovered(self):
+        motif = make_motif(L=6, seed=1)
+        planted, N = 10, 40
+        attr_map = make_planted_attr_map(motif, planted=planted, N=N, seed=1)
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=0.01, sigma2_bg=1.0)
+        anns = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        starts = [a.start for a in anns]
+        assert planted in starts
+
+    def test_motif_at_sequence_start(self):
+        motif = make_motif(L=5, seed=2)
+        attr_map = make_planted_attr_map(motif, planted=0, N=30, seed=2)
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=0.01, sigma2_bg=1.0)
+        anns = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        assert any(a.start == 0 for a in anns)
+
+    def test_motif_at_sequence_end(self):
+        motif = make_motif(L=5, seed=3)
+        N = 30
+        planted = N - motif.length
+        attr_map = make_planted_attr_map(motif, planted=planted, N=N, seed=3)
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=0.01, sigma2_bg=1.0)
+        anns = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        assert any(a.start == planted for a in anns)
+
+    def test_alpha_matches_planted(self):
+        motif = make_motif(L=6, seed=4)
+        planted, true_alpha = 8, 2.5
+        attr_map = make_planted_attr_map(
+            motif, planted=planted, N=30, true_alpha=true_alpha, seed=4
+        )
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=0.01, sigma2_bg=1.0)
+        anns = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        planted_anns = [a for a in anns if a.start == planted]
+        assert len(planted_anns) == 1
+        np.testing.assert_allclose(planted_anns[0].alpha, true_alpha, rtol=0.05)
+
+    def test_two_planted_motifs_recovered(self):
+        motif = make_motif(L=5, seed=5)
+        N = 60
+        planted1, planted2 = 5, 40
+        rng = np.random.default_rng(5)
+        consensus = motif.pwm.argmax(axis=0)
+
+        seq_arr = rng.choice(list("ACGT"), size=N)
+        for p in [planted1, planted2]:
+            for j in range(motif.length):
+                seq_arr[p + j] = "ACGT"[consensus[j]]
+        seq = "".join(seq_arr)
+
+        attr = rng.standard_normal((4, N)) * 0.05
+        for p in [planted1, planted2]:
+            attr[:, p : p + motif.length] = 3.0 * motif.mean_hyp_contrib
+        attr_map = AttributionMap(sequence=seq, attributions=attr)
+
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=0.01, sigma2_bg=1.0)
+        anns = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        starts = {a.start for a in anns}
+        assert planted1 in starts
+        assert planted2 in starts
+
+    def test_annotations_sorted_by_start(self):
+        motif = make_motif(L=4, seed=6)
+        N = 50
+        rng = np.random.default_rng(6)
+        consensus = motif.pwm.argmax(axis=0)
+
+        seq_arr = rng.choice(list("ACGT"), size=N)
+        for p in [5, 25, 40]:
+            for j in range(motif.length):
+                seq_arr[p + j] = "ACGT"[consensus[j]]
+        seq = "".join(seq_arr)
+
+        attr = rng.standard_normal((4, N)) * 0.05
+        for p in [5, 25, 40]:
+            attr[:, p : p + motif.length] = 3.0 * motif.mean_hyp_contrib
+        attr_map = AttributionMap(sequence=seq, attributions=attr)
+
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=0.01, sigma2_bg=1.0)
+        anns = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        assert anns == sorted(anns, key=lambda a: a.start)
+
+    def test_no_signal_returns_empty(self):
+        """Near-zero attribution everywhere — no motif should be called."""
+        motif = make_motif(L=6, seed=7)
+        N = 40
+        rng = np.random.default_rng(7)
+        seq = "".join(rng.choice(list("ACGT"), size=N))
+        attr = rng.standard_normal((4, N)) * 0.001  # tiny noise, no motif signal
+        attr_map = AttributionMap(sequence=seq, attributions=attr)
+
+        # Large sigma2 (background fits attribution well); small trans_motif
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=100.0, sigma2_bg=1.0)
+        anns = viterbi(scores, alphas, [motif], trans_motif=1e-6)
+        assert anns == []
+
+    def test_per_motif_trans_array(self):
+        """Scalar and matching per-motif array give the same result."""
+        motif = make_motif(L=5, seed=8)
+        attr_map = make_planted_attr_map(motif, planted=6, N=25, seed=8)
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=0.01, sigma2_bg=1.0)
+        anns_scalar = viterbi(scores, alphas, [motif], trans_motif=0.1)
+        anns_array = viterbi(scores, alphas, [motif], trans_motif=np.array([0.1]))
+        assert [(a.start, a.end) for a in anns_scalar] == [(a.start, a.end) for a in anns_array]
+
+
+# ---------------------------------------------------------------------------
+# annotate()
+# ---------------------------------------------------------------------------
+
+
+class TestAnnotate:
+    def test_matches_manual_pipeline(self):
+        """annotate() wrapper should give same result as score_matrix + viterbi + alpha filter."""
+        motif = make_motif(L=5, seed=9)
+        attr_map = make_planted_attr_map(motif, planted=7, N=25, seed=9)
+        sigma2, sigma2_bg, trans = 0.01, 1.0, 0.1
+
+        scores, alphas = score_matrix(attr_map, [motif], sigma2=sigma2, sigma2_bg=sigma2_bg)
+        expected = [a for a in viterbi(scores, alphas, [motif], trans_motif=trans) if a.alpha > 0]
+        result = annotate(attr_map, [motif], trans_motif=trans, sigma2=sigma2, sigma2_bg=sigma2_bg)
+
+        assert [(a.start, a.end, a.motif_name) for a in result] == [
+            (a.start, a.end, a.motif_name) for a in expected
+        ]
+
+    def test_no_motifs(self):
+        attr_map = AttributionMap(sequence="ACGTACGT", attributions=np.zeros((4, 8)))
+        assert annotate(attr_map, [], trans_motif=0.1) == []
+
+
+# ---------------------------------------------------------------------------
+# Kernel equivalence: scalar, numpy, numba
+# ---------------------------------------------------------------------------
+
+
+class TestKernelEquivalence:
+    """All three DP kernels must produce bit-identical outputs."""
+
+    def _make_kernel_inputs(self, N=60, K=4, L=5, seed=0):
+        motifs = [make_motif(L=L, seed=s) for s in range(K)]
+        attr_map = make_planted_attr_map(motifs[0], planted=10, N=N, seed=seed)
+        scores, alphas = score_matrix(attr_map, motifs, sigma2=0.01, sigma2_bg=1.0)
+        lengths = np.array([m.length for m in motifs], dtype=np.int64)
+        log_trans = np.full(K, np.log(0.5 / K))
+        log_stay = float(np.log(0.5))
+        return scores.astype(np.float64), alphas.astype(np.float64), lengths, log_trans, log_stay
+
+    def test_scalar_matches_numpy(self):
+        args = self._make_kernel_inputs()
+        s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp_scalar(*args)
+        n_starts, n_ends, n_idx, n_alphas, n_scores, n_n = _viterbi_dp_np(*args)
+        assert s_n == n_n
+        np.testing.assert_array_equal(s_starts[:s_n], n_starts[:n_n])
+        np.testing.assert_array_equal(s_ends[:s_n], n_ends[:n_n])
+        np.testing.assert_array_equal(s_idx[:s_n], n_idx[:n_n])
+        np.testing.assert_array_almost_equal(s_alphas[:s_n], n_alphas[:n_n])
+        np.testing.assert_array_almost_equal(s_scores[:s_n], n_scores[:n_n])
+
+    def test_compiled_matches_scalar(self):
+        args = self._make_kernel_inputs(seed=1)
+        s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp_scalar(*args)
+        c_starts, c_ends, c_idx, c_alphas, c_scores, c_n = _viterbi_dp(*args)
+        assert s_n == c_n
+        np.testing.assert_array_equal(s_starts[:s_n], c_starts[:c_n])
+        np.testing.assert_array_equal(s_ends[:s_n], c_ends[:c_n])
+        np.testing.assert_array_equal(s_idx[:s_n], c_idx[:c_n])
+        np.testing.assert_array_almost_equal(s_alphas[:s_n], c_alphas[:c_n])
+        np.testing.assert_array_almost_equal(s_scores[:s_n], c_scores[:c_n])
+
+    def test_equivalence_no_annotations(self):
+        """All three agree when no motifs are found."""
+        args = self._make_kernel_inputs(N=30, K=2, seed=2)
+        # Override scores to be very unfavourable for motifs
+        scores, alphas, lengths, log_trans, log_stay = args
+        scores[:-1] = -1000.0
+        args = scores, alphas, lengths, log_trans, log_stay
+        for fn_a, fn_b in [
+            (_viterbi_dp_scalar, _viterbi_dp_np),
+            (_viterbi_dp_scalar, _viterbi_dp),
+        ]:
+            *_, n_a = fn_a(*args)
+            *_, n_b = fn_b(*args)
+            assert n_a == n_b

@@ -1,0 +1,270 @@
+"""Class for storing learned parameters by the HMM."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from hmmmph.types import Motif
+
+
+@dataclass
+class HMMParams:
+    """Collected parameters for the HMMMPH emission and transition model.
+
+    Attributes
+    ----------
+    sigma2 : float or np.ndarray, shape (K,)
+        Per-motif Gaussian noise variance. A scalar is shared across all K
+        motifs; a (K,) array allows per-motif tuning. Units: squared
+        attribution per channel. Note: when estimated from residuals with the
+        4-channel Gaussian model, this value is ~4/3 larger than the true
+        noise variance due to the zero-sum constraint on mean-normalized
+        hypothetical attributions (see implementation plan, Phase 5 note).
+    sigma2_bg : float
+        Background Gaussian noise variance. One scalar; the background state
+        emits a single 4-vector per position centered at zero.
+    trans_motif : float or np.ndarray, shape (K,)
+        Background-to-motif transition probability for each of the K motifs.
+        A scalar is broadcast to all motifs. Must satisfy sum(trans_motif) < 1;
+        the remaining probability mass is the stay-in-background probability.
+    """
+
+    sigma2: float | np.ndarray
+    sigma2_bg: float
+    trans_motif: float | np.ndarray
+
+    def validate(self, K: int) -> None:
+        """Check that parameters are numerically valid for a K-motif model.
+
+        Parameters
+        ----------
+        K : int
+            Number of motifs. Used to broadcast scalar parameters and verify
+            array lengths.
+
+        Raises
+        ------
+        ValueError
+            If any parameter is non-positive, or if sum(trans_motif) >= 1.
+        """
+        sigma2_arr = np.broadcast_to(np.asarray(self.sigma2, dtype=float), (K,))
+        trans_arr = np.broadcast_to(np.asarray(self.trans_motif, dtype=float), (K,))
+
+        if np.any(sigma2_arr <= 0):
+            raise ValueError(f"All sigma2 values must be positive; got {sigma2_arr}")
+        if self.sigma2_bg <= 0:
+            raise ValueError(f"sigma2_bg must be positive; got {self.sigma2_bg}")
+        if np.any(trans_arr <= 0):
+            raise ValueError(f"All trans_motif values must be positive; got {trans_arr}")
+        if trans_arr.sum() >= 1.0:
+            raise ValueError(
+                f"sum(trans_motif) = {float(trans_arr.sum()):.6g} must be < 1; "
+                "reduce per-motif transition probabilities"
+            )
+
+
+def _residual_sq_norm(window: np.ndarray, template: np.ndarray) -> float:
+    """Residual squared Frobenius norm after projecting window onto template.
+
+    Computes the squared norm of the component of the attribution window that
+    is orthogonal to the motif template — i.e. the variance unexplained by
+    the template at the MLE amplitude:
+
+        alpha_hat = <A, F>_F / ||F||_F^2
+        residual  = ||A - alpha_hat * F||_F^2
+                  = ||A||_F^2 - <A, F>_F^2 / ||F||_F^2
+
+    This identity avoids constructing the residual array explicitly and is
+    numerically identical to the formula used in
+    ``emission.motif_score_track``.
+
+    Parameters
+    ----------
+    window : np.ndarray, shape (4, L)
+        Attribution window extracted at a known seqlet position.
+    template : np.ndarray, shape (4, L)
+        Motif template F = ``motif.mean_hyp_contrib``.
+
+    Returns
+    -------
+    float
+        Residual squared Frobenius norm. Always >= 0.
+    """
+    F_sq_norm = float((template**2).sum())
+    inner = float((window * template).sum())
+    sq_norm_A = float((window**2).sum())
+    return sq_norm_A - inner**2 / F_sq_norm
+
+
+def fit_sigma2(
+    motifs: list[Motif],
+    windows: list[tuple[Motif, np.ndarray]],
+) -> np.ndarray:
+    """Estimate per-motif Gaussian noise variance from known seqlet windows.
+
+    For each (motif, window) pair the amplitude alpha_hat is analytically
+    optimized out and the residual squared norm is computed. Windows are
+    grouped by motif name, and within each group sigma2 is estimated as:
+
+        sigma2_m = mean(residual_sq_norm) / (4 * L_m)
+
+    dividing the pooled squared residual by the number of independent
+    scalar observations (4 channels × L positions).
+
+    Parameters
+    ----------
+    motifs : list[Motif]
+        Ordered list of K motifs defining the output index ordering.
+    windows : list[tuple[Motif, np.ndarray]]
+        Each element is (motif_instance, window_array). The motif_instance is
+        matched to ``motifs`` by name and its ``mean_hyp_contrib`` is used as
+        the template. window_array must have shape (4, L) matching that
+        motif's length.
+
+    Returns
+    -------
+    np.ndarray, shape (K,)
+        Per-motif sigma2 estimates. Motifs with no matching windows receive
+        the mean of the other fitted values as a fallback, or 1.0 if no
+        windows were provided at all.
+
+    Raises
+    ------
+    ValueError
+        If a window's shape does not match its paired motif's length.
+    """
+    name_to_idx = {m.name: i for i, m in enumerate(motifs)}
+    K = len(motifs)
+
+    residual_lists: list[list[float]] = [[] for _ in range(K)]
+
+    for motif_inst, window in windows:
+        L = motif_inst.length
+        if window.shape != (4, L):
+            raise ValueError(
+                f"Window shape {window.shape} does not match motif '{motif_inst.name}' "
+                f"length L={L}; expected (4, {L})"
+            )
+        idx = name_to_idx.get(motif_inst.name)
+        if idx is None:
+            continue
+        residual_lists[idx].append(_residual_sq_norm(window, motif_inst.mean_hyp_contrib))
+
+    sigma2 = np.ones(K)
+    fitted_vals: list[float] = []
+    for i, (motif, residuals) in enumerate(zip(motifs, residual_lists)):
+        if residuals:
+            s2 = float(np.mean(residuals)) / (4.0 * motif.length)
+            sigma2[i] = s2
+            fitted_vals.append(s2)
+
+    fallback = float(np.mean(fitted_vals)) if fitted_vals else 1.0
+    for i, residuals in enumerate(residual_lists):
+        if not residuals:
+            sigma2[i] = fallback
+
+    return sigma2
+
+
+def fit_sigma2_bg(background_windows: list[np.ndarray]) -> float:
+    """Estimate background Gaussian noise variance from attribution windows.
+
+    The background emission model assumes each channel at a position is
+    distributed as N(0, sigma2_bg). The MLE estimate per window is:
+
+        sigma2_bg_window = ||w||^2 / n_elements
+
+    where n_elements = 4 for a (4,) window and 4*W for a (4, W) window.
+    The final estimate is the mean across all windows.
+
+    Parameters
+    ----------
+    background_windows : list[np.ndarray]
+        Each element is a (4,) or (4, W) attribution array from a position or
+        stretch known to be background (outside any TFModisco seqlet).
+
+    Returns
+    -------
+    float
+        Estimated sigma2_bg. Returns 1.0 if the input list is empty.
+
+    Raises
+    ------
+    ValueError
+        If any window does not have exactly 4 channels (first axis).
+    """
+    if not background_windows:
+        return 1.0
+
+    estimates: list[float] = []
+    for w in background_windows:
+        w = np.asarray(w, dtype=float)
+        if w.ndim == 1:
+            if w.shape[0] != 4:
+                raise ValueError(f"Background window must have 4 channels; got shape {w.shape}")
+        elif w.ndim == 2:
+            if w.shape[0] != 4:
+                raise ValueError(
+                    f"Background window must have 4 rows (channels); got shape {w.shape}"
+                )
+        else:
+            raise ValueError(f"Background window must be 1-D or 2-D; got shape {w.shape}")
+        estimates.append(float((w**2).sum()) / w.size)
+
+    return float(np.mean(estimates))
+
+
+def make_trans_motif(
+    motifs: list[Motif],
+    expected_gap: float = 20.0,
+) -> np.ndarray:
+    """Compute heuristic background-to-motif transition probabilities.
+
+    Uses the formula:
+
+        pi_m = L_m / (K * expected_gap)
+
+    where L_m is the length of motif m, K is the total number of motifs, and
+    expected_gap is the expected number of background positions between
+    consecutive motif instances. The K in the denominator means all motifs
+    share the available transition probability mass, so the total density
+    stays proportional to mean(L_m) / expected_gap regardless of K.
+
+    If the raw values sum to >= 1 they are rescaled so that sum = 0.99,
+    preserving relative weights while satisfying the hard constraint
+    sum(trans_motif) < 1 required by the Viterbi decoder.
+
+    Parameters
+    ----------
+    motifs : list[Motif]
+        The K motifs.
+    expected_gap : float
+        Expected number of background base pairs between consecutive motif
+        instances. Default: 20.
+
+    Returns
+    -------
+    np.ndarray, shape (K,)
+        Per-motif transition probabilities. Always sums to < 1.
+
+    Raises
+    ------
+    ValueError
+        If ``motifs`` is empty or ``expected_gap`` <= 0.
+    """
+    if not motifs:
+        raise ValueError("motifs list must be non-empty")
+    if expected_gap <= 0:
+        raise ValueError(f"expected_gap must be positive; got {expected_gap}")
+
+    K = len(motifs)
+    lengths = np.array([m.length for m in motifs], dtype=float)
+    pi = lengths / (K * expected_gap)
+
+    total = float(pi.sum())
+    if total >= 1.0:
+        pi = pi * (0.99 / total)
+
+    return pi

@@ -138,14 +138,14 @@ If the full HMM is fit via EM and each motif occurrence gets its own $\alpha$, t
 
 ### Additional Considerations
 
-| Issue | Notes |
-|---|---|
-| **Positive/negative attributions** | Template $T_m$ may have negative values; $\alpha$ may need to be unrestricted or a separate state added for "flipped" instances |
-| **Varying motif length** | Natural in semi-Markov: each motif state occupies exactly $L_m$ positions |
-| **Orientation / reverse complement** | Cleanest to define separate states for forward and reverse complement, each with its own template |
-| **Background duration** | Allow variable-length background runs; keep it simple (i.i.d. noise) or semi-Markov with a duration distribution |
-| **Heterogeneous noise** | Per-motif $\sigma^2$ may be tighter than background noise, reflecting more consistent attribution patterns |
-| **Inference complexity** | Viterbi for semi-Markov HMM is $O(N \times K)$ × cost of emission evaluation; precompute $\hat{\alpha}$ or integrals at each position |
+| Issue                                | Notes                                                                                                                                 |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| **Positive/negative attributions**   | Template $T_m$ may have negative values; $\alpha$ may need to be unrestricted or a separate state added for "flipped" instances       |
+| **Varying motif length**             | Natural in semi-Markov: each motif state occupies exactly $L_m$ positions                                                             |
+| **Orientation / reverse complement** | Cleanest to define separate states for forward and reverse complement, each with its own template                                     |
+| **Background duration**              | Allow variable-length background runs; keep it simple (i.i.d. noise) or semi-Markov with a duration distribution                      |
+| **Heterogeneous noise**              | Per-motif $\sigma^2$ may be tighter than background noise, reflecting more consistent attribution patterns                            |
+| **Inference complexity**             | Viterbi for semi-Markov HMM is $O(N \times K)$ × cost of emission evaluation; precompute $\hat{\alpha}$ or integrals at each position |
 
 ---
 
@@ -219,12 +219,12 @@ $$\prod_{j=1}^{L} \left[ p_m(b_{i+j-1} \mid j) \times \mathcal{N}\!\left(a_{i+j-
 
 ## Summary of Chosen Design
 
-| Component | Design choice |
-|---|---|
-| **Model class** | Semi-Markov HMM (or fully Markovian with chained states per motif position) |
-| **Observations** | Joint $(b_i, a_i)$ at each position |
-| **Base emission** | PWM: $p_m(b_i \mid j)$ |
-| **Attribution emission** | $\mathcal{N}(a_i \mid \alpha_m \cdot f_{m,j}(b_i),\ \sigma^2)$ |
-| **Amplitude scaling** | Per-instance $\alpha_m$; estimated via ML (closed form) or Bayesian integral |
-| **Position weighting** | $f_{m,j}(b)$ informed by information content $I_{m,j} = 2 - H_{m,j}$ |
-| **Inference** | Viterbi (best segmentation) or forward-backward (posterior) |
+| Component                | Design choice                                                                |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| **Model class**          | Semi-Markov HMM (or fully Markovian with chained states per motif position)  |
+| **Observations**         | Joint $(b_i, a_i)$ at each position                                          |
+| **Base emission**        | PWM: $p_m(b_i \mid j)$                                                       |
+| **Attribution emission** | $\mathcal{N}(a_i \mid \alpha_m \cdot f_{m,j}(b_i),\ \sigma^2)$               |
+| **Amplitude scaling**    | Per-instance $\alpha_m$; estimated via ML (closed form) or Bayesian integral |
+| **Position weighting**   | $f_{m,j}(b)$ informed by information content $I_{m,j} = 2 - H_{m,j}$         |
+| **Inference**            | Viterbi (best segmentation) or forward-backward (posterior)                  |

@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hmmmph"
+version = "0.1.0"
+description = "Hidden Markov Model Motif Phinder: annotate attribution maps with transcription factor binding motifs"
+authors = [{ name = "Adam Youlin He" }]
+license = { file = "LICENSE" }
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "h5py>=3.10",
+    "tqdm>=4.60",
+    "matplotlib>=3.7",
+    "jinja2>=3.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+fast = [
+    "numba>=0.59",
+]
+
+[project.scripts]
+hmmmph = "hmmmph.cli:main"
+
+[project.urls]
+Repository = "https://github.com/adamyhe/hmmmph"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hmmmph"]
+
+[tool.ruff]
+src = ["src"]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

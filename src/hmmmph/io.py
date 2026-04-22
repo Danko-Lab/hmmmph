@@ -1,0 +1,267 @@
+"""io functions for motifs and attributions."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Iterable
+
+import h5py
+import numpy as np
+
+from hmmmph.types import INDEX_BASE, Annotation, AttributionMap, Motif
+
+
+def _load_npz_array(path: str | Path, label: str) -> np.ndarray:
+    """Load an array from an npz file, preferring 'arr_0' and falling back to the first key."""
+    data = np.load(path)
+    keys = list(data.keys())
+    if not keys:
+        raise ValueError(f"{label} file '{path}' contains no arrays")
+    if "arr_0" in data:
+        return data["arr_0"]
+    print(
+        f"Warning: {label} file '{path}' has no 'arr_0' key; "
+        f"using first key '{keys[0]}'. Keys present: {keys}",
+        file=sys.stderr,
+    )
+    return data[keys[0]]
+
+
+def _sorted_pattern_keys(group: h5py.Group) -> list[str]:
+    """Return pattern keys sorted numerically (pattern_0, pattern_1, ..., pattern_10, ...)."""
+    keys = list(group.keys())
+    return sorted(keys, key=lambda k: int(k.split("_")[-1]))
+
+
+def load_motifs(
+    h5_path: str | Path,
+    pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+) -> list[Motif]:
+    """Load Motif objects from a TFModisco HDF5 output file.
+
+    Each pattern in ``pos_patterns`` and ``neg_patterns`` becomes one
+    :class:`~hmmmph.types.Motif`. Pattern arrays are stored as ``(L, 4)``
+    in the file and are transposed to ``(4, L)`` to match the package
+    convention.
+
+    Naming convention: ``"{prefix}_pattern_{n}"`` where prefix is ``"pos"``
+    or ``"neg"`` depending on which group the pattern comes from.
+
+    Parameters
+    ----------
+    h5_path : str or Path
+        Path to the TFModisco ``.h5`` output file.
+    pattern_groups : tuple[str, ...]
+        HDF5 group names to load from. Default loads both pos and neg patterns.
+        Pass ``("pos_patterns",)`` to load only positive patterns.
+
+    Returns
+    -------
+    list[Motif]
+        One Motif per pattern, in the order pos_patterns then neg_patterns,
+        each group sorted numerically by pattern index.
+    """
+    motifs: list[Motif] = []
+    with h5py.File(h5_path, "r") as f:
+        for group_name in pattern_groups:
+            if group_name not in f:
+                continue
+            prefix = "pos" if "pos" in group_name else "neg"
+            for pattern_key in _sorted_pattern_keys(f[group_name]):
+                p = f[group_name][pattern_key]
+                for key in ("sequence", "hypothetical_contribs"):
+                    if key not in p:
+                        raise ValueError(
+                            f"Pattern '{pattern_key}' in '{group_name}' is missing "
+                            f"required dataset '{key}'"
+                        )
+                    arr = p[key]
+                    if arr.ndim != 2 or arr.shape[1] != 4:
+                        raise ValueError(
+                            f"Pattern '{pattern_key}' dataset '{key}' must have shape "
+                            f"(L, 4); got {arr.shape}"
+                        )
+                # Pattern arrays are (L, 4) — transpose to (4, L)
+                pwm = np.array(p["sequence"], dtype=np.float64).T
+                mhc = np.array(p["hypothetical_contribs"], dtype=np.float64).T
+                motifs.append(
+                    Motif(
+                        name=f"{prefix}_{pattern_key}",
+                        pwm=pwm,
+                        mean_hyp_contrib=mhc,
+                    )
+                )
+    return motifs
+
+
+def load_seqlet_windows(
+    h5_path: str | Path,
+    motifs: list[Motif] | None = None,
+    pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+) -> list[tuple[Motif, np.ndarray]]:
+    """Extract per-seqlet attribution windows for sigma2 estimation.
+
+    TFModisco stores per-seqlet ``hypothetical_contribs`` under each pattern's
+    ``seqlets/`` sub-group as shape ``(n_seqlets, L, 4)``, already
+    orientation-corrected (reverse-complemented where ``is_revcomp`` is True).
+    This function reads those arrays directly — no re-extraction from the raw
+    attribution maps is needed.
+
+    Each window is transposed to ``(4, L)`` to match the package convention
+    and can be passed directly to :func:`~hmmmph.params.fit_sigma2`.
+
+    Parameters
+    ----------
+    h5_path : str or Path
+        Path to the TFModisco ``.h5`` output file.
+    motifs : list[Motif] or None
+        If provided, only windows whose pattern name matches a motif in this
+        list (by ``Motif.name``) are returned, and the matching Motif object
+        is used in the output pairs. If ``None``, Motif objects are
+        constructed on-the-fly from the pattern's own arrays.
+    pattern_groups : tuple[str, ...]
+        HDF5 groups to read from.
+
+    Returns
+    -------
+    list[tuple[Motif, np.ndarray]]
+        Each element is ``(motif, window)`` where ``window`` has shape
+        ``(4, L)`` float64. Ready for use with
+        :func:`~hmmmph.params.fit_sigma2`.
+    """
+    motif_lookup = {m.name: m for m in motifs} if motifs is not None else None
+
+    windows: list[tuple[Motif, np.ndarray]] = []
+    with h5py.File(h5_path, "r") as f:
+        for group_name in pattern_groups:
+            if group_name not in f:
+                continue
+            prefix = "pos" if "pos" in group_name else "neg"
+            for pattern_key in _sorted_pattern_keys(f[group_name]):
+                name = f"{prefix}_{pattern_key}"
+                p = f[group_name][pattern_key]
+
+                if motif_lookup is not None:
+                    motif = motif_lookup.get(name)
+                    if motif is None:
+                        continue
+                else:
+                    pwm = np.array(p["sequence"], dtype=np.float64).T
+                    mhc = np.array(p["hypothetical_contribs"], dtype=np.float64).T
+                    motif = Motif(name=name, pwm=pwm, mean_hyp_contrib=mhc)
+
+                if "seqlets" not in p or "hypothetical_contribs" not in p["seqlets"]:
+                    raise ValueError(
+                        f"Pattern '{pattern_key}' in '{group_name}' is missing "
+                        f"'seqlets/hypothetical_contribs'"
+                    )
+                # seqlets/hypothetical_contribs: (n, L, 4) -> transpose each to (4, L)
+                hyp = np.array(p["seqlets"]["hypothetical_contribs"], dtype=np.float64)
+                if hyp.ndim != 3 or hyp.shape[2] != 4:
+                    raise ValueError(
+                        f"Pattern '{pattern_key}' seqlets/hypothetical_contribs must have "
+                        f"shape (n, L, 4); got {hyp.shape}"
+                    )
+                if motif_lookup is None:
+                    pattern_L = p["sequence"].shape[0]
+                    if hyp.shape[1] != pattern_L:
+                        raise ValueError(
+                            f"Pattern '{pattern_key}' seqlet L={hyp.shape[1]} does not "
+                            f"match pattern L={pattern_L}"
+                        )
+                for i in range(hyp.shape[0]):
+                    windows.append((motif, hyp[i].T))
+
+    return windows
+
+
+def load_attribution_maps(
+    attr_path: str | Path,
+    ohe_path: str | Path,
+    indices: np.ndarray | None = None,
+) -> list[AttributionMap]:
+    """Load AttributionMap objects from npz files.
+
+    Both files are expected to contain a single array under the key ``arr_0``
+    with shape ``(n_examples, 4, seq_len)``, matching the output format of
+    standard genomics attribution pipelines (e.g. BPNet / ChromBPNet).
+
+    Parameters
+    ----------
+    attr_path : str or Path
+        Path to the ``.npz`` file containing attribution maps.
+        Array shape: ``(n, 4, N)`` float.
+    ohe_path : str or Path
+        Path to the ``.npz`` file containing one-hot encoded sequences.
+        Array shape: ``(n, 4, N)`` int or float. Base order: A=0, C=1, G=2, T=3.
+    indices : np.ndarray or None
+        Optional 1-D integer array selecting a subset of examples. If None,
+        all examples are loaded.
+
+    Returns
+    -------
+    list[AttributionMap]
+        One AttributionMap per example, in order.
+    """
+    attr_data = _load_npz_array(attr_path, "attr")  # (n, 4, N)
+    ohe_data = _load_npz_array(ohe_path, "ohe")  # (n, 4, N)
+
+    if attr_data.ndim != 3:
+        raise ValueError(f"attr array must be 3-D (n, 4, N); got shape {attr_data.shape}")
+    if ohe_data.ndim != 3:
+        raise ValueError(f"ohe array must be 3-D (n, 4, N); got shape {ohe_data.shape}")
+    if attr_data.shape[1] != 4:
+        raise ValueError(f"attr array must have 4 channels (axis 1); got shape {attr_data.shape}")
+    if ohe_data.shape[1] != 4:
+        raise ValueError(f"ohe array must have 4 channels (axis 1); got shape {ohe_data.shape}")
+    if attr_data.shape != ohe_data.shape:
+        raise ValueError(
+            f"attr and ohe arrays must have the same shape; "
+            f"got {attr_data.shape} and {ohe_data.shape}"
+        )
+
+    if indices is not None:
+        attr_data = attr_data[indices]
+        ohe_data = ohe_data[indices]
+
+    maps: list[AttributionMap] = []
+    for attr, ohe in zip(attr_data, ohe_data):
+        base_idx = ohe.argmax(axis=0)  # (N,) int
+        seq = "".join(INDEX_BASE[int(i)] for i in base_idx)
+        maps.append(AttributionMap(sequence=seq, attributions=attr.astype(np.float64)))
+
+    return maps
+
+
+def write_annotations(
+    path: str | Path,
+    results: Iterable[tuple[str, list[Annotation]]],
+) -> None:
+    """Write annotations to a tab-separated file.
+
+    Sequences with no annotations are silently omitted.
+
+    Parameters
+    ----------
+    path : str or Path
+        Output file path. Created or overwritten.
+    results : Iterable[tuple[str, list[Annotation]]]
+        Each element is ``(sequence_id, annotations)`` where ``sequence_id``
+        is a string identifier for the sequence and ``annotations`` is the
+        list returned by :func:`~hmmmph.viterbi.viterbi` or
+        :func:`~hmmmph.viterbi.annotate`.
+
+    Output columns
+    --------------
+    sequence_id, motif_name, start, end, alpha, log_score
+    """
+    path = Path(path)
+    with path.open("w") as fh:
+        fh.write("sequence_id\tmotif_name\tstart\tend\talpha\tlog_score\n")
+        for seq_id, annotations in results:
+            for ann in annotations:
+                fh.write(
+                    f"{seq_id}\t{ann.motif_name}\t{ann.start}\t{ann.end}"
+                    f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}\n"
+                )
