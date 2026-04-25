@@ -1,6 +1,6 @@
 # Implementation Plan
 
-> **Status: all phases complete — 200 tests passing.**
+> **Status: all phases complete — 220 tests passing.**
 > The sections below are preserved as design notes; they reflect what was built.
 
 A step-by-step build order for HMMMPH. Each phase should be completed and tested before moving to the next. See `idea_log.md` for the mathematical background behind the design choices here.
@@ -137,7 +137,7 @@ At each position $i$, track the best log-probability of reaching $i$ with the ch
 
 > **Note: sparsity handling.**
 >
-> *Background regions.* The background emission `sum_b log N(attr[b,i] | 0, sigma2_bg)` is centered at zero, so near-zero attribution positions score well under background. `sigma2_bg` must be calibrated to the actual noise level; if set too large, background positions score almost as well under motif states, killing discrimination.
+> *Background regions.* The background emission `sum_b log N(attr[b,i] | 0, sigma2_bg)` is centered at zero, so near-zero attribution positions score well under background. `sigma2_bg` must be calibrated to the actual noise level. If set too large, background positions score almost as well under motif states, killing discrimination. If set too small (common in practice — see calibration collapse note below), the background normalization constant dominates over motif states, blocking genuine motif calls entirely.
 >
 > *Motif selectivity at non-motif positions.* At a position with near-zero attribution, `alpha_hat ≈ 0` and the Gaussian attribution term is nearly identical under motif and background states. **Discrimination comes almost entirely from the PWM term** at such positions. This is acceptable as long as the sequence doesn't coincidentally match the motif consensus.
 >
@@ -146,6 +146,17 @@ At each position $i$, track the best log-probability of reaching $i$ with the ch
 > *Transition probability scaling with K.* `log_stay = log(1 - sum_m pi_m)` is the main sparsity knob. With many motifs and a shared scalar `trans_motif`, the sum can easily exceed 1 — the current code clamps this but the intent breaks silently. Transition probabilities must be set per-motif and their sum validated to be < 1. A reasonable heuristic: `pi_m ≈ L_m / (K * L_mean * expected_gap_in_bp)` so total motif density stays sensible. **Raise an error if `sum(trans_motif) >= 1`** rather than clamping.
 >
 > *Primary discriminability lever.* The ratio `sigma2 / sigma2_bg` controls how well the model separates motif from background. Genuine motif instances have `alpha ≈ 2–5` with near-zero residual; background windows have `alpha ≈ 0`. With tightly fitted `sigma2` (from confirmed seqlet residuals) and `sigma2_bg` (from positions outside all TFModisco seqlets), the scale separation is large and the model handles sparsity well.
+>
+> *Calibration collapse on spatially non-uniform attribution maps.* Sequence-to-function models attribute importance sparsely — signal concentrates at binding sites while most positions are near-zero. This is a general property, not specific to any architecture or output head. As a consequence, `fit_sigma2_bg` (sampling randomly from full-length sequences) returns a very small σ²_bg dominated by quiet off-peak positions, while `fit_sigma2` estimates σ²_m from within-peak seqlet residuals which are much larger. This mismatch causes two failure modes:
+>
+> — **Pos patterns undercounted**: the normalization constant of a pos motif (L=30, σ²_m=3.69e-5) is +502 nats, while 30 background positions at σ²_bg=3.63e-7 contribute +779 nats. The 277-nat penalty means genuine pos hits can't beat background.
+>
+> — **Neg patterns overcounted**: degenerate neg patterns (||F||²_F ≈ 4.8e-6) have σ²_m ≈ σ²_bg (the weak template explains almost none of the seqlet variance). Their normalization constant matches background exactly, giving a structural +71-nat per-window advantage over background, well above the ~4.6-nat transition cost. These patterns annotate effectively every window.
+>
+> **Fix (implemented in `params.apply_sigma2_floor` and `cli._run_annotate`):**
+> 1. Raise σ²_bg to at least `median(σ²_m)` — eliminates the normalization gap between pos motifs and background.
+> 2. Floor each per-motif σ²_m to `floor_frac × σ²_bg` (default 0.1) — removes the structural normalization advantage of degenerate neg patterns.
+> 3. Filter motifs with SNR = ||F||²_F / (4 · L · σ²_m) < `min_snr` (default 0.05) — skips patterns whose template is too weak to discriminate signal from noise regardless of σ² choice.
 
 ---
 
@@ -173,10 +184,18 @@ Avoid EM for v1. Set parameters from data directly:
 | Parameter                               | How to set                                                                                                                                         |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | $\sigma^2$ (motif noise)                | Estimate from residuals between observed attributions and $\hat\alpha \cdot \mathbf{F}_m$ across a reference set of high-confidence TFModisco hits |
-| $\sigma^2_\text{bg}$ (background noise) | Estimate from positions in attribution maps not overlapping any TFModisco seqlet                                                                   |
+| $\sigma^2_\text{bg}$ (background noise) | Estimate from positions in attribution maps not overlapping any TFModisco seqlet |
 | $\pi_{b \to m}$ (transition prob)       | Set to reflect expected motif density, e.g., $\pi \approx L_m / 20$ for ~1 motif per 20 bp                                                         |
 
+**Caution on σ²_bg estimation:** sampling randomly from full-length sequences is correct in principle but systematically underestimates σ²_bg relative to σ²_m on any spatially non-uniform attribution map (the norm for sequence-to-function models, where signal concentrates at binding sites). Always follow `fit_sigma2_bg` with `apply_sigma2_floor` to correct for this.
+
 Store as a `HMMParams` dataclass. Provide a `fit_from_seqlets()` function that takes a set of known hits and estimates $\sigma^2$ empirically.
+
+**Implemented helpers:**
+- `fit_sigma2(motifs, windows)` — per-motif σ² from seqlet residuals, mean(residual²)/(4L)
+- `fit_sigma2_bg(background_windows)` — σ²_bg from background column vectors
+- `apply_sigma2_floor(sigma2, sigma2_bg, floor_frac=0.1)` — prevents calibration collapse by flooring σ²_bg to median(σ²_m) and each per-motif σ² to floor_frac × σ²_bg; returns (σ²_bg_floored, σ²_floored). See Phase 3 note for the failure modes this addresses.
+- `make_trans_motif(motifs, expected_gap=20)` — heuristic π_m ∝ L_m / (K · expected_gap), rescaled if sum ≥ 1
 
 ---
 
@@ -229,7 +248,9 @@ Two subcommands implemented as a proper installed entry-point (`hmmmph`):
 hmmmph annotate \
   --motifs motifs.h5 --attr attr.npz --ohe ohe.npz --output annotations.tsv \
   [--expected-gap 20] [--pattern-groups pos_patterns neg_patterns] \
-  [--indices 0 1 2] [--keep-negative-alpha] [-v]
+  [--indices 0 1 2] [--keep-negative-alpha] \
+  [--sigma2-floor-frac 0.1] [--min-snr 0.05] \
+  [--workers N] [-v]
 
 hmmmph report \
   --annotations annotations.tsv --motifs motifs.h5 --output report.html \
@@ -256,7 +277,7 @@ The v1 approach fits $\sigma^2$ and transition probabilities from labeled seqlet
 
 ### Multi-sequence batched inference
 
-Viterbi and emission scoring are trivially parallelizable across attribution maps (each sequence is independent). Implement batching via `multiprocessing.Pool` or `concurrent.futures` over a list of `AttributionMap` objects. For the emission score matrix computation (the bottleneck), the $\hat\alpha$ dot products can also be vectorized across positions using `numpy` stride tricks or `scipy.signal.fftconvolve` for the inner product.
+**Implemented.** `hmmmph annotate --workers N` uses `concurrent.futures.ProcessPoolExecutor` for inter-sequence parallelism; each sequence is independent and the module-level `_annotate_one` function is pickle-safe for the `spawn` start method on macOS. For the emission score matrix computation (the bottleneck), the $\hat\alpha$ dot products can also be vectorized across positions using `numpy` stride tricks or `scipy.signal.fftconvolve` for the inner product.
 
 ### Orientation-aware strand handling
 

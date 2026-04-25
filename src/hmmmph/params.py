@@ -93,8 +93,10 @@ def _residual_sq_norm(window: np.ndarray, template: np.ndarray) -> float:
         Residual squared Frobenius norm. Always >= 0.
     """
     F_sq_norm = float((template**2).sum())
-    inner = float((window * template).sum())
     sq_norm_A = float((window**2).sum())
+    if F_sq_norm == 0.0:
+        return sq_norm_A
+    inner = float((window * template).sum())
     return sq_norm_A - inner**2 / F_sq_norm
 
 
@@ -214,6 +216,40 @@ def fit_sigma2_bg(background_windows: list[np.ndarray]) -> float:
         estimates.append(float((w**2).sum()) / w.size)
 
     return float(np.mean(estimates))
+
+
+def apply_sigma2_floor(
+    sigma2: np.ndarray,
+    sigma2_bg: float,
+    floor_frac: float = 0.1,
+) -> tuple[float, np.ndarray]:
+    """Floor sigma2_bg and per-motif sigma2 to prevent normalization collapse.
+
+    When sigma2_bg << sigma2_m (e.g. quiet profile-head attributions), the
+    background normalization constant dominates and pos motifs can never beat
+    background. When sigma2_m ≈ sigma2_bg (degenerate neg patterns with weak
+    templates), their normalization constant matches background exactly, giving
+    them a structural scoring advantage at every window.
+
+    Raises sigma2_bg to at least median(sigma2), then floors each per-motif
+    sigma2 at floor_frac * sigma2_bg.
+
+    Parameters
+    ----------
+    sigma2 : np.ndarray, shape (K,)
+        Per-motif variance estimates from fit_sigma2.
+    sigma2_bg : float
+        Background variance estimate from fit_sigma2_bg.
+    floor_frac : float
+        Minimum ratio sigma2_m / sigma2_bg. Default: 0.1.
+
+    Returns
+    -------
+    (sigma2_bg_floored, sigma2_floored)
+    """
+    sigma2_bg = max(sigma2_bg, float(np.median(sigma2)))
+    sigma2 = np.maximum(sigma2, floor_frac * sigma2_bg)
+    return sigma2_bg, sigma2
 
 
 def make_trans_motif(

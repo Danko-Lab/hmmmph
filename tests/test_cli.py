@@ -45,6 +45,14 @@ def _make_planted_attr_map(
     return AttributionMap(sequence=seq, attributions=attr)
 
 
+def _make_degenerate_motif(L: int = 6, seed: int = 99) -> Motif:
+    """Motif with near-zero CWM — simulates a degenerate neg pattern."""
+    rng = np.random.default_rng(seed)
+    pwm = rng.dirichlet(np.ones(4) * 2, size=L).T
+    mhc = np.zeros((4, L))  # SNR = 0
+    return Motif(name=f"degenerate_{seed}", pwm=pwm, mean_hyp_contrib=mhc)
+
+
 def _write_synthetic_h5(path: Path, motifs: list[Motif], n_seqlets: int = 10) -> None:
     """Write a minimal TFModisco H5 with one pos_pattern per motif."""
     rng = np.random.default_rng(42)
@@ -174,6 +182,7 @@ class TestParser:
         assert args.expected_gap == 20.0
         assert not args.keep_negative_alpha
         assert not args.verbose
+        assert args.workers == 1
         assert args.pattern_groups == ["pos_patterns", "neg_patterns"]
 
     def test_annotate_optional_flags(self):
@@ -192,6 +201,57 @@ class TestParser:
         assert args.pattern_groups == ["pos_patterns"]
         assert args.verbose
         assert args.indices == [0, 1, 3]
+
+    def test_workers_default_is_one(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+        ])
+        assert args.workers == 1
+
+    def test_workers_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--workers", "4",
+        ])
+        assert args.workers == 4
+
+    def test_sigma2_floor_frac_default(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+        ])
+        assert args.sigma2_floor_frac == 0.1
+
+    def test_min_snr_default(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+        ])
+        assert args.min_snr == 0.05
+
+    def test_sigma2_floor_frac_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--sigma2-floor-frac", "0.0",
+        ])
+        assert args.sigma2_floor_frac == 0.0
+
+    def test_min_snr_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--min-snr", "0.5",
+        ])
+        assert args.min_snr == 0.5
 
     def test_missing_required_arg_raises(self):
         parser = _build_parser()
@@ -303,3 +363,64 @@ class TestRunAnnotate:
         ])
         _run_annotate(args)
         assert out.exists()
+
+    def test_snr_filter_drops_degenerate_motif(self, tmp_path):
+        """A motif with zero CWM is excluded when --min-snr is raised."""
+        strong = _make_motif(L=6, seed=0)
+        degen = _make_degenerate_motif(L=6, seed=99)
+        motifs = [strong, degen]
+        attr_maps = [_make_planted_attr_map(strong, planted=5, N=40, true_alpha=3.0, seed=s)
+                     for s in range(5)]
+        h5_path = tmp_path / "motifs.h5"
+        attr_path = tmp_path / "attr.npz"
+        ohe_path = tmp_path / "ohe.npz"
+        out_path = tmp_path / "out.tsv"
+        _write_synthetic_h5(h5_path, motifs)
+        _write_synthetic_npz(attr_path, ohe_path, attr_maps)
+
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
+            "--output", str(out_path),
+            "--min-snr", "0.01",
+        ])
+        _run_annotate(args)
+        lines = out_path.read_text().splitlines()[1:]
+        motif_names = {line.split("\t")[1] for line in lines}
+        assert "degenerate_99" not in motif_names
+
+    def test_sigma2_floor_frac_zero_runs_without_error(self, tmp_path):
+        """--sigma2-floor-frac 0.0 disables per-motif flooring; run must complete."""
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out),
+            "--sigma2-floor-frac", "0.0",
+        ])
+        _run_annotate(args)
+        assert out.exists()
+
+    def test_workers_2_produces_same_output(self, tmp_path):
+        """--workers 2 produces the same output as the default sequential run."""
+        h5, attr, ohe, out1, _ = self._setup(tmp_path, n=6)
+        out2 = tmp_path / "out2.tsv"
+
+        parser = _build_parser()
+        args1 = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out1),
+        ])
+        args2 = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out2),
+            "--workers", "2",
+        ])
+        _run_annotate(args1)
+        _run_annotate(args2)
+
+        assert out1.read_text() == out2.read_text()

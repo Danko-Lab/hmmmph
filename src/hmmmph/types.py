@@ -47,6 +47,11 @@ class Motif:
     def length(self) -> int:
         return self.pwm.shape[1]
 
+    @property
+    def cwm_sq_norm(self) -> float:
+        """Frobenius squared norm of the CWM template: ||mean_hyp_contrib||²_F."""
+        return float((self.mean_hyp_contrib**2).sum())
+
 
 @dataclass
 class AttributionMap:

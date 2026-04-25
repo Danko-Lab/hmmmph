@@ -4,13 +4,27 @@ from __future__ import annotations
 
 import argparse
 import sys
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 from tqdm import tqdm
 
 from hmmmph.io import load_attribution_maps, load_motifs, load_seqlet_windows, write_annotations
-from hmmmph.params import HMMParams, fit_sigma2, fit_sigma2_bg, make_trans_motif
+from hmmmph.params import HMMParams, apply_sigma2_floor, fit_sigma2, fit_sigma2_bg, make_trans_motif
 from hmmmph.viterbi import annotate
+
+
+def _annotate_one(task: tuple) -> list:
+    """Top-level worker for ProcessPoolExecutor; must be module-level to be picklable."""
+    am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg = task
+    return annotate(
+        am,
+        motifs,
+        trans_motif=trans_motif,
+        sigma2=sigma2,
+        sigma2_bg=sigma2_bg,
+        filter_negative_alpha=filter_neg,
+    )
 
 
 def _sample_bg_windows(
@@ -99,6 +113,17 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print progress messages to stdout.",
     )
+    ann.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "Number of parallel worker processes. Each worker annotates a subset of "
+            "sequences independently. With numba, each worker compiles the Viterbi "
+            "kernel on first use (~1 s, cached to disk for subsequent runs). Default: 1."
+        ),
+    )
 
     # Parameter knobs
     ann.add_argument(
@@ -112,6 +137,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "--keep-negative-alpha",
         action="store_true",
         help="Keep annotations with alpha <= 0 (anti-pattern matches). Filtered by default.",
+    )
+    ann.add_argument(
+        "--sigma2-floor-frac",
+        type=float,
+        default=0.1,
+        metavar="FRAC",
+        help=(
+            "Floor each motif's sigma2 at FRAC * sigma2_bg after raising sigma2_bg "
+            "to at least median(sigma2). Prevents degenerate neg patterns from getting "
+            "a structural scoring advantage. Default: 0.1."
+        ),
+    )
+    ann.add_argument(
+        "--min-snr",
+        type=float,
+        default=0.05,
+        metavar="SNR",
+        help=(
+            "Minimum signal-to-noise ratio ||F||²_F / (4 * L * sigma2) for a motif "
+            "to be included. Motifs below this threshold have templates too weak to "
+            "discriminate signal from noise. Default: 0.05."
+        ),
     )
 
     _add_report_subparser(sub)
@@ -150,6 +197,19 @@ def _run_annotate(args: argparse.Namespace) -> None:
     sigma2 = fit_sigma2(motifs, windows)
     bg_windows = _sample_bg_windows(attr_maps)
     sigma2_bg = fit_sigma2_bg(bg_windows)
+
+    sigma2_bg, sigma2 = apply_sigma2_floor(sigma2, sigma2_bg, floor_frac=args.sigma2_floor_frac)
+
+    # Filter motifs whose template is too weak to discriminate signal from noise
+    snr = np.array([m.cwm_sq_norm / (4.0 * m.length * s) for m, s in zip(motifs, sigma2)])
+    keep_mask = snr >= args.min_snr
+    if not keep_mask.all():
+        n_dropped = int((~keep_mask).sum())
+        if verbose:
+            print(f"  Dropping {n_dropped} motif(s) with SNR < {args.min_snr}.", flush=True)
+        motifs = [m for m, k in zip(motifs, keep_mask) if k]
+        sigma2 = sigma2[keep_mask]
+
     trans_motif = make_trans_motif(motifs, expected_gap=args.expected_gap)
 
     params = HMMParams(sigma2=sigma2, sigma2_bg=sigma2_bg, trans_motif=trans_motif)
@@ -161,19 +221,20 @@ def _run_annotate(args: argparse.Namespace) -> None:
         )
 
     filter_neg = not args.keep_negative_alpha
+    tasks = [(am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg) for am in attr_maps]
 
-    results = []
-    for i, am in enumerate(tqdm(attr_maps, desc="Annotating", unit="seq", disable=not verbose)):
-        seq_id = str(indices[i]) if indices is not None else str(i)
-        anns = annotate(
-            am,
-            motifs,
-            trans_motif=trans_motif,
-            sigma2=sigma2,
-            sigma2_bg=sigma2_bg,
-            filter_negative_alpha=filter_neg,
-        )
-        results.append((seq_id, anns))
+    pool = ProcessPoolExecutor(max_workers=args.workers) if args.workers > 1 else None
+    try:
+        results_iter = pool.map(_annotate_one, tasks) if pool else map(_annotate_one, tasks)
+        results = []
+        with tqdm(total=len(attr_maps), desc="Annotating", unit="seq", disable=not verbose) as pbar:
+            for i, anns in enumerate(results_iter):
+                seq_id = str(indices[i]) if indices is not None else str(i)
+                results.append((seq_id, anns))
+                pbar.update(1)
+    finally:
+        if pool is not None:
+            pool.shutdown()
 
     if verbose:
         total_anns = sum(len(a) for _, a in results)
