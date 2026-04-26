@@ -7,11 +7,14 @@ import h5py
 import numpy as np
 import pytest
 
+from hmmmph.io import load_contrib_scores, load_seqlet_counts
 from hmmmph.report import (
     _abbrev,
     _alpha_hist_b64,
     _cooccurrence_b64,
     _fig_to_b64,
+    _hit_vs_seqlet_scatter_b64,
+    _hits_per_seq_hist_b64,
     _logo_b64,
     _trim_cwm,
     write_report,
@@ -23,7 +26,7 @@ from hmmmph.report import (
 # ---------------------------------------------------------------------------
 
 
-def _make_motif_h5(path: Path, n_motifs: int = 2, L: int = 8) -> None:
+def _make_motif_h5(path: Path, n_motifs: int = 2, L: int = 8, n_seqlets: int = 5) -> None:
     rng = np.random.default_rng(0)
     with h5py.File(path, "w") as f:
         grp = f.create_group("pos_patterns")
@@ -31,10 +34,14 @@ def _make_motif_h5(path: Path, n_motifs: int = 2, L: int = 8) -> None:
             pg = grp.create_group(f"pattern_{i}")
             pwm = rng.dirichlet(np.ones(4), size=L)          # (L, 4)
             mhc = rng.standard_normal((L, 4))
-            seqlets = rng.standard_normal((5, L, 4))
+            hyp = rng.standard_normal((n_seqlets, L, 4))
             pg.create_dataset("sequence", data=pwm)
             pg.create_dataset("hypothetical_contribs", data=mhc)
-            pg.create_dataset("seqlets/hypothetical_contribs", data=seqlets)
+            pg.create_dataset("seqlets/hypothetical_contribs", data=hyp)
+            pg.create_dataset("seqlets/example_idx", data=np.arange(n_seqlets))
+            pg.create_dataset("seqlets/start", data=np.zeros(n_seqlets, dtype=int))
+            pg.create_dataset("seqlets/end", data=np.full(n_seqlets, L, dtype=int))
+            pg.create_dataset("contrib_scores", data=rng.standard_normal((L, 4)))
 
 
 def _make_tsv(path: Path, rows: list[tuple]) -> None:
@@ -214,4 +221,141 @@ class TestWriteReport:
     def test_pattern_groups_param(self, tmp_path):
         h5, tsv, out = self._setup(tmp_path)
         write_report(tsv, h5, out, pattern_groups=("pos_patterns",))
+        assert out.exists()
+
+    def test_html_contains_seqlet_columns(self, tmp_path):
+        h5, tsv, out = self._setup(tmp_path)
+        write_report(tsv, h5, out)
+        content = out.read_text()
+        assert "Seqlets" in content
+        assert "Hits/seqlets" in content
+
+    def test_html_contains_scatter_section(self, tmp_path):
+        h5, tsv, out = self._setup(tmp_path)
+        write_report(tsv, h5, out)
+        content = out.read_text()
+        assert "Hit vs. Seqlet" in content
+
+    def test_html_sorted_by_hit_count(self, tmp_path):
+        # pos_pattern_0 has 4 hits, pos_pattern_1 has 2 hits; check 0 appears before 1
+        h5, tsv, out = self._setup(tmp_path)
+        write_report(tsv, h5, out)
+        content = out.read_text()
+        idx0 = content.index("pos_pattern_0")
+        idx1 = content.index("pos_pattern_1")
+        assert idx0 < idx1
+
+    def test_html_contains_hits_per_seq(self, tmp_path):
+        h5, tsv, out = self._setup(tmp_path)
+        write_report(tsv, h5, out)
+        content = out.read_text()
+        assert "Hits per sequence" in content
+
+
+# ---------------------------------------------------------------------------
+# load_seqlet_counts
+# ---------------------------------------------------------------------------
+
+
+class TestLoadSeqletCounts:
+    def test_returns_correct_counts(self, tmp_path):
+        h5_path = tmp_path / "motifs.h5"
+        _make_motif_h5(h5_path, n_motifs=2, n_seqlets=7)
+        counts = load_seqlet_counts(h5_path, pattern_groups=("pos_patterns",))
+        assert counts == {"pos_pattern_0": 7, "pos_pattern_1": 7}
+
+    def test_fallback_to_hyp_contribs_shape(self, tmp_path):
+        h5_path = tmp_path / "motifs.h5"
+        rng = np.random.default_rng(0)
+        with h5py.File(h5_path, "w") as f:
+            pg = f.create_group("pos_patterns").create_group("pattern_0")
+            pg.create_dataset("sequence", data=rng.dirichlet(np.ones(4), size=6))
+            pg.create_dataset("hypothetical_contribs", data=rng.standard_normal((6, 4)))
+            # Only hypothetical_contribs in seqlets, no example_idx
+            pg.create_dataset("seqlets/hypothetical_contribs", data=rng.standard_normal((3, 6, 4)))
+        counts = load_seqlet_counts(h5_path, pattern_groups=("pos_patterns",))
+        assert counts["pos_pattern_0"] == 3
+
+    def test_missing_seqlets_returns_zero(self, tmp_path):
+        h5_path = tmp_path / "motifs.h5"
+        rng = np.random.default_rng(0)
+        with h5py.File(h5_path, "w") as f:
+            pg = f.create_group("pos_patterns").create_group("pattern_0")
+            pg.create_dataset("sequence", data=rng.dirichlet(np.ones(4), size=6))
+            pg.create_dataset("hypothetical_contribs", data=rng.standard_normal((6, 4)))
+            # No seqlets group at all
+        counts = load_seqlet_counts(h5_path, pattern_groups=("pos_patterns",))
+        assert counts["pos_pattern_0"] == 0
+
+    def test_empty_pattern_group_returns_empty(self, tmp_path):
+        h5_path = tmp_path / "motifs.h5"
+        with h5py.File(h5_path, "w") as f:
+            f.create_group("pos_patterns")
+        counts = load_seqlet_counts(h5_path, pattern_groups=("pos_patterns",))
+        assert counts == {}
+
+    def test_missing_group_ignored(self, tmp_path):
+        h5_path = tmp_path / "motifs.h5"
+        _make_motif_h5(h5_path, n_motifs=1)
+        # neg_patterns group does not exist in fixture; should not raise
+        counts = load_seqlet_counts(h5_path, pattern_groups=("pos_patterns", "neg_patterns"))
+        assert "pos_pattern_0" in counts
+
+
+# ---------------------------------------------------------------------------
+# New plot builders
+# ---------------------------------------------------------------------------
+
+
+class TestNewPlotBuilders:
+    def test_hits_per_seq_hist_with_data(self):
+        result = _hits_per_seq_hist_b64([1, 2, 3, 1, 5])
+        assert isinstance(result, str) and len(result) > 100
+
+    def test_hits_per_seq_hist_empty(self):
+        result = _hits_per_seq_hist_b64([])
+        assert isinstance(result, str) and len(result) > 100
+
+    def test_hit_vs_seqlet_scatter(self):
+        result = _hit_vs_seqlet_scatter_b64(
+            ["pos_pattern_0", "neg_pattern_0"],
+            [100, 5000],
+            [200, 50],
+        )
+        assert isinstance(result, str) and len(result) > 100
+
+    def test_hit_vs_seqlet_scatter_zeros(self):
+        result = _hit_vs_seqlet_scatter_b64(["pos_pattern_0"], [0], [0])
+        assert isinstance(result, str) and len(result) > 100
+
+
+# ---------------------------------------------------------------------------
+# load_contrib_scores
+# ---------------------------------------------------------------------------
+
+
+class TestLoadContribScores:
+    def test_returns_transposed_arrays(self, tmp_path):
+        h5_path = tmp_path / "motifs.h5"
+        _make_motif_h5(h5_path, n_motifs=2, L=8)
+        scores = load_contrib_scores(h5_path, pattern_groups=("pos_patterns",))
+        assert set(scores.keys()) == {"pos_pattern_0", "pos_pattern_1"}
+        for arr in scores.values():
+            assert arr.shape == (4, 8)
+
+    def test_missing_contrib_scores_omitted(self, tmp_path):
+        h5_path = tmp_path / "motifs.h5"
+        rng = np.random.default_rng(0)
+        with h5py.File(h5_path, "w") as f:
+            pg = f.create_group("pos_patterns").create_group("pattern_0")
+            pg.create_dataset("sequence", data=rng.dirichlet(np.ones(4), size=6))
+            pg.create_dataset("hypothetical_contribs", data=rng.standard_normal((6, 4)))
+            # No contrib_scores dataset
+        scores = load_contrib_scores(h5_path, pattern_groups=("pos_patterns",))
+        assert scores == {}
+
+    def test_report_uses_contrib_scores(self, tmp_path):
+        # Confirm write_report runs without error when contrib_scores present
+        h5, tsv, out = TestWriteReport()._setup(tmp_path)
+        write_report(tsv, h5, out)
         assert out.exists()

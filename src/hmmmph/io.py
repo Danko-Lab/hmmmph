@@ -1,4 +1,7 @@
-"""io functions for motifs and attributions."""
+"""
+I/O helpers: load motifs from TFModisco HDF5, seqlet windows for sigma2 estimation,
+attribution maps from npz files, and write annotations to TSV.
+"""
 
 from __future__ import annotations
 
@@ -174,6 +177,79 @@ def load_seqlet_windows(
                     windows.append((motif, hyp[i].T))
 
     return windows
+
+
+def load_contrib_scores(
+    h5_path: str | Path,
+    pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+) -> dict[str, np.ndarray]:
+    """Load per-pattern actual contribution score arrays from a TFModisco H5 file.
+
+    Parameters
+    ----------
+    h5_path : str or Path
+        Path to the TFModisco ``.h5`` output file.
+    pattern_groups : tuple[str, ...]
+        HDF5 groups to read from.
+
+    Returns
+    -------
+    dict[str, np.ndarray]
+        Mapping from motif name to ``contrib_scores`` array of shape ``(4, L)``.
+        Patterns missing the dataset are silently omitted.
+    """
+    scores: dict[str, np.ndarray] = {}
+    with h5py.File(h5_path, "r") as f:
+        for group_name in pattern_groups:
+            if group_name not in f:
+                continue
+            prefix = "pos" if "pos" in group_name else "neg"
+            for pattern_key in _sorted_pattern_keys(f[group_name]):
+                name = f"{prefix}_{pattern_key}"
+                p = f[group_name][pattern_key]
+                if "contrib_scores" in p:
+                    scores[name] = np.array(p["contrib_scores"], dtype=np.float64).T
+    return scores
+
+
+def load_seqlet_counts(
+    h5_path: str | Path,
+    pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+) -> dict[str, int]:
+    """Return the number of TFModisco seqlets per motif.
+
+    Parameters
+    ----------
+    h5_path : str or Path
+        Path to the TFModisco ``.h5`` output file.
+    pattern_groups : tuple[str, ...]
+        HDF5 groups to read from.
+
+    Returns
+    -------
+    dict[str, int]
+        Mapping from motif name (e.g. ``"pos_pattern_0"``) to seqlet count.
+        Patterns with no seqlet data get count 0.
+    """
+    counts: dict[str, int] = {}
+    with h5py.File(h5_path, "r") as f:
+        for group_name in pattern_groups:
+            if group_name not in f:
+                continue
+            prefix = "pos" if "pos" in group_name else "neg"
+            for pattern_key in _sorted_pattern_keys(f[group_name]):
+                name = f"{prefix}_{pattern_key}"
+                p = f[group_name][pattern_key]
+                seqlets_grp = p.get("seqlets")
+                if seqlets_grp is None:
+                    counts[name] = 0
+                elif "example_idx" in seqlets_grp:
+                    counts[name] = int(seqlets_grp["example_idx"].shape[0])
+                elif "hypothetical_contribs" in seqlets_grp:
+                    counts[name] = int(seqlets_grp["hypothetical_contribs"].shape[0])
+                else:
+                    counts[name] = 0
+    return counts
 
 
 def load_attribution_maps(

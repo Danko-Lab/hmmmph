@@ -230,6 +230,25 @@ class TestMotifScoreTrack:
         # Here we simply check the planted position score is higher for tight sigma2.
         assert scores_tight[5] > scores_loose[5]
 
+    def test_llr_near_zero_on_random_window(self):
+        """LLR attribution term should be near zero on a random (zero-mean) window."""
+        rng = np.random.default_rng(42)
+        L, N = 10, 100
+        motif = make_motif(L=L, seed=10)
+        # Random noise window — no motif signal planted
+        attr = rng.standard_normal((4, N)) * 0.01
+        base_idx = np.zeros(N, dtype=int)
+        scores, _ = motif_score_track(attr, base_idx, motif, sigma2=1.0)
+        # LLR term = explained / (2*sigma2) ≥ 0; PWM term is constant (uniform base_idx)
+        # On noise, explained ≈ 0 → scores ≈ PWM constant; must be much smaller than
+        # a genuine signal window
+        # Plant a genuine signal for comparison
+        attr_signal = np.zeros((4, N))
+        attr_signal[:, 50 : 50 + L] = 3.0 * motif.mean_hyp_contrib
+        scores_signal, _ = motif_score_track(attr_signal, base_idx, motif, sigma2=1.0)
+        assert scores_signal[50] > scores.max()
+
+
 
 # ---------------------------------------------------------------------------
 # background_score_track

@@ -225,7 +225,7 @@ class TestParser:
             "annotate",
             "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
         ])
-        assert args.sigma2_floor_frac == 0.1
+        assert args.sigma2_floor_frac == 1.0
 
     def test_min_snr_default(self):
         parser = _build_parser()

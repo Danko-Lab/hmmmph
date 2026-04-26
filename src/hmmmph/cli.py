@@ -141,12 +141,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ann.add_argument(
         "--sigma2-floor-frac",
         type=float,
-        default=0.1,
+        default=1.0,
         metavar="FRAC",
         help=(
             "Floor each motif's sigma2 at FRAC * sigma2_bg after raising sigma2_bg "
-            "to at least median(sigma2). Prevents degenerate neg patterns from getting "
-            "a structural scoring advantage. Default: 0.1."
+            "to at least median(sigma2). Default 1.0 ensures sigma2_m >= sigma2_bg, "
+            "eliminating the normalization bonus that causes degenerate neg patterns "
+            "to be called on near-zero attribution windows."
         ),
     )
     ann.add_argument(

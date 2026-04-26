@@ -32,14 +32,14 @@ See `notes/idea_log.md` for full design discussion and `notes/implementation_pla
 - **Emission:** $p_m(b_i \mid j) \times \prod_{b'} \mathcal{N}(a_{i,b'} \mid \hat\alpha \cdot F_{m}[b', j],\ \sigma^2)$, where template $F_m$ is `mean_hyp_contrib` from TFModisco and amplitude $\hat\alpha$ is analytically optimized out (closed-form MLE)
 - **Inference:** Viterbi (best segmentation); forward-backward deferred to v2
 
-**Implementation status:** all phases complete — 200 tests passing.
+**Implementation status:** all phases complete — 220 tests passing.
 
 **Source layout:**
 
 - `src/hmmmph/types.py` — `Motif`, `AttributionMap`, `Annotation` dataclasses
 - `src/hmmmph/emission.py` — score matrix precomputation (vectorized, no loops over positions)
 - `src/hmmmph/viterbi.py` — semi-Markov Viterbi decoder; `viterbi()` (raw DP) and `annotate()` (public API)
-- `src/hmmmph/params.py` — `HMMParams`, `fit_sigma2`, `fit_sigma2_bg`, `make_trans_motif`
+- `src/hmmmph/params.py` — `HMMParams`, `fit_sigma2`, `fit_sigma2_bg`, `apply_sigma2_floor`, `make_trans_motif`
 - `src/hmmmph/io.py` — TFModisco HDF5 I/O; npz loading with `arr_0`-first fallback
 - `src/hmmmph/cli.py` — `hmmmph annotate` and `hmmmph report` subcommands
 - `src/hmmmph/report.py` — self-contained HTML report (sequence logos, alpha histograms, co-occurrence heatmap)

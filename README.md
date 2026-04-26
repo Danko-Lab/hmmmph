@@ -43,6 +43,9 @@ hmmmph annotate \
 #   --pattern-groups pos_patterns neg_patterns
 #   --indices 0 1 2          annotate a subset of sequences
 #   --keep-negative-alpha    retain anti-pattern hits (filtered by default)
+#   --sigma2-floor-frac 0.1  floor per-motif sigma2 at FRAC * sigma2_bg (default: 0.1)
+#   --min-snr 0.05           drop motifs with ||F||²/(4·L·sigma2) below threshold (default: 0.05)
+#   --workers N              parallel worker processes (default: 1)
 ```
 
 Output is a TSV with columns: `sequence_id`, `motif_name`, `start`, `end`, `alpha`, `log_score`.
@@ -73,7 +76,15 @@ for a in anns:
     print(a.motif_name, a.start, a.end, a.alpha)
 ```
 
-Parameters are auto-estimated by the CLI; for the API use `fit_sigma2`, `fit_sigma2_bg`, and `make_trans_motif` from `hmmmph.params`.
+Parameters are auto-estimated by the CLI; for the API use `fit_sigma2`, `fit_sigma2_bg`, `apply_sigma2_floor`, and `make_trans_motif` from `hmmmph.params`.
+
+## Calibration on real data
+
+Sequence-to-function models concentrate attribution signal at binding sites, leaving most positions near-zero. This means `fit_sigma2_bg` (which samples randomly from full-length sequences) returns a much smaller value than `fit_sigma2` (which works from within-peak seqlet residuals). Without correction this causes pos patterns to face a large normalization penalty vs background (undercounting) and degenerate neg patterns with weak templates to score above background at every window (overcounting).
+
+The CLI applies `apply_sigma2_floor` automatically: it raises `sigma2_bg` to at least `median(sigma2_m)` and floors each per-motif `sigma2` to `--sigma2-floor-frac * sigma2_bg` (default 0.1). The `--min-snr` filter drops motifs whose template energy is too small to discriminate signal from noise regardless of `sigma2` choice.
+
+These defaults are conservative and should be safe across model types (profile-head, counts-head, etc.).
 
 ## Short-motif behavior
 
@@ -87,7 +98,7 @@ Short initiator elements (CA/TA dinucleotides, L=2) are common and important in 
 
 ## Status
 
-All implementation phases complete. 200 tests passing.
+All implementation phases complete. 220 tests passing.
 
 ## Development
 

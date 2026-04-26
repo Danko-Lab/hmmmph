@@ -207,16 +207,18 @@ class TestMakeTransMotif:
         motifs = [make_motif(L=6, seed=i) for i in range(5)]
         assert make_trans_motif(motifs).sum() < 1.0
 
-    def test_sum_less_than_one_many_long_motifs(self):
-        """K=100 motifs of length 20 would overflow without clamping."""
+    def test_sum_less_than_one_many_motifs(self):
+        """K=100 motifs with expected_gap=20 gives sum=0.05, well below 1."""
         motifs = [make_motif(L=20, seed=i) for i in range(100)]
-        assert make_trans_motif(motifs, expected_gap=20.0).sum() < 1.0
+        pi = make_trans_motif(motifs, expected_gap=20.0)
+        assert pi.sum() < 1.0
+        np.testing.assert_allclose(pi.sum(), 1 / 20.0, rtol=1e-10)
 
-    def test_proportional_to_length(self):
+    def test_equal_for_different_lengths(self):
         short = Motif(name="s", pwm=np.full((4, 4), 0.25), mean_hyp_contrib=np.zeros((4, 4)))
         long_ = Motif(name="l", pwm=np.full((4, 8), 0.25), mean_hyp_contrib=np.zeros((4, 8)))
         pi = make_trans_motif([short, long_], expected_gap=100.0)
-        np.testing.assert_allclose(pi[1] / pi[0], 2.0, rtol=1e-10)
+        np.testing.assert_allclose(pi[1] / pi[0], 1.0, rtol=1e-10)
 
     def test_output_shape(self):
         motifs = [make_motif(L=5, seed=i) for i in range(3)]

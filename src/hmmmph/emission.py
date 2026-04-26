@@ -1,4 +1,7 @@
-""" """
+"""
+Emission score computation: PWM log-scores, CWM sliding inner products, and score
+matrix precomputation for all motifs and background.
+"""
 
 from __future__ import annotations
 
@@ -155,25 +158,21 @@ def motif_score_track(
     motif: Motif,
     sigma2: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Log-emission scores and MLE amplitudes for all valid starting positions.
+    """Gaussian log-emission scores and MLE amplitudes for all valid starting positions.
 
     Uses vector (hypothetical attribution) mode: all 4 channels contribute to
-    the emission. The emission at start position i given amplitude alpha is:
-
-        sum_{j=0}^{L-1} [ log p_m(b_{i+j} | j)
-            + sum_b log N(attr[b, i+j] | alpha * F[b, j], sigma2) ]
-
-    Alpha is analytically optimised out. At the MLE:
+    the emission. The Gaussian log-likelihood marginalises over the amplitude
+    by substituting the closed-form MLE alpha_hat:
 
         alpha_hat_i = <A_i, F>_F / ||F||_F^2
 
-    The Gaussian log-score simplifies to:
+        log p(A_i | motif, sigma2) = -2L * log(2*pi*sigma2)
+                                      - (||A_i||^2 - <A_i,F>^2/||F||^2) / (2*sigma2)
 
-        -2L * log(2*pi*sigma2)
-        - (||A_i||_F^2 - <A_i,F>_F^2 / ||F||_F^2) / (2*sigma2)
-
-    which involves only two sliding-window quantities, both computed without
-    looping over sequence positions.
+    This preserves the L-proportional residual penalty that is essential for
+    correct calibration: for noise windows under a tight sigma2, the penalty
+    -(sq_sum - explained)/(2*sigma2) is large and negative, so smaller sigma2
+    reliably suppresses spurious annotations rather than inflating them.
 
     Parameters
     ----------
@@ -190,12 +189,13 @@ def motif_score_track(
     Returns
     -------
     scores:
-        Shape (N - L + 1,). Log-emission at MLE alpha for each start position.
+        Shape (N - L + 1,). Gaussian log-emission + PWM log-score at MLE
+        alpha for each start position.
     alphas:
         Shape (N - L + 1,). MLE amplitude estimate for each start position.
     """
     F = motif.mean_hyp_contrib  # (4, L)
-    L = motif.length
+    L = F.shape[1]
 
     F_sq_norm = float((F**2).sum())  # ||F||_F^2
 
@@ -205,13 +205,11 @@ def motif_score_track(
     # MLE alpha at each position
     alphas = inner / F_sq_norm  # (N-L+1,)
 
-    # Gaussian log-score at MLE alpha
-    # = -4L/2 * log(2pi*sigma2) - 1/(2*sigma2) * (||A_i||^2 - <A_i,F>^2/||F||^2)
+    # Sliding squared Frobenius norm of each L-window
     sq_sum = _sliding_sq_sum(attr, L)  # (N-L+1,)
-    # Squared projection onto the template direction: <A_i,F>^2 / ||F||^2.
-    # The residual squared norm is sq_sum - explained = ||A_i - alpha_hat*F||_F^2.
+
+    # Gaussian log-likelihood at MLE alpha: normalization + residual term
     explained = inner**2 / F_sq_norm  # (N-L+1,)
-    # Prefactor: 4 channels × L positions × (-1/2) per Gaussian = -2L.
     log_attr = -2.0 * L * (_LOG2PI + np.log(sigma2)) - (sq_sum - explained) / (2.0 * sigma2)
 
     # Log-PWM sequence score

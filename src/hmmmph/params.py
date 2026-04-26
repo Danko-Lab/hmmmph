@@ -1,4 +1,7 @@
-"""Class for storing learned parameters by the HMM."""
+"""
+HMM parameters dataclass and routines for estimating emission variance (sigma2) and
+transition probabilities.
+"""
 
 from __future__ import annotations
 
@@ -221,18 +224,18 @@ def fit_sigma2_bg(background_windows: list[np.ndarray]) -> float:
 def apply_sigma2_floor(
     sigma2: np.ndarray,
     sigma2_bg: float,
-    floor_frac: float = 0.1,
+    floor_frac: float = 1.0,
 ) -> tuple[float, np.ndarray]:
-    """Floor sigma2_bg and per-motif sigma2 to prevent normalization collapse.
-
-    When sigma2_bg << sigma2_m (e.g. quiet profile-head attributions), the
-    background normalization constant dominates and pos motifs can never beat
-    background. When sigma2_m ≈ sigma2_bg (degenerate neg patterns with weak
-    templates), their normalization constant matches background exactly, giving
-    them a structural scoring advantage at every window.
+    """Floor sigma2_bg and per-motif sigma2 to prevent normalization bonus collapse.
 
     Raises sigma2_bg to at least median(sigma2), then floors each per-motif
     sigma2 at floor_frac * sigma2_bg.
+
+    The default floor_frac=1.0 ensures sigma2_m >= sigma2_bg for all motifs.
+    This is critical: when sigma2_m < sigma2_bg, the motif log-likelihood gains
+    a normalization bonus +2L*log(sigma2_bg/sigma2_m) that can dominate on
+    near-zero attribution windows, causing degenerate neg patterns to be called
+    everywhere. floor_frac=1.0 eliminates that bonus entirely.
 
     Parameters
     ----------
@@ -241,7 +244,7 @@ def apply_sigma2_floor(
     sigma2_bg : float
         Background variance estimate from fit_sigma2_bg.
     floor_frac : float
-        Minimum ratio sigma2_m / sigma2_bg. Default: 0.1.
+        Minimum ratio sigma2_m / sigma2_bg. Default: 1.0 (sigma2_m >= sigma2_bg).
 
     Returns
     -------
@@ -258,27 +261,37 @@ def make_trans_motif(
 ) -> np.ndarray:
     """Compute heuristic background-to-motif transition probabilities.
 
-    Uses the formula:
+    Each motif gets equal probability:
 
-        pi_m = L_m / (K * expected_gap)
+        pi_m = 1 / (K * expected_gap)   →   sum(pi_m) = 1 / expected_gap
 
-    where L_m is the length of motif m, K is the total number of motifs, and
-    expected_gap is the expected number of background positions between
-    consecutive motif instances. The K in the denominator means all motifs
-    share the available transition probability mass, so the total density
-    stays proportional to mean(L_m) / expected_gap regardless of K.
+    ``expected_gap`` is the expected number of background positions between
+    any two consecutive motif instances (regardless of type).  With this
+    formulation ``log(1 - sum_pi) ≈ -1/expected_gap`` per background
+    position, and the Viterbi threshold for calling a motif over background
+    for L positions is approximately:
+
+        L / expected_gap + log(K * expected_gap)  nats
+
+    For expected_gap=20 and K=150 this is ~9.5 nats — only genuine attribution
+    signal can overcome that cost.
+
+    With the old formula ``pi_m = L_m / (K * expected_gap)`` the sum was
+    ``mean(L) / expected_gap``.  For K=150 motifs of L=30 and expected_gap=20
+    that gave sum=1.5 → rescaled to 0.99, making log_stay = log(0.01) = -4.6
+    per position and granting a -133 nat net advantage to calling any motif
+    over background.  Every zero-attribution window was called as a motif.
 
     If the raw values sum to >= 1 they are rescaled so that sum = 0.99,
-    preserving relative weights while satisfying the hard constraint
-    sum(trans_motif) < 1 required by the Viterbi decoder.
+    preserving relative weights.
 
     Parameters
     ----------
     motifs : list[Motif]
         The K motifs.
     expected_gap : float
-        Expected number of background base pairs between consecutive motif
-        instances. Default: 20.
+        Expected number of background base pairs between any two consecutive
+        motif instances. Default: 20.
 
     Returns
     -------
@@ -296,8 +309,7 @@ def make_trans_motif(
         raise ValueError(f"expected_gap must be positive; got {expected_gap}")
 
     K = len(motifs)
-    lengths = np.array([m.length for m in motifs], dtype=float)
-    pi = lengths / (K * expected_gap)
+    pi = np.ones(K, dtype=float) / (K * expected_gap)
 
     total = float(pi.sum())
     if total >= 1.0:
