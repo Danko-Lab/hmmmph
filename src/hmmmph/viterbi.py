@@ -59,40 +59,25 @@ def _viterbi_dp_scalar(
     N = scores.shape[1]
     NEG_INF = -np.inf
 
-    v_bg = np.full(N + 1, NEG_INF)
-    v_bg[0] = 0.0
-    v_mot = np.full((K, N), NEG_INF)
-    back_bg = np.full(N + 1, -1, dtype=np.int64)
+    best = np.full(N + 1, NEG_INF)
+    best[0] = 0.0
+    back = np.full(N + 1, -2, dtype=np.int64)  # -1 background, >=0 motif index
 
-    for i in range(N):
-        # --- Motif states ending at i; track best inline ---
-        best_mot_val = NEG_INF
-        best_mot_m = 0
+    for end in range(1, N + 1):
+        i = end - 1
+        best_val = best[end - 1] + log_stay + scores[K, i]
+        best_prev = -1
+
         for m in range(K):
-            start_m = i + 1 - lengths[m]
+            start_m = end - lengths[m]
             if start_m >= 0:
-                c = v_bg[start_m] + log_trans[m] + scores[m, start_m]
-                v_mot[m, i] = c
-                if c > best_mot_val:
-                    best_mot_val = c
-                    best_mot_m = m
+                c = best[start_m] + log_trans[m] + scores[m, start_m]
+                if c > best_val:
+                    best_val = c
+                    best_prev = m
 
-        # --- Background state at i+1 ---
-        opt_stay = v_bg[i] + log_stay
-        if opt_stay >= best_mot_val:
-            v_bg[i + 1] = scores[K, i] + opt_stay
-            back_bg[i + 1] = -1
-        else:
-            v_bg[i + 1] = scores[K, i] + best_mot_val
-            back_bg[i + 1] = best_mot_m
-
-    # --- Best final state ---
-    best_val = v_bg[N]
-    final_mot = -1
-    for m in range(K):
-        if v_mot[m, N - 1] > best_val:
-            best_val = v_mot[m, N - 1]
-            final_mot = m
+        best[end] = best_val
+        back[end] = best_prev
 
     # --- Traceback — write into pre-allocated output arrays ---
     ann_starts = np.empty(N, dtype=np.int64)
@@ -102,21 +87,9 @@ def _viterbi_dp_scalar(
     ann_log_scores = np.empty(N, dtype=np.float64)
     n_found = 0
 
-    if final_mot >= 0:
-        m = final_mot
-        start = N - lengths[m]
-        ann_starts[n_found] = start
-        ann_ends[n_found] = N
-        ann_mot_idx[n_found] = m
-        ann_alphas[n_found] = alphas[m, start]
-        ann_log_scores[n_found] = scores[m, start]
-        n_found += 1
-        idx = start
-    else:
-        idx = N
-
+    idx = N
     while idx > 0:
-        prev = back_bg[idx]
+        prev = back[idx]
         if prev == -1:
             idx -= 1
         else:
@@ -160,38 +133,28 @@ def _viterbi_dp_np(
     NEG_INF = -np.inf
     mot_idx = np.arange(K)
 
-    v_bg = np.full(N + 1, NEG_INF)
-    v_bg[0] = 0.0
-    v_mot = np.full((K, N), NEG_INF)
-    back_bg = np.full(N + 1, -1, dtype=np.int64)
+    best = np.full(N + 1, NEG_INF)
+    best[0] = 0.0
+    back = np.full(N + 1, -2, dtype=np.int64)
 
-    for i in range(N):
-        # Vectorized motif update over K
-        starts_k = i + 1 - lengths  # (K,)
+    for end in range(1, N + 1):
+        i = end - 1
+        starts_k = end - lengths  # (K,)
         valid = starts_k >= 0
+        best_val = float(best[end - 1] + log_stay + scores[K, i])
+        best_prev = -1
+
         if valid.any():
             safe = np.where(valid, starts_k, 0)
-            candidates = v_bg[safe] + log_trans + scores[mot_idx, safe]
-            v_mot[:, i] = np.where(valid, candidates, NEG_INF)
+            candidates = best[safe] + log_trans + scores[mot_idx, safe]
+            masked = np.where(valid, candidates, NEG_INF)
+            best_mot_val = float(masked.max())
+            if best_mot_val > best_val:
+                best_val = best_mot_val
+                best_prev = int(masked.argmax())
 
-        # Background update
-        opt_stay = v_bg[i] + log_stay
-        best_mot_val = float(v_mot[:, i].max())
-        best_mot_m = int(v_mot[:, i].argmax())
-        if opt_stay >= best_mot_val:
-            v_bg[i + 1] = scores[K, i] + opt_stay
-            back_bg[i + 1] = -1
-        else:
-            v_bg[i + 1] = scores[K, i] + best_mot_val
-            back_bg[i + 1] = best_mot_m
-
-    # Best final state
-    best_val = float(v_bg[N])
-    final_mot = -1
-    for m in range(K):
-        if float(v_mot[m, N - 1]) > best_val:
-            best_val = float(v_mot[m, N - 1])
-            final_mot = m
+        best[end] = best_val
+        back[end] = best_prev
 
     # Traceback — same structure as _viterbi_dp
     ann_starts = np.empty(N, dtype=np.int64)
@@ -201,21 +164,9 @@ def _viterbi_dp_np(
     ann_log_scores = np.empty(N, dtype=np.float64)
     n_found = 0
 
-    if final_mot >= 0:
-        m = final_mot
-        start = N - int(lengths[m])
-        ann_starts[n_found] = start
-        ann_ends[n_found] = N
-        ann_mot_idx[n_found] = m
-        ann_alphas[n_found] = alphas[m, start]
-        ann_log_scores[n_found] = scores[m, start]
-        n_found += 1
-        idx = start
-    else:
-        idx = N
-
+    idx = N
     while idx > 0:
-        prev = int(back_bg[idx])
+        prev = int(back[idx])
         if prev == -1:
             idx -= 1
         else:
@@ -245,15 +196,18 @@ def viterbi(
     state (emits one position at a time) and K motif states (each consumes
     exactly L_m consecutive positions when entered).
 
-    DP recurrence (log-space), using a shifted index where ``V_bg[j]`` is the
-    best log-prob having consumed exactly ``j`` positions with position ``j-1``
-    in background, and ``V_bg[0] = 0`` is the empty-prefix sentinel:
+    DP recurrence (log-space) over consumed prefix length ``j``, where ``V[j]``
+    is the best log-probability for the first ``j`` positions and ``V[0] = 0``
+    is the empty-prefix sentinel:
 
-        V_bg[i+1] = scores[K, i] + max(V_bg[i] + log_stay,
-                                        max_m V_mot[m, i])
+        V[j] = max(
+            V[j-1] + log_stay + scores[K, j-1],
+            max_m V[j-L_m] + log_pi_m + scores[m, j-L_m]
+        )
 
-        V_mot[m, i] = scores[m, start] + V_bg[start] + log_pi_m
-                      where start = i + 1 - L_m
+    A motif of length ``L_m`` that ends at prefix ``j`` therefore competes
+    directly against the background path for the same consumed prefix, rather
+    than being combined with an extra background emission at its terminal base.
 
     Dispatches to the fastest available kernel:
 
@@ -328,6 +282,7 @@ def annotate(
     sigma2_bg: float = 1.0,
     bg_freqs: np.ndarray | None = None,
     filter_negative_alpha: bool = True,
+    min_alpha: float = 0.0,
 ) -> list[Annotation]:
     """Score and decode an attribution map in one call.
 
@@ -352,6 +307,10 @@ def annotate(
         If True (default), drop annotations whose alpha <= 0. These are
         anti-pattern matches (attribution anti-correlated with template)
         and are biologically meaningless.
+    min_alpha:
+        Minimum alpha threshold applied after decoding. Annotations with
+        ``alpha < min_alpha`` are dropped. Default 0.0 keeps all positive-alpha
+        annotations after the anti-pattern filter.
 
     Returns
     -------
@@ -365,4 +324,6 @@ def annotate(
     anns = viterbi(scores, alphas, motifs, trans_motif)
     if filter_negative_alpha:
         anns = [a for a in anns if a.alpha > 0]
+    if min_alpha > 0.0:
+        anns = [a for a in anns if a.alpha >= min_alpha]
     return anns

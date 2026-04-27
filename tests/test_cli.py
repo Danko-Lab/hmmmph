@@ -234,6 +234,7 @@ class TestParser:
             "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
         ])
         assert args.min_snr == 0.05
+        assert args.min_alpha == 0.0
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
@@ -252,6 +253,15 @@ class TestParser:
             "--min-snr", "0.5",
         ])
         assert args.min_snr == 0.5
+
+    def test_min_alpha_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--min-alpha", "0.25",
+        ])
+        assert args.min_alpha == 0.25
 
     def test_missing_required_arg_raises(self):
         parser = _build_parser()
@@ -351,6 +361,19 @@ class TestRunAnnotate:
         _run_annotate(args)
         assert out.exists()
 
+    def test_min_alpha_filters_written_annotations(self, tmp_path):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out),
+            "--min-alpha", "2.0",
+        ])
+        _run_annotate(args)
+        lines = out.read_text().splitlines()[1:]
+        assert all(float(line.split("\t")[4]) >= 2.0 for line in lines)
+
     def test_only_pos_patterns(self, tmp_path):
         """--pattern-groups pos_patterns should restrict motif loading."""
         h5, attr, ohe, out, _ = self._setup(tmp_path)
@@ -421,6 +444,9 @@ class TestRunAnnotate:
             "--workers", "2",
         ])
         _run_annotate(args1)
-        _run_annotate(args2)
+        try:
+            _run_annotate(args2)
+        except (NotImplementedError, PermissionError):
+            pytest.skip("multiprocessing semaphores unavailable in this environment")
 
         assert out1.read_text() == out2.read_text()

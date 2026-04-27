@@ -16,7 +16,7 @@ from hmmmph.viterbi import annotate
 
 def _annotate_one(task: tuple) -> list:
     """Top-level worker for ProcessPoolExecutor; must be module-level to be picklable."""
-    am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg = task
+    am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg, min_alpha = task
     return annotate(
         am,
         motifs,
@@ -24,6 +24,7 @@ def _annotate_one(task: tuple) -> list:
         sigma2=sigma2,
         sigma2_bg=sigma2_bg,
         filter_negative_alpha=filter_neg,
+        min_alpha=min_alpha,
     )
 
 
@@ -139,6 +140,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Keep annotations with alpha <= 0 (anti-pattern matches). Filtered by default.",
     )
     ann.add_argument(
+        "--min-alpha",
+        type=float,
+        default=0.0,
+        metavar="A",
+        help=(
+            "Minimum alpha threshold applied after decoding. Useful for suppressing "
+            "weak positive-alpha matches that survive the anti-pattern filter."
+        ),
+    )
+    ann.add_argument(
         "--sigma2-floor-frac",
         type=float,
         default=1.0,
@@ -222,7 +233,10 @@ def _run_annotate(args: argparse.Namespace) -> None:
         )
 
     filter_neg = not args.keep_negative_alpha
-    tasks = [(am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg) for am in attr_maps]
+    tasks = [
+        (am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg, args.min_alpha)
+        for am in attr_maps
+    ]
 
     pool = ProcessPoolExecutor(max_workers=args.workers) if args.workers > 1 else None
     try:

@@ -196,6 +196,28 @@ class TestAnnotate:
             (a.start, a.end, a.motif_name) for a in expected
         ]
 
+    def test_min_alpha_filters_output(self):
+        motif = make_motif(L=5, seed=10)
+        attr_map = make_planted_attr_map(motif, planted=7, N=25, seed=10)
+        anns_lo = annotate(
+            attr_map,
+            [motif],
+            trans_motif=0.1,
+            sigma2=0.01,
+            sigma2_bg=1.0,
+            min_alpha=0.0,
+        )
+        anns_hi = annotate(
+            attr_map,
+            [motif],
+            trans_motif=0.1,
+            sigma2=0.01,
+            sigma2_bg=1.0,
+            min_alpha=2.0,
+        )
+        assert all(a.alpha >= 2.0 for a in anns_hi)
+        assert {(a.start, a.end) for a in anns_hi} <= {(a.start, a.end) for a in anns_lo}
+
     def test_no_motifs(self):
         attr_map = AttributionMap(sequence="ACGTACGT", attributions=np.zeros((4, 8)))
         assert annotate(attr_map, [], trans_motif=0.1) == []
