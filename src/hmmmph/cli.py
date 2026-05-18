@@ -9,6 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 from tqdm import tqdm
 
+from hmmmph.calibration import make_sigma2_calibration_inputs
 from hmmmph.emission import information_content
 from hmmmph.io import load_attribution_maps, load_motifs, load_seqlet_windows, write_annotations
 from hmmmph.params import HMMParams, apply_sigma2_floor, fit_sigma2, fit_sigma2_bg, make_trans_motif
@@ -163,6 +164,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     ann.add_argument(
+        "--sigma2-cwm-trim-threshold",
+        type=float,
+        default=0.3,
+        metavar="FRAC",
+        help=(
+            "CWM support threshold used to crop seqlet windows for sigma2 fitting only. "
+            "Default 0.3 matches the TF-MoDISco CWM trimming convention; 0.0 disables "
+            "calibration-window cropping."
+        ),
+    )
+    ann.add_argument(
         "--min-snr",
         type=float,
         default=0.05,
@@ -231,7 +243,26 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     if verbose:
         print("Estimating parameters ...", flush=True)
-    sigma2 = fit_sigma2(motifs, windows)
+    calib_motifs, calib_windows, calib_spans = make_sigma2_calibration_inputs(
+        motifs,
+        windows,
+        threshold=args.sigma2_cwm_trim_threshold,
+    )
+    sigma2 = fit_sigma2(calib_motifs, calib_windows)
+    if verbose:
+        calib_lengths = np.array([end - start for start, end in calib_spans.values()])
+        trimmed = sum(
+            1
+            for motif in motifs
+            if (calib_spans[motif.name][1] - calib_spans[motif.name][0]) < motif.length
+        )
+        print(
+            "  sigma2 calibration spans: "
+            f"{trimmed}/{len(motifs)} trimmed; "
+            f"length min/median/max="
+            f"{calib_lengths.min()}/{np.median(calib_lengths):.1f}/{calib_lengths.max()}",
+            flush=True,
+        )
     bg_windows = _sample_bg_windows(attr_maps)
     sigma2_bg = fit_sigma2_bg(bg_windows)
 

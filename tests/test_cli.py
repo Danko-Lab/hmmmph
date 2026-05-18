@@ -8,10 +8,8 @@ import numpy as np
 import pytest
 
 from hmmmph.cli import _build_parser, _run_annotate, _sample_bg_windows
-from hmmmph.io import load_attribution_maps
-from hmmmph.types import Annotation, AttributionMap, Motif
+from hmmmph.types import AttributionMap, Motif
 from hmmmph.viterbi import annotate
-
 
 # ---------------------------------------------------------------------------
 # Shared synthetic data helpers
@@ -246,6 +244,7 @@ class TestParser:
         assert args.min_mean_ic == 0.0
         assert args.min_informative_cols == 0
         assert args.informative_ic_threshold == 0.5
+        assert args.sigma2_cwm_trim_threshold == 0.3
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
@@ -273,6 +272,15 @@ class TestParser:
             "--min-alpha", "0.25",
         ])
         assert args.min_alpha == 0.25
+
+    def test_sigma2_cwm_trim_threshold_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--sigma2-cwm-trim-threshold", "0.0",
+        ])
+        assert args.sigma2_cwm_trim_threshold == 0.0
 
     def test_ic_filter_flags(self):
         parser = _build_parser()

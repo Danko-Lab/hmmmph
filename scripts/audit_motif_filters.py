@@ -7,6 +7,7 @@ import argparse
 import csv
 from pathlib import Path
 
+from hmmmph.calibration import cwm_support_span
 from hmmmph.emission import information_content
 from hmmmph.io import load_motifs, load_seqlet_counts
 
@@ -15,7 +16,10 @@ def _load_motif_report(path: Path | None) -> dict[str, dict[str, str]]:
     if path is None:
         return {}
     with path.open() as fh:
-        return {row["motif_name"].replace("patterns.", "_"): row for row in csv.DictReader(fh, delimiter="\t")}
+        return {
+            row["motif_name"].replace("patterns.", "_"): row
+            for row in csv.DictReader(fh, delimiter="\t")
+        }
 
 
 def main() -> None:
@@ -42,10 +46,19 @@ def main() -> None:
         help="Per-column IC threshold used to count informative columns.",
     )
     parser.add_argument(
+        "--sigma2-cwm-trim-threshold",
+        type=float,
+        default=0.3,
+        help="CWM support threshold used to report sigma2 calibration spans.",
+    )
+    parser.add_argument(
         "--top-n",
         type=int,
         default=0,
-        help="If > 0, keep only the top N motifs ranked by hits/seqlets ratio when motif-report is given.",
+        help=(
+            "If > 0, keep only the top N motifs ranked by hits/seqlets ratio "
+            "when motif-report is given."
+        ),
     )
     args = parser.parse_args()
 
@@ -56,10 +69,19 @@ def main() -> None:
     rows: list[dict[str, str | int | float]] = []
     for motif in motifs:
         ic = information_content(motif.pwm)
+        start, end = (
+            (0, motif.length)
+            if args.sigma2_cwm_trim_threshold <= 0.0
+            else cwm_support_span(motif, args.sigma2_cwm_trim_threshold)
+        )
         row: dict[str, str | int | float] = {
             "motif_name": motif.name,
             "length": motif.length,
             "seqlets_h5": seqlet_counts.get(motif.name, 0),
+            "sigma2_calib_start": start,
+            "sigma2_calib_end": end,
+            "sigma2_calib_len": end - start,
+            "sigma2_calib_frac": (end - start) / motif.length if motif.length else 0.0,
             "mean_ic": float(ic.mean()),
             "max_ic": float(ic.max()),
             "informative_cols": int((ic >= args.informative_ic_threshold).sum()),
@@ -94,6 +116,10 @@ def main() -> None:
         "motif_name",
         "length",
         "seqlets_h5",
+        "sigma2_calib_start",
+        "sigma2_calib_end",
+        "sigma2_calib_len",
+        "sigma2_calib_frac",
         "mean_ic",
         "max_ic",
         "informative_cols",

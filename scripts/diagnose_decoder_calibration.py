@@ -17,14 +17,15 @@ shift, the two summaries should diverge sharply on the real data.
 from __future__ import annotations
 
 import argparse
+import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-import sys
 
 import numpy as np
 
+from hmmmph.calibration import make_sigma2_calibration_inputs
 from hmmmph.emission import score_matrix
 from hmmmph.io import (
     load_attribution_maps,
@@ -284,6 +285,15 @@ def main() -> None:
     )
     parser.add_argument("--expected-gap", type=float, default=20.0)
     parser.add_argument("--sigma2-floor-frac", type=float, default=1.0)
+    parser.add_argument(
+        "--sigma2-cwm-trim-threshold",
+        type=float,
+        default=0.3,
+        help=(
+            "CWM support threshold used to crop seqlet windows for sigma2 fitting only. "
+            "Use 0.0 to disable calibration-window cropping."
+        ),
+    )
     parser.add_argument("--min-snr", type=float, default=0.05)
     parser.add_argument("--max-bg-windows", type=int, default=20_000)
     parser.add_argument("--seed", type=int, default=0)
@@ -329,7 +339,18 @@ def main() -> None:
     attr_maps = load_attribution_maps(args.attr, args.ohe, indices=indices)
 
     print("Fitting parameters...")
-    sigma2 = fit_sigma2(motifs, windows)
+    calib_motifs, calib_windows, calib_spans = make_sigma2_calibration_inputs(
+        motifs,
+        windows,
+        threshold=args.sigma2_cwm_trim_threshold,
+    )
+    sigma2 = fit_sigma2(calib_motifs, calib_windows)
+    calib_lengths = np.array([end - start for start, end in calib_spans.values()])
+    trimmed = sum(
+        1
+        for motif in motifs
+        if (calib_spans[motif.name][1] - calib_spans[motif.name][0]) < motif.length
+    )
     bg_windows = _sample_bg_windows(
         attr_maps,
         max_windows=args.max_bg_windows,
@@ -358,6 +379,9 @@ def main() -> None:
         f"sigma2_median={np.median(sigma2):.6g}",
         f"sigma2_max={sigma2.max():.6g}",
         f"sum_pi={trans_motif.sum():.6g}",
+        f"sigma2_calib_trimmed={trimmed}/{len(motifs)}",
+        f"sigma2_calib_len_min_median_max="
+        f"{calib_lengths.min()}/{np.median(calib_lengths):.1f}/{calib_lengths.max()}",
     )
 
     current_anns: list[Annotation] = []
