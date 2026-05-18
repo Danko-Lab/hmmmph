@@ -9,6 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 from tqdm import tqdm
 
+from hmmmph.emission import information_content
 from hmmmph.io import load_attribution_maps, load_motifs, load_seqlet_windows, write_annotations
 from hmmmph.params import HMMParams, apply_sigma2_floor, fit_sigma2, fit_sigma2_bg, make_trans_motif
 from hmmmph.viterbi import annotate
@@ -172,6 +173,30 @@ def _build_parser() -> argparse.ArgumentParser:
             "discriminate signal from noise. Default: 0.05."
         ),
     )
+    ann.add_argument(
+        "--min-mean-ic",
+        type=float,
+        default=0.0,
+        metavar="BITS",
+        help="Minimum mean PWM information content required for a motif to be included.",
+    )
+    ann.add_argument(
+        "--min-informative-cols",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "Minimum number of motif columns whose information content exceeds "
+            "--informative-ic-threshold."
+        ),
+    )
+    ann.add_argument(
+        "--informative-ic-threshold",
+        type=float,
+        default=0.5,
+        metavar="BITS",
+        help="Per-column IC threshold used by --min-informative-cols.",
+    )
 
     _add_report_subparser(sub)
 
@@ -212,13 +237,28 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     sigma2_bg, sigma2 = apply_sigma2_floor(sigma2, sigma2_bg, floor_frac=args.sigma2_floor_frac)
 
-    # Filter motifs whose template is too weak to discriminate signal from noise
+    # Filter motifs whose template or PWM is too weak to discriminate signal from noise
     snr = np.array([m.cwm_sq_norm / (4.0 * m.length * s) for m, s in zip(motifs, sigma2)])
-    keep_mask = snr >= args.min_snr
+    ic_tracks = [information_content(m.pwm) for m in motifs]
+    mean_ic = np.array([ic.mean() for ic in ic_tracks])
+    informative_cols = np.array(
+        [(ic >= args.informative_ic_threshold).sum() for ic in ic_tracks]
+    )
+    keep_mask = (
+        (snr >= args.min_snr)
+        & (mean_ic >= args.min_mean_ic)
+        & (informative_cols >= args.min_informative_cols)
+    )
     if not keep_mask.all():
         n_dropped = int((~keep_mask).sum())
         if verbose:
-            print(f"  Dropping {n_dropped} motif(s) with SNR < {args.min_snr}.", flush=True)
+            print(
+                "  Dropping "
+                f"{n_dropped} motif(s) failing one or more filters: "
+                f"SNR < {args.min_snr}, mean IC < {args.min_mean_ic}, "
+                f"informative cols < {args.min_informative_cols}.",
+                flush=True,
+            )
         motifs = [m for m, k in zip(motifs, keep_mask) if k]
         sigma2 = sigma2[keep_mask]
 

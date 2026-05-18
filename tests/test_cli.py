@@ -53,6 +53,14 @@ def _make_degenerate_motif(L: int = 6, seed: int = 99) -> Motif:
     return Motif(name=f"degenerate_{seed}", pwm=pwm, mean_hyp_contrib=mhc)
 
 
+def _make_low_ic_motif(L: int = 6, seed: int = 123) -> Motif:
+    """Motif with uniform PWM but nonzero CWM — fails IC filtering, not SNR filtering."""
+    rng = np.random.default_rng(seed)
+    pwm = np.full((4, L), 0.25)
+    mhc = rng.standard_normal((4, L))
+    return Motif(name=f"low_ic_{seed}", pwm=pwm, mean_hyp_contrib=mhc)
+
+
 def _write_synthetic_h5(path: Path, motifs: list[Motif], n_seqlets: int = 10) -> None:
     """Write a minimal TFModisco H5 with one pos_pattern per motif."""
     rng = np.random.default_rng(42)
@@ -235,6 +243,9 @@ class TestParser:
         ])
         assert args.min_snr == 0.05
         assert args.min_alpha == 0.0
+        assert args.min_mean_ic == 0.0
+        assert args.min_informative_cols == 0
+        assert args.informative_ic_threshold == 0.5
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
@@ -262,6 +273,19 @@ class TestParser:
             "--min-alpha", "0.25",
         ])
         assert args.min_alpha == 0.25
+
+    def test_ic_filter_flags(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--min-mean-ic", "0.3",
+            "--min-informative-cols", "4",
+            "--informative-ic-threshold", "0.75",
+        ])
+        assert args.min_mean_ic == 0.3
+        assert args.min_informative_cols == 4
+        assert args.informative_ic_threshold == 0.75
 
     def test_missing_required_arg_raises(self):
         parser = _build_parser()
@@ -412,6 +436,31 @@ class TestRunAnnotate:
         lines = out_path.read_text().splitlines()[1:]
         motif_names = {line.split("\t")[1] for line in lines}
         assert "degenerate_99" not in motif_names
+
+    def test_ic_filter_drops_uniform_pwm_motif(self, tmp_path):
+        strong = _make_motif(L=6, seed=0)
+        low_ic = _make_low_ic_motif(L=6, seed=123)
+        motifs = [strong, low_ic]
+        attr_maps = [_make_planted_attr_map(strong, planted=5, N=40, true_alpha=3.0, seed=s)
+                     for s in range(5)]
+        h5_path = tmp_path / "motifs.h5"
+        attr_path = tmp_path / "attr.npz"
+        ohe_path = tmp_path / "ohe.npz"
+        out_path = tmp_path / "out.tsv"
+        _write_synthetic_h5(h5_path, motifs)
+        _write_synthetic_npz(attr_path, ohe_path, attr_maps)
+
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
+            "--output", str(out_path),
+            "--min-mean-ic", "0.1",
+        ])
+        _run_annotate(args)
+        lines = out_path.read_text().splitlines()[1:]
+        motif_names = {line.split("\t")[1] for line in lines}
+        assert "pos_pattern_1" not in motif_names
 
     def test_sigma2_floor_frac_zero_runs_without_error(self, tmp_path):
         """--sigma2-floor-frac 0.0 disables per-motif flooring; run must complete."""
