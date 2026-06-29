@@ -1,260 +1,192 @@
 # Calibration Handoff
 
-## Current status
+This note is the current calibration handoff for the real-data overcalling work. It
+supersedes the older pre-fix scratch baseline notes.
 
-237 tests passing.
+## Current implementation status
 
-Two bugs identified and fixed:
-1. **Normalization bonus from degenerate neg patterns** — fixed (floor_frac=1.0).
-2. **Transition probability regime** — fixed (formula change in `make_trans_motif`).
+The current annotation path includes the calibration and decoder fixes that were added
+during the handoff investigation:
 
-One issue remains open:
-3. **Pos undercount** — normalization penalty from sigma2_m > sigma2_bg for high-amplitude
-   pos patterns; recommended fix is near-seqlet sigma2_bg sampling (see below).
+- `apply_sigma2_floor` defaults to `floor_frac=1.0`, so per-motif `sigma2_m` is never
+  lower than the floored background variance by default.
+- `make_trans_motif` uses a uniform per-motif transition probability:
+  `pi_m = 1 / (K * expected_gap)`, with total transition mass `1 / expected_gap`.
+- Viterbi uses a prefix-DP semi-Markov recurrence. Motifs compete against background
+  over the same emitted span, with no extra terminal background emission.
+- Annotation filters include default positive-alpha filtering, optional
+  `--min-alpha`, SNR filtering, and PWM information-content filtering.
+- Sigma2 calibration can crop only the seqlet windows used for fitting by each motif's
+  CWM-supported core through `--sigma2-cwm-trim-threshold` (default `0.3`).
+- The original motif lengths, annotation coordinates, Viterbi scoring windows, reports,
+  and motif logos remain unchanged by CWM-masked calibration.
 
-The scratch TSVs and HTML reports at `scratch/*.hmmmph.{tsv,html}` are **pre-fix baseline**
-outputs generated before any of these fixes were in the code.
+The local `scratch/` directory is not a stable source of truth for historical results.
+At the time of this cleanup it no longer contains the earlier downloaded H5/TSV/HTML
+outputs, so diagnostics that depend on attribution maps or full annotation outputs need
+to be rerun on the remote server or regenerated locally.
 
----
+## Resolved calibration bugs
 
-## Observed results (scratch/) — pre-fix baseline
+### Normalization bonus from low motif sigma2
 
-| Dataset | Pos annotations | Neg annotations | Top offender |
-|---------|----------------|----------------|--------------|
-| profile | 143,433 | 6,009,238 | neg_pattern_29: 3.9M, mean alpha=0.12 |
-| counts  | 326,513 | 5,800,268 | neg_pattern_19: 2.2M, mean alpha=0.13 |
+The Gaussian normalization term gives motifs with `sigma2_m < sigma2_bg` a structural
+bonus, even on quiet windows. Degenerate templates were especially vulnerable because
+they could fit seqlet residuals with a very small `sigma2_m` while explaining little real
+signal.
 
-TFModisco seqlet counts (lower bound on expected annotations):
+The default `floor_frac=1.0` removes this bonus by enforcing `sigma2_m >= sigma2_bg`
+after the background variance has been raised to at least the median motif variance.
+Setting `--sigma2-floor-frac 0.0` is still available for experiments, but it should be
+treated as a diagnostic mode rather than the default real-data setting.
 
-| Dataset | Pos seqlets | Neg seqlets |
-|---------|------------|------------|
-| profile | 306,182 | 134,891 |
-| counts  | 181,148 | 54,031 |
+### Transition probability regime
 
-Both datasets: **~6M total annotations vs ~235–441k TFModisco seqlets** (14–26× overall
-ratio). Top offenders are all neg patterns with 200–3000× their seqlet count. Pos patterns
-are undercounted relative to their seqlets.
+The old transition formula scaled per-motif transition probability by motif length. With
+many length-30 motifs and `expected_gap=20`, the total motif transition mass exceeded 1
+and was rescaled close to 0.99. That made staying in background extremely unlikely and
+caused near-universal motif calling.
 
----
-
-## Bug 1: Normalization bonus from degenerate neg patterns
-
-### Cause
-
-The Gaussian log-likelihood has a normalization term that differs between motif and background:
-
-```
-delta_norm = 2L * log(sigma2_bg / sigma2_m)
-```
-
-When `floor_frac=0.1`, degenerate neg patterns (very low `‖F‖²`) had
-`sigma2_m ≈ 0.1 * sigma2_bg`, giving `delta_norm = +2L * log(10) ≈ +4.6L` nats.
-On near-zero attribution windows (most positions in peak data) the residual penalty
-≈ 0, so this bonus dominated → neg patterns called everywhere.
-
-### Fix
-
-`apply_sigma2_floor` (`src/hmmmph/params.py`): changed `floor_frac` default from 0.1 to 1.0.
-This ensures `sigma2_m ≥ sigma2_bg` for all patterns, so `delta_norm ≤ 0` always.
-
-`src/hmmmph/cli.py`: updated `--sigma2-floor-frac` default to 1.0.
-
-**Verified with**: `test_calibration_reduces_fp_rate_for_long_motif`,
-`test_ta_annotations_fall_at_ta_dinucleotide_positions`.
-
----
-
-## Bug 2: Transition probability regime (the primary overcounting driver)
-
-This was the dominant cause of the 6M-annotation overcounting that persisted even after
-Bug 1 was fixed. It was discovered by computing sigma2 values from the H5 seqlet data
-and simulating the Viterbi decision rule.
-
-### The formula
-
-`make_trans_motif` used:
+The current formula is:
 
 ```python
-pi_m = L_m / (K * expected_gap)
+pi_m = 1 / (K * expected_gap)
+sum(pi_m) = 1 / expected_gap
 ```
 
-With K=155 motifs (counts) of length L=30 and expected_gap=20:
+`expected_gap` now means the expected number of background positions between any two
+motif calls, regardless of motif identity. Motif length no longer changes the prior.
 
-```
-pi_m = 30 / (155 * 20) = 0.00968 per motif
-sum(pi_m) = 155 * 0.00968 = 1.50  →  rescaled to 0.99
-log_stay = log(1 - 0.99) = log(0.01) = -4.605 nats per background position
-```
+### Decoder recurrence
 
-### Why this causes universal motif calling
+The decoder now uses a prefix-position recurrence:
 
-In the semi-Markov Viterbi, a motif wins over background for an L-position window when:
-
-```
-score_m - sum_bg > L * log_stay - log(pi_m)
+```text
+best[j] = max(
+    best[j - 1] + log_stay + bg_score[j - 1],
+    max_m best[j - L_m] + log_pi_m + motif_score[m, j - L_m],
+)
 ```
 
-With the broken regime:
-- `L * log_stay = 30 * (-4.605) = -138.2 nats`
-- `log(pi_m) = log(0.0066) = -5.05 nats`
-- Threshold: `-138.2 - (-5.05) = -133.1 nats`
+This fixes the earlier unfair comparison where motif paths could be followed by an
+extra background emission at the motif terminal position. The current recurrence compares
+motif and background explanations for the same span.
 
-A threshold of **-133 nats** means the motif needs to be **133 nats worse** than background
-to lose. When `sigma2_m = sigma2_bg` (after floor fix), the normalization terms cancel and
-the score difference equals only the PWM log-ratio plus the explained Gaussian variance:
+### Seqlet flank contamination in sigma2 fitting
 
-```
-score_m - sum_bg = (log p_m - log 0.25)_L + alpha_hat^2 * ‖F‖^2 / (2 * sigma2)
-```
+TF-MoDISco seqlets are often intentionally long to help alignment. If those helper
+flanks are used directly for residual-variance fitting, they can dominate `sigma2_m`
+even though the loaded CWM motif is already trimmed to a shorter supported core.
 
-For a near-zero attribution window: `alpha_hat ≈ 0` and PWM delta is small (2–10 nats
-for typical degenerate neg patterns). Both are well above -133. **Every window gets called
-as a motif.**
+The current `make_sigma2_calibration_inputs` path crops only the motif copies and seqlet
+windows passed to `fit_sigma2`. The span is found from CWM support:
 
-Concretely:
-- Zero-attribution window with pwm_delta = 2 nats: `2 > -133` → **called as motif**
-- alpha=0.5 genuine seqlet: `9 nats > -133` → **called as motif**
-- alpha=1.0 genuine seqlet: `30 nats > -133` → **called as motif**
-
-The model has no ability to assign anything to background.
-
-### Root cause in the formula
-
-`expected_gap=20` was intended to mean "20 bp between consecutive occurrences of the
-same motif." With K motifs sharing transition probability mass, the total motif occupancy
-rate is:
-
-```
-sum(pi_m) = mean(L) / expected_gap = 30 / 20 = 1.5
+```text
+support[j] = max_b abs(mean_hyp_contrib[b, j])
+keep first..last column where support >= threshold * support.max()
 ```
 
-This is the fraction of positions expected to be entering some motif per background step.
-A value > 1 is nonsensical (can't transition with probability > 1), so the code rescales
-to 0.99 — but this just makes the stay-in-background probability effectively 0.01, which
-is catastrophic.
+Use `--sigma2-cwm-trim-threshold 0.0` to disable this calibration-only cropping.
 
-### Fix
+## Current operating knobs
 
-`src/hmmmph/params.py` — `make_trans_motif`: removed the `L_m` factor.
+- `--sigma2-floor-frac`: primary guard against low-variance motif normalization bonus.
+  The default is `1.0`.
+- `--sigma2-cwm-trim-threshold`: crops seqlet windows for sigma2 fitting only. The
+  default is `0.3`, matching the TF-MoDISco CWM trimming convention.
+- `--min-alpha`: post-filter for weak calls. Previous diagnostics suggested profile
+  outputs may be reasonable around `0.1` to `0.2`, while counts may need closer to `0.5`.
+- `--min-snr`: removes templates whose CWM energy is too small relative to fitted noise.
+- `--min-mean-ic`, `--min-informative-cols`, `--informative-ic-threshold`: remove
+  low-information PWMs that are prone to sequence-only overcalling.
+- `--expected-gap`: controls total motif-call density through transition mass. If
+  overcalling persists after alpha and motif filters, sweep larger gaps such as 50, 100,
+  and 200.
 
-```python
-# Old: pi = lengths / (K * expected_gap)  →  sum = mean(L) / expected_gap
-# New:
-pi = np.ones(K, dtype=float) / (K * expected_gap)  # sum = 1 / expected_gap
+## What the earlier diagnostics suggested
+
+The earlier downloaded scratch outputs were generated across multiple fix iterations, so
+they should not be treated as a clean current baseline. Still, the investigation produced
+useful hypotheses:
+
+- The decoder fix substantially reduced calls but did not eliminate overcalling by
+  itself.
+- Alpha sweeps were more effective for profile than counts. Counts-head outputs appeared
+  to need a higher `--min-alpha` threshold.
+- Counts overcalling was not limited to weak or obviously degenerate CWMs; some
+  problematic motifs had substantial CWM energy and moderate positive alpha.
+- Many overcalled motifs did not match known motifs, so curation and information-content
+  filters are likely part of the practical solution.
+
+## Highest-priority diagnostics to run next
+
+1. Regenerate profile and counts annotations with the current code, default
+   `--sigma2-cwm-trim-threshold 0.3`, and `--sigma2-floor-frac 1.0`.
+2. Run `scripts/sweep_calibration_profile.py` on the remote server to sweep alpha,
+   transition density, CWM sigma2 trimming, and motif-quality filters while profiling
+   decode throughput.
+3. Start profile alpha sweeps around `--min-alpha 0.1` and `0.2`; start counts around
+   `--min-alpha 0.5`, with lower values included only to map the curve.
+4. Run `scripts/audit_motif_filters.py` joined to the annotation motif report. Inspect
+   hits/seqlet ratios against mean IC, informative columns, CWM norm, SNR, and
+   `sigma2_calib_frac`.
+5. Compare CWM-masked sigma2 calibration against full-window calibration with
+   `--sigma2-cwm-trim-threshold 0.0` for the top overcalled motifs.
+6. If totals remain too high after alpha and IC filtering, sweep `--expected-gap` over
+   50, 100, and 200 to test whether the remaining problem is mostly transition prior.
+7. For motifs that still overcall, inspect CWM logos and PWM IC. Prioritize motifs with
+   high hits/seqlet ratios, poor known-motif matches, low IC, or very short effective CWM
+   support.
+
+Recommended first-pass sweep:
+
+```bash
+uv run python scripts/sweep_calibration_profile.py \
+  --motifs motifs.h5 \
+  --attr attr.npz \
+  --ohe ohe.npz \
+  --output-dir sweep_profile \
+  --workers 8 \
+  --alpha-sweep 0 0.1 0.2 0.5 1.0 \
+  --expected-gap-sweep 20 50 100 200 \
+  --sigma2-cwm-trim-threshold-sweep 0.3 0.0 \
+  --min-mean-ic-sweep 0 0.25 0.5 \
+  --min-informative-cols-sweep 0 4
 ```
 
-`expected_gap` now means "expected background positions between any two consecutive motif
-calls (of any type)." With expected_gap=20 and K=155:
+This writes `sweep_summary.tsv`, `per_motif_top.tsv`, and `recommendations.txt`.
 
-```
-sum(pi_m) = 1 / 20 = 0.05
-log_stay = log(0.95) = -0.0513 nats per position
-L * log_stay = 30 * (-0.0513) = -1.54 nats
-log(pi_m) = log(1 / (155 * 20)) = log(3.2e-4) = -8.04 nats
-Threshold = -1.54 - (-8.04) = +6.5 nats
-```
+## Continuing ideas worth exploring
 
-A threshold of **+6.5 nats** means the motif needs genuine emission signal to win:
-- Zero-attribution window (pwm_delta = 2 nats): `2 < 6.5` → **background** ✓
-- alpha=0.5 genuine seqlet (9.1 nats): `9.1 > 6.5` → **called** ✓
-- alpha=1.0 genuine seqlet (30 nats): `30 > 6.5` → **called** ✓
+- Forward-backward posteriors are useful for confidence scoring and ambiguity diagnosis.
+  They are not expected to fix overcalling by themselves unless paired with a posterior
+  threshold or EM-style refit.
+- Near-seqlet background sampling may help if genuine positive motifs are still
+  undercalled because `sigma2_bg` is too quiet relative to signal-adjacent background.
+- Motif curation remains important. A known-motif whitelist, TOMTOM match status, or
+  manual exclusion list would directly address non-biological patterns that pass numeric
+  filters.
+- Shorter seqlet discovery, for example tangermeme `recursive_seqlets`, is a reasonable
+  second-stage option if CWM-masked sigma2 calibration is not enough.
+- Motif-specific transition priors based on seqlet count, curation confidence, or known
+  motif status could reduce overcalling from low-confidence patterns without penalizing
+  curated motifs equally.
+- A zero-sum 3-degree-of-freedom Gaussian model may improve absolute calibration for
+  mean-normalized attribution maps, but it is lower priority than validating the current
+  fixes on regenerated outputs.
 
-**Test updated**: `test_proportional_to_length` → `test_equal_for_different_lengths`
-(pi is now uniform across motifs, not proportional to L).
+## Script status
 
-**Test added**: `test_sum_less_than_one_many_motifs` now asserts `sum ≈ 1/expected_gap`.
+- `scripts/sweep_calibration_profile.py`: preferred current diagnostic for remote
+  parameter sweeps and profiling.
+- `scripts/audit_motif_filters.py`: still useful as a static motif-quality audit,
+  especially when joined with a motif report.
+- `scripts/diagnose_decoder_calibration.py`: legacy regression script. Keep it for
+  historical decoder comparisons, but do not use it as the primary next-step diagnostic.
 
----
+## Ideas to avoid repeating without new evidence
 
-## Bug 3 (open): Pos undercount — normalization penalty
-
-After fixing bugs 1 and 2, pos patterns may still be undercounted due to a normalization
-**penalty** when `sigma2_m > sigma2_bg`.
-
-Pos patterns computed from H5 seqlet data (counts dataset):
-
-```
-sigma2_m for pos_pattern_5:  0.001664
-sigma2_bg_floor:              0.002425  (= median sigma2_m after flooring)
-delta_norm = 2L * log(sigma2_bg / sigma2_m) = 0 nats  (sigma2_m < sigma2_bg, floored up)
-```
-
-With floor_frac=1.0, pos patterns that naturally have `sigma2_m < sigma2_bg` (many pos
-patterns) are floored to `sigma2_m = sigma2_bg` and the normalization mismatch disappears.
-**These patterns are no longer penalized.**
-
-However, pos patterns with `sigma2_m > sigma2_bg_floor` (i.e., above the median) still
-incur a penalty: `delta_norm = 2L * log(sigma2_bg / sigma2_m) < 0`. For the profile
-dataset the sigma2 range is much wider (3.6e-7 to 1.1e-4, 300× spread), and 28 patterns
-(26%) have `delta_norm < -50 nats`. Low-alpha seqlets from those patterns will be missed.
-
-**Whether this persists after Bug 2's fix** is unknown — needs a re-run. It's possible
-that with the transition bias removed, the Gaussian discrimination alone is sufficient
-for most pos patterns, and the pos undercount was dominated by neg patterns crowding them
-out rather than by the normalization penalty.
-
-### Recommended fix if pos undercount persists
-
-Change `_sample_bg_windows` in `cli.py` to sample positions **near seqlets** (within
-`flank` bp of any seqlet, but not inside one) rather than from random global positions.
-This raises `sigma2_bg` to match the local noise floor at peaks, bringing it closer to
-`sigma2_m` for pos patterns.
-
-```python
-def _sample_bg_windows_near_seqlets(
-    attr_maps,
-    seqlet_intervals,      # dict: attr_map_id → list of (start, end) seqlet spans
-    flank: int = 50,       # sample within this many bp of any seqlet, but not inside
-    max_windows: int = 20_000,
-    seed: int = 0,
-) -> list[np.ndarray]:
-    """Sample background columns from signal-adjacent (but non-seqlet) positions."""
-    ...
-```
-
-The seqlet intervals are already available in the H5 files via `load_seqlet_windows`.
-
----
-
-## Why the LLR approach was tried and abandoned
-
-A previous attempt changed `motif_score_track` to emit `inner² / (‖F‖² · 2σ²_m)` (the
-signal term only), which eliminates the normalization constant entirely. It was reverted:
-
-1. **Calibration breaks**: On noise windows, `E[LLR] = sigma2_bg / (2 * sigma2_m)`.
-   Smaller `sigma2_m` → larger expected LLR on noise → more false positives.
-   `test_calibration_reduces_fp_rate_for_long_motif` encodes the correct opposite property.
-
-2. **Viterbi comparison becomes unfair**: The motif LLR is always ≥ 0 but the background
-   score accumulates `−2L·log(2π·sigma2_bg)` per L positions. Motifs always beat
-   background on zero-signal windows. Adding the per-sigma2_bg background correction to
-   motif scores partially compensated but still broke property #1.
-
-Do not re-attempt the LLR approach without addressing both issues.
-
----
-
-## What to check after re-running annotation
-
-Re-run `hmmmph annotate` with the current code (Bug 1 + Bug 2 fixes applied) and compare
-to the scratch TSV baselines:
-
-- Total annotations: should be O(seqlet_count), not 10–100× more
-- Hits/seqlets ratio: target ≤ 10× for most patterns; degenerate patterns near 1×
-- Neg patterns with 0 TFModisco seqlets (neg_pattern_29 profile, neg_pattern_19 counts):
-  near-zero annotations
-- Mean alpha for called neg patterns: should be ≥ 1.0 (not ~0.12 as in baseline)
-- Pos patterns: hits should EXCEED TFModisco seqlet counts (seqlets are a lower bound;
-  hmmmph can find additional instances not captured by TFModisco's stringent filtering)
-- If pos undercounting persists after re-run, implement near-seqlet sigma2_bg sampling
-
----
-
-## Reference data
-
-- `scratch/merged_1_bidirectional_peaks_ACGT_1kb_profile.hmmmph.tsv` — pre-fix baseline
-- `scratch/merged_1_bidirectional_peaks_ACGT_1kb_counts.hmmmph.tsv` — pre-fix baseline
-- `scratch/merged_1_bidirectional_peaks_ACGT_1kb_profile.hmmmph.v2.html` — QC report from baseline
-- `scratch/merged_1_bidirectional_peaks_ACGT_1kb_counts.hmmmph.v2.html` — QC report from baseline
-- `scratch/merged_1_bidirectional_peaks_ACGT_1kb_profile.modisco.h5` — motifs + seqlets
-- `scratch/merged_1_bidirectional_peaks_ACGT_1kb_counts.modisco.h5` — motifs + seqlets
+- Do not switch to signal-only LLR scoring without a fair background correction. It made
+  quiet windows too easy to call as motifs in prior tests.
+- Do not use historical scratch output names as evidence of current behavior unless the
+  file provenance is clear. Regenerate or rerun diagnostics with the current code.

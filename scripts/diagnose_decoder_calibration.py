@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Compare the current decoder against a recurrence-corrected decoder.
+"""Legacy decoder/calibration diagnostic.
+
+This script is kept for historical regression checks. The recurrence-corrected
+decoder it compares against has since become the production implementation, so
+new calibration sweeps should generally use `sweep_calibration_profile.py`.
+
+Original purpose: compare the current decoder against a recurrence-corrected decoder.
 
 This script is meant to be run on the remote server where the large
 attribution-map `.npz` files live. It reuses the same parameter-estimation
