@@ -373,7 +373,7 @@ def main() -> None:
     parser.add_argument(
         "--chunk-size",
         type=_positive_int,
-        default=32,
+        default=1,
         help=(
             "Number of sequences sent to each worker task when --workers > 1. Larger "
             "chunks reduce multiprocessing overhead while preserving output order."

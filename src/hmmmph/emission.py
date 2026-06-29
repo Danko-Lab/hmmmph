@@ -28,19 +28,40 @@ except ImportError:
 
 @dataclass(frozen=True)
 class EmissionParams:
-    """Packed motif arrays for the optional numba emission kernel."""
+    """Packed motif arrays for the optional numba emission kernel.
+
+    The emission score has two kinds of repeated work:
+
+    - motif-specific terms: template dot products, PWM log-scores, template
+      norms, and motif lengths;
+    - sequence-only terms: squared attribution norms for each length-L window.
+
+    ``EmissionParams`` stores the motif-specific arrays once per decoder. The
+    per-sequence squared-window norms are computed separately in
+    :func:`_sliding_sq_sums_by_length` and indexed through
+    ``group_idx_by_motif``.
+    """
 
     lengths: np.ndarray
+    unique_lengths: np.ndarray
+    group_idx_by_motif: np.ndarray
     templates: np.ndarray
     log_pwms: np.ndarray
     f_sq_norms: np.ndarray
 
 
 def make_emission_params(motifs: list[Motif]) -> EmissionParams:
-    """Pack motif templates and log-PWMs into fixed-size arrays."""
+    """Pack motif templates, log-PWMs, lengths, and length groups.
+
+    Numba kernels cannot operate on Python ``Motif`` objects, so this converts
+    a motif list into dense numeric arrays. Motifs with shorter lengths occupy
+    only the leading ``:L`` columns of the packed arrays; padded columns are
+    never read because each motif carries its own length.
+    """
     K = len(motifs)
     max_len = max((m.length for m in motifs), default=0)
     lengths = np.array([m.length for m in motifs], dtype=np.int64)
+    unique_lengths, group_idx_by_motif = np.unique(lengths, return_inverse=True)
     templates = np.zeros((K, 4, max_len), dtype=np.float64)
     log_pwms = np.zeros((K, 4, max_len), dtype=np.float64)
     f_sq_norms = np.zeros(K, dtype=np.float64)
@@ -53,6 +74,8 @@ def make_emission_params(motifs: list[Motif]) -> EmissionParams:
 
     return EmissionParams(
         lengths=lengths,
+        unique_lengths=unique_lengths.astype(np.int64, copy=False),
+        group_idx_by_motif=group_idx_by_motif.astype(np.int64, copy=False),
         templates=templates,
         log_pwms=log_pwms,
         f_sq_norms=f_sq_norms,
@@ -162,6 +185,35 @@ def _sliding_sq_sum(attr: np.ndarray, L: int) -> np.ndarray:
     return cs[L:] - cs[:-L]
 
 
+def _sliding_sq_sums_by_length(attr: np.ndarray, unique_lengths: np.ndarray) -> np.ndarray:
+    """Squared attribution window sums for every unique motif length.
+
+    The Gaussian residual for motif m at start i needs ``||A_i||_F^2`` for the
+    attribution window whose width is ``L_m``. That quantity depends only on
+    the sequence and the motif length, not on which motif of that length is
+    being scored.
+
+    This helper computes the per-position squared attribution norm once,
+    builds one prefix sum, and then fills a dense ``(G, N)`` table where
+    ``out[g, i]`` is the squared Frobenius norm of the length
+    ``unique_lengths[g]`` attribution window starting at ``i``. Invalid starts
+    remain zero and are never read by the scoring kernel.
+    """
+    N = attr.shape[1]
+    sq = (attr**2).sum(axis=0)  # (N,)
+    cs = np.empty(N + 1, dtype=np.float64)
+    cs[0] = 0.0
+    cs[1:] = np.cumsum(sq)
+
+    out = np.zeros((len(unique_lengths), N), dtype=np.float64)
+    for g, L_raw in enumerate(unique_lengths):
+        L = int(L_raw)
+        if L <= N:
+            n_valid = N - L + 1
+            out[g, :n_valid] = cs[L:] - cs[:-L]
+    return out
+
+
 def _sliding_log_pwm(pwm: np.ndarray, base_indices: np.ndarray) -> np.ndarray:
     """Sliding sum of log-PWM scores over all valid positions.
 
@@ -234,15 +286,28 @@ def _score_matrix_numba_kernel_scalar(
     attr: np.ndarray,
     base_idx: np.ndarray,
     lengths: np.ndarray,
+    group_idx_by_motif: np.ndarray,
     templates: np.ndarray,
     log_pwms: np.ndarray,
     f_sq_norms: np.ndarray,
+    sq_sums_by_length: np.ndarray,
     sigma2_arr: np.ndarray,
     scores: np.ndarray,
     alphas: np.ndarray,
     log2pi: float,
 ) -> None:
-    """Fill motif rows using explicit scalar loops for numba compilation."""
+    """Fill motif rows using explicit scalar loops for numba compilation.
+
+    The kernel does only motif-specific work:
+
+    1. compute ``<A_i, F_m>`` for each motif/start;
+    2. accumulate the motif PWM log-score for the observed sequence;
+    3. combine those with the precomputed sequence-only ``||A_i||^2`` table.
+
+    ``sq_sums_by_length[group_idx_by_motif[m], start]`` supplies
+    ``||A_i||^2`` for the motif's length, avoiding redundant square/add work
+    across motifs that share a length.
+    """
     K = lengths.shape[0]
     N = attr.shape[1]
 
@@ -258,7 +323,6 @@ def _score_matrix_numba_kernel_scalar(
 
         for start in range(n_valid):
             inner = 0.0
-            sq_sum = 0.0
             log_seq = 0.0
 
             for pos in range(L):
@@ -268,10 +332,10 @@ def _score_matrix_numba_kernel_scalar(
                 for ch in range(4):
                     attr_val = attr[ch, start + pos]
                     inner += attr_val * templates[m, ch, pos]
-                    sq_sum += attr_val * attr_val
 
             alpha = inner / f_sq_norm
             explained = inner * inner / f_sq_norm
+            sq_sum = sq_sums_by_length[group_idx_by_motif[m], start]
             scores[m, start] = log_seq + norm - (sq_sum - explained) / (2.0 * sigma2_m)
             alphas[m, start] = alpha
 
@@ -457,13 +521,16 @@ def score_matrix(
 
     if _USE_NUMBA and K > 0:
         params = emission_params if emission_params is not None else make_emission_params(motifs)
+        sq_sums_by_length = _sliding_sq_sums_by_length(attr, params.unique_lengths)
         _score_matrix_numba_kernel(
             attr,
             base_idx.astype(np.int64, copy=False),
             params.lengths,
+            params.group_idx_by_motif,
             params.templates,
             params.log_pwms,
             params.f_sq_norms,
+            sq_sums_by_length,
             sigma2_arr.astype(np.float64, copy=False),
             scores,
             alphas,

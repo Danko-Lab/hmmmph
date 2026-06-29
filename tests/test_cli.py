@@ -190,7 +190,7 @@ class TestParser:
         assert not args.keep_negative_alpha
         assert not args.verbose
         assert args.workers == 1
-        assert args.chunk_size == 32
+        assert args.chunk_size == 1
         assert args.pattern_groups == ["pos_patterns", "neg_patterns"]
 
     def test_annotate_optional_flags(self):

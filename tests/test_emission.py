@@ -5,6 +5,7 @@ from hmmmph.emission import (
     _sliding_inner,
     _sliding_log_pwm,
     _sliding_sq_sum,
+    _sliding_sq_sums_by_length,
     background_score_track,
     information_content,
     make_emission_params,
@@ -181,6 +182,27 @@ class TestSlidingSqSum:
         L = 3
         result = _sliding_sq_sum(np.ones((4, 8)), L=L)
         np.testing.assert_allclose(result, 4.0 * L)
+
+
+class TestSlidingSqSumsByLength:
+    def test_matches_individual_sliding_sq_sum(self):
+        rng = np.random.default_rng(0)
+        attr = rng.standard_normal((4, 12))
+        lengths = np.array([2, 5, 9])
+
+        result = _sliding_sq_sums_by_length(attr, lengths)
+
+        assert result.shape == (3, 12)
+        for g, L in enumerate(lengths):
+            expected = _sliding_sq_sum(attr, int(L))
+            np.testing.assert_allclose(result[g, : expected.shape[0]], expected)
+            np.testing.assert_allclose(result[g, expected.shape[0] :], 0.0)
+
+    def test_length_longer_than_sequence_is_left_zero(self):
+        result = _sliding_sq_sums_by_length(np.ones((4, 4)), np.array([2, 10]))
+        np.testing.assert_allclose(result[0, :3], 8.0)
+        np.testing.assert_allclose(result[0, 3:], 0.0)
+        np.testing.assert_allclose(result[1], 0.0)
 
 
 class TestSlidingLogPWM:
@@ -439,3 +461,11 @@ class TestScoreMatrix:
 
         np.testing.assert_allclose(scores, ref_scores, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(alphas, ref_alphas, rtol=1e-12, atol=1e-12)
+
+    def test_prepacked_emission_params_include_length_groups(self):
+        motifs = [make_motif(L=L, seed=300 + i) for i, L in enumerate([6, 4, 6, 9, 4])]
+        params = make_emission_params(motifs)
+
+        np.testing.assert_array_equal(params.lengths, [6, 4, 6, 9, 4])
+        np.testing.assert_array_equal(params.unique_lengths, [4, 6, 9])
+        np.testing.assert_array_equal(params.group_idx_by_motif, [1, 0, 1, 2, 0])

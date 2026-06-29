@@ -211,7 +211,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ann.add_argument(
         "--chunk-size",
         type=_positive_int,
-        default=32,
+        default=1,
         metavar="N",
         help=(
             "Number of sequences sent to each worker task when --workers > 1. Larger "

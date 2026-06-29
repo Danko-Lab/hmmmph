@@ -4,7 +4,7 @@
 Example:
     uv run python scripts/benchmark_decode_throughput.py \
         --motifs modisco.h5 --attr attr.npz --ohe ohe.npz \
-        --max-sequences 1000 --workers 60 --chunk-sizes 1 8 32 128
+        --max-sequences 1000 --workers 8 --chunk-sizes 1 8 32 64 128
 """
 
 from __future__ import annotations
@@ -135,6 +135,32 @@ def _decode_chunks_parallel(
             n_sequences += chunk_n
             n_annotations += chunk_annotations
     return time.perf_counter() - start, n_sequences, n_annotations
+
+
+def _benchmark_first_worker(
+    attr_maps: list[AttributionMap],
+    motifs: list[Motif],
+    trans_motif: np.ndarray,
+    sigma2: np.ndarray,
+    sigma2_bg: float,
+) -> tuple[float, float, int, int]:
+    """Time process startup, worker init, JIT, and one steady-state follow-up task."""
+    first = [attr_maps[0]]
+    second = [attr_maps[1 if len(attr_maps) > 1 else 0]]
+    first_start = time.perf_counter()
+    with ProcessPoolExecutor(
+        max_workers=1,
+        initializer=_init_worker,
+        initargs=(motifs, trans_motif, sigma2, sigma2_bg),
+    ) as pool:
+        _, first_annotations = pool.submit(_decode_chunk, first).result()
+        first_seconds = time.perf_counter() - first_start
+
+        second_start = time.perf_counter()
+        _, second_annotations = pool.submit(_decode_chunk, second).result()
+        second_seconds = time.perf_counter() - second_start
+
+    return first_seconds, second_seconds, first_annotations, second_annotations
 
 
 def main() -> None:
@@ -270,6 +296,22 @@ def main() -> None:
         f"emission_cached={emit_cached_ms:.3f} "
         f"viterbi={viterbi_ms:.3f} full_decode={full_decode_ms:.3f}"
     )
+
+    if args.workers > 1 and not args.skip_pool:
+        first_s, second_s, first_annotations, second_annotations = _benchmark_first_worker(
+            attr_maps,
+            decode_motifs,
+            trans_motif,
+            sigma2,
+            sigma2_bg,
+        )
+        print(
+            "first_worker "
+            f"first_task_wall_s={first_s:.3f} "
+            f"second_task_wall_s={second_s:.3f} "
+            f"first_annotations={first_annotations} "
+            f"second_annotations={second_annotations}"
+        )
 
     print("\nchunk benchmarks")
     print(
