@@ -18,8 +18,14 @@ during the handoff investigation:
   `--min-alpha`, SNR filtering, and PWM information-content filtering.
 - Sigma2 calibration can crop only the seqlet windows used for fitting by each motif's
   CWM-supported core through `--sigma2-cwm-trim-threshold` (default `0.3`).
-- The original motif lengths, annotation coordinates, Viterbi scoring windows, reports,
-  and motif logos remain unchanged by CWM-masked calibration.
+- Decoding can crop motif states to CWM/contribution-supported spans through
+  `--decode-cwm-trim-threshold` (default `0.3`). This affects Viterbi scoring and
+  reported annotation spans; set it to `0.0` to decode full stored motif widths.
+- Sigma2 calibration-only trimming does not change motif lengths, annotation
+  coordinates, Viterbi scoring windows, reports, or motif logos.
+- Use the repo-local uv environment for all tests, diagnostics, and benchmarks:
+  `uv venv .venv`, `uv pip install -e ".[dev]"`, then `uv run ...`. In the sandbox,
+  prefix uv commands with `UV_CACHE_DIR=.uv-cache` if needed.
 
 The local `scratch/` directory is not a stable source of truth for historical results.
 At the time of this cleanup it no longer contains the earlier downloaded H5/TSV/HTML
@@ -94,6 +100,8 @@ Use `--sigma2-cwm-trim-threshold 0.0` to disable this calibration-only cropping.
   The default is `1.0`.
 - `--sigma2-cwm-trim-threshold`: crops seqlet windows for sigma2 fitting only. The
   default is `0.3`, matching the TF-MoDISco CWM trimming convention.
+- `--decode-cwm-trim-threshold`: crops motif states for decoding and reported hit spans.
+  The default is `0.3`; use `0.0` to compare against full-width motif decoding.
 - `--min-alpha`: post-filter for weak calls. Previous diagnostics suggested profile
   outputs may be reasonable around `0.1` to `0.2`, while counts may need closer to `0.5`.
 - `--min-snr`: removes templates whose CWM energy is too small relative to fitted noise.
@@ -121,10 +129,11 @@ useful hypotheses:
 ## Highest-priority diagnostics to run next
 
 1. Regenerate profile and counts annotations with the current code, default
-   `--sigma2-cwm-trim-threshold 0.3`, and `--sigma2-floor-frac 1.0`.
+   `--sigma2-cwm-trim-threshold 0.3`, `--decode-cwm-trim-threshold 0.3`, and
+   `--sigma2-floor-frac 1.0`.
 2. Run `scripts/sweep_calibration_profile.py` on the remote server to sweep alpha,
-   transition density, CWM sigma2 trimming, and motif-quality filters while profiling
-   decode throughput.
+   transition density, CWM sigma2 trimming, decode-time motif trimming, and
+   motif-quality filters while profiling decode throughput.
 3. Start profile alpha sweeps around `--min-alpha 0.1` and `0.2`; start counts around
    `--min-alpha 0.5`, with lower values included only to map the curve.
 4. Run `scripts/audit_motif_filters.py` joined to the annotation motif report. Inspect
@@ -150,6 +159,7 @@ uv run python scripts/sweep_calibration_profile.py \
   --alpha-sweep 0 0.1 0.2 0.5 1.0 \
   --expected-gap-sweep 20 50 100 200 \
   --sigma2-cwm-trim-threshold-sweep 0.3 0.0 \
+  --decode-cwm-trim-threshold-sweep 0.3 0.0 \
   --min-mean-ic-sweep 0 0.25 0.5 \
   --min-informative-cols-sweep 0 4
 ```
@@ -183,6 +193,8 @@ This writes `sweep_summary.tsv`, `per_motif_top.tsv`, and `recommendations.txt`.
   especially when joined with a motif report.
 - `scripts/diagnose_decoder_calibration.py`: legacy regression script. Keep it for
   historical decoder comparisons, but do not use it as the primary next-step diagnostic.
+- `scripts/benchmark_decode_throughput.py`: focused benchmark for emission timing,
+  numba first-call cost, sequential decode, multiprocessing, and chunk-size selection.
 
 ## Ideas to avoid repeating without new evidence
 

@@ -9,16 +9,26 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 ## Development Setup
 
 ```bash
-uv pip install -e ".[dev]"       # first-time: install package + dev deps into .venv
+uv venv .venv                    # create the repo-local virtual environment
+uv pip install -e ".[dev]"       # install package + dev deps into .venv
 ```
 
-All commands must be run via `uv run`:
+If the sandbox cannot write to the default uv cache, keep the cache in the repo:
+
+```bash
+UV_CACHE_DIR=.uv-cache uv venv .venv
+UV_CACHE_DIR=.uv-cache uv pip install -e ".[dev]"
+```
+
+All testing, linting, and benchmarking commands must be run through the local uv
+environment via `uv run`:
 
 ```bash
 uv run pytest                    # run all tests
 uv run pytest tests/test_foo.py  # run a single test file
-uv run ruff check src/           # lint
-uv run ruff format src/          # format
+uv run ruff check src/ scripts/ tests/
+uv run ruff format src/ scripts/ tests/
+uv run python scripts/benchmark_decode_throughput.py --help
 ```
 
 ## Architecture
@@ -32,7 +42,8 @@ See `notes/idea_log.md` for full design discussion and `notes/implementation_pla
 - **Emission:** $p_m(b_i \mid j) \times \prod_{b'} \mathcal{N}(a_{i,b'} \mid \hat\alpha \cdot F_{m}[b', j],\ \sigma^2)$, where template $F_m$ is `mean_hyp_contrib` from TFModisco and amplitude $\hat\alpha$ is analytically optimized out (closed-form MLE)
 - **Inference:** Viterbi (best segmentation); forward-backward deferred to v2
 
-**Implementation status:** all phases complete — 220 tests passing.
+**Implementation status:** core annotation, calibration, reporting, and diagnostics are
+implemented. Run the full `uv run pytest` suite before release or handoff.
 
 **Source layout:**
 
@@ -43,5 +54,7 @@ See `notes/idea_log.md` for full design discussion and `notes/implementation_pla
 - `src/hmmmph/io.py` — TFModisco HDF5 I/O; npz loading with `arr_0`-first fallback
 - `src/hmmmph/cli.py` — `hmmmph annotate` and `hmmmph report` subcommands
 - `src/hmmmph/report.py` — self-contained HTML report (sequence logos, alpha histograms, co-occurrence heatmap)
+- `src/hmmmph/calibration.py` — CWM-supported sigma2 calibration spans
+- `scripts/` — calibration sweeps, motif-filter audits, decoder checks, and throughput benchmarking
 - `tests/` — unit tests
 - `notes/` — design notes and implementation plan

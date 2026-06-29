@@ -19,11 +19,26 @@ See `notes/idea_log.md` for the full mathematical derivation, `notes/implementat
 ## Installation
 
 ```bash
-# requires uv
-uv pip install -e ".[dev]"
+pip install hmmmph
 
-# optional: numba-accelerated Viterbi (~20-50x faster for long sequences)
-uv pip install -e ".[dev,fast]"
+# optional: numba-accelerated emission and Viterbi
+pip install "hmmmph[fast]"
+```
+
+From a local checkout, install the editable package with pip:
+
+```bash
+pip install -e .
+pip install -e ".[fast]"  # optional numba acceleration
+```
+
+If you use uv, either add the published package to your project or install the local
+checkout into a uv-managed environment:
+
+```bash
+uv add hmmmph
+uv pip install -e .
+uv pip install -e ".[fast]"  # optional numba acceleration
 ```
 
 ## Usage
@@ -47,10 +62,13 @@ hmmmph annotate \
 #   --sigma2-floor-frac 1.0  floor per-motif sigma2 at FRAC * sigma2_bg (default: 1.0)
 #   --sigma2-cwm-trim-threshold 0.3
 #                            crop seqlet windows to CWM support for sigma2 fitting only
+#   --decode-cwm-trim-threshold 0.3
+#                            crop motifs to CWM/contrib support for decoding
 #   --min-snr 0.05           drop motifs with ||F||²/(4·L·sigma2) below threshold (default: 0.05)
 #   --min-mean-ic X          drop low-information PWMs by mean information content
 #   --min-informative-cols N require at least N columns above --informative-ic-threshold
 #   --workers N              parallel worker processes (default: 1)
+#   --chunk-size N           sequences per worker task when --workers > 1 (default: 32)
 ```
 
 Output is a TSV with columns: `sequence_id`, `motif_name`, `start`, `end`, `alpha`, `log_score`.
@@ -91,6 +109,11 @@ The CLI applies `apply_sigma2_floor` automatically: it raises `sigma2_bg` to at 
 
 By default, sigma2 fitting also uses CWM-masked seqlet windows. `--sigma2-cwm-trim-threshold 0.3` crops only the motif copies and seqlet windows passed to `fit_sigma2`; the original motif length, annotation coordinates, Viterbi scoring span, and report logos are unchanged. Use `--sigma2-cwm-trim-threshold 0.0` to preserve full-window sigma2 fitting.
 
+By default, decoding also trims motif states to CWM/contribution-supported spans with
+`--decode-cwm-trim-threshold 0.3`. This changes the motif span used by Viterbi scoring
+and reported annotations, while reports still read logos from the original motif file.
+Use `--decode-cwm-trim-threshold 0.0` to decode with full stored motif widths.
+
 The `--min-snr`, information-content, and `--min-alpha` filters provide additional defenses against weak, degenerate, or non-biological motif calls.
 
 These defaults are safer than the original calibration path, but real datasets can still
@@ -109,11 +132,16 @@ Short initiator elements (CA/TA dinucleotides, L=2) are common and important in 
 
 ## Status
 
-Core implementation is complete. See `notes/implementation_plan.md` for current architecture and `notes/calibration_handoff.md` for the active real-data calibration plan.
+Core implementation is complete: annotation, calibration, reporting, calibration sweeps,
+motif audits, and decode-throughput benchmarking are implemented. See
+`notes/implementation_plan.md` for current architecture and
+`notes/calibration_handoff.md` for the active real-data calibration plan.
 
 ## Development
 
 ```bash
-uv run pytest          # run tests
-uv run ruff check src/ # lint
+uv sync                                # create/update .venv from uv.lock
+uv run pytest                           # run tests
+uv run ruff check src/ scripts/ tests/  # lint
+uv run python scripts/benchmark_decode_throughput.py --help
 ```

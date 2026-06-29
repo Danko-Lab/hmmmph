@@ -4,6 +4,25 @@ This document is now a current architecture and maintenance note rather than the
 phase-by-phase build plan. See `notes/idea_log.md` for the broader mathematical design
 discussion and `notes/calibration_handoff.md` for the real-data calibration handoff.
 
+## Local environment
+
+Use a repo-local uv virtual environment for all development, tests, and benchmarks:
+
+```bash
+uv venv .venv
+uv pip install -e ".[dev]"
+```
+
+For optional numba acceleration used by longer decode benchmarks:
+
+```bash
+uv pip install -e ".[dev,fast]"
+```
+
+In sandboxed environments where the default uv cache is not writable, prefix setup and
+verification commands with `UV_CACHE_DIR=.uv-cache`. Run every test, lint, diagnostic,
+and benchmark through the environment with `uv run`.
+
 ## Current architecture
 
 HMMMPH is a semi-Markov HMM over sequence bases and 4-channel hypothetical attribution
@@ -26,6 +45,8 @@ maps. The key modules are:
   decode profiling.
 - `scripts/audit_motif_filters.py`: motif-level filter audit table.
 - `scripts/diagnose_decoder_calibration.py`: legacy decoder-comparison regression check.
+- `scripts/benchmark_decode_throughput.py`: focused emission, decoder, multiprocessing,
+  and chunk-size benchmark on real data.
 
 ## Data model
 
@@ -92,8 +113,9 @@ sigma2_m = mean(residual^2)
 `make_sigma2_calibration_inputs` can crop only those fitting inputs to the CWM-supported
 core. This addresses long TF-MoDISco seqlet windows whose flanks help alignment but should
 not dominate emission variance. Cropping preserves motif names and order so the returned
-`sigma2` array remains aligned to the original motif list. Original motifs are still used
-for annotation, reporting, Viterbi scoring, SNR filtering, and IC filtering.
+`sigma2` array remains aligned to the original motif list. This calibration-only crop
+does not change annotation spans or Viterbi scoring; decode-time trimming is controlled
+separately by `--decode-cwm-trim-threshold`.
 
 `fit_sigma2_bg` samples background attribution columns. `apply_sigma2_floor` then raises
 `sigma2_bg` to at least `median(sigma2_m)` and floors each `sigma2_m` to
@@ -127,11 +149,13 @@ hmmmph annotate \
   [--min-alpha A] \
   [--sigma2-floor-frac 1.0] \
   [--sigma2-cwm-trim-threshold 0.3] \
+  [--decode-cwm-trim-threshold 0.3] \
   [--min-snr 0.05] \
   [--min-mean-ic X] \
   [--min-informative-cols N] \
   [--informative-ic-threshold 0.5] \
   [--workers N] \
+  [--chunk-size N] \
   [-v]
 ```
 
@@ -142,7 +166,8 @@ HTML QC report.
 
 Use `scripts/sweep_calibration_profile.py` on the remote server when attribution maps are
 too large to store locally. It mirrors the CLI calibration path, sweeps alpha,
-`expected_gap`, sigma2 CWM trimming, sigma2 floors, SNR, and IC filters, and writes:
+`expected_gap`, sigma2 CWM trimming, decode-time CWM trimming, sigma2 floors, SNR, and IC
+filters, and writes:
 
 - `sweep_summary.tsv`: one row per run and alpha threshold with hit counts, seqlet ratios,
   parameter summaries, and timing.
@@ -159,6 +184,10 @@ The decoder comparison section of `diagnose_decoder_calibration.py` is now mostl
 regression check because the corrected recurrence is in the core decoder. The script is
 not needed for routine calibration sweeps.
 
+Use `scripts/benchmark_decode_throughput.py` for performance-only checks on real data.
+It reports emission packing, first-call numba compilation when available, score matrix
+timings, sequential decode timings, and multiprocessing chunk-size throughput.
+
 ## Validation
 
 Unit tests cover the core emission, parameter, calibration, Viterbi, CLI, I/O, and report
@@ -168,7 +197,7 @@ paths. Run targeted checks with:
 uv run pytest tests/test_calibration.py tests/test_io.py tests/test_params.py tests/test_cli.py tests/test_viterbi.py
 ```
 
-Run the full suite before releases:
+Run the full suite and lint before releases:
 
 ```bash
 uv run pytest
@@ -176,7 +205,8 @@ uv run ruff check src/ scripts/ tests/
 ```
 
 If `uv` recreates the environment, dependency downloads may be required before tests can
-run.
+run. In this repository's sandbox, use `UV_CACHE_DIR=.uv-cache uv run ...` if the default
+uv cache is not accessible.
 
 ## Deferred ideas
 
