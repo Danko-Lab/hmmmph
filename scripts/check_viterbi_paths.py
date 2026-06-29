@@ -229,6 +229,7 @@ def benchmark(repeat: int, number: int) -> None:
         make_random_case("small-shared", N=500, lengths=[8] * 10, seed=21),
         make_random_case("medium-shared", N=2_000, lengths=[10] * 50, seed=22),
         make_random_case("medium-mixed", N=2_000, lengths=[8, 10, 12, 14, 16] * 10, seed=23),
+        make_random_case("medium-half", N=2_000, lengths=list(range(8, 32)) * 2 + [8, 10], seed=23),
         make_random_case("mostly-unique", N=2_000, lengths=list(range(8, 57)) + [8], seed=25),
         make_random_case("large-shared", N=10_000, lengths=[12] * 50, seed=24),
     ]
