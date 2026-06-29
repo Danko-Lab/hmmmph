@@ -13,7 +13,7 @@ from hmmmph.calibration import make_sigma2_calibration_inputs
 from hmmmph.emission import information_content
 from hmmmph.io import load_attribution_maps, load_motifs, load_seqlet_windows, write_annotations
 from hmmmph.params import HMMParams, apply_sigma2_floor, fit_sigma2, fit_sigma2_bg, make_trans_motif
-from hmmmph.viterbi import annotate
+from hmmmph.viterbi import ViterbiDecoder, annotate
 
 
 def _annotate_one(task: tuple) -> list:
@@ -304,14 +304,27 @@ def _run_annotate(args: argparse.Namespace) -> None:
         )
 
     filter_neg = not args.keep_negative_alpha
-    tasks = [
-        (am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg, args.min_alpha)
-        for am in attr_maps
-    ]
+    decoder = ViterbiDecoder(motifs, trans_motif)
 
     pool = ProcessPoolExecutor(max_workers=args.workers) if args.workers > 1 else None
     try:
-        results_iter = pool.map(_annotate_one, tasks) if pool else map(_annotate_one, tasks)
+        if pool:
+            tasks = [
+                (am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg, args.min_alpha)
+                for am in attr_maps
+            ]
+            results_iter = pool.map(_annotate_one, tasks)
+        else:
+            results_iter = (
+                decoder.annotate(
+                    am,
+                    sigma2=sigma2,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=filter_neg,
+                    min_alpha=args.min_alpha,
+                )
+                for am in attr_maps
+            )
         results = []
         with tqdm(total=len(attr_maps), desc="Annotating", unit="seq", disable=not verbose) as pbar:
             for i, anns in enumerate(results_iter):

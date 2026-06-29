@@ -5,6 +5,8 @@ over the emission model.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from hmmmph.types import Annotation, AttributionMap, Motif
@@ -20,6 +22,69 @@ except ImportError:
         return fn
 
     _USE_NUMBA = False
+
+
+@dataclass(frozen=True)
+class ViterbiDecoderParams:
+    """Precomputed transition and motif-length parameters for Viterbi decoding."""
+
+    lengths: np.ndarray
+    log_trans: np.ndarray
+    log_stay: float
+    unique_lengths: np.ndarray
+    group_idx_by_motif: np.ndarray
+
+
+def make_decoder_params(
+    motifs: list[Motif],
+    trans_motif: float | np.ndarray,
+) -> ViterbiDecoderParams:
+    """Precompute decoder parameters shared across sequences.
+
+    This is useful when decoding many attribution maps against the same motif
+    collection and transition probabilities. It avoids rebuilding motif lengths,
+    transition logs, and length-group indexes for every sequence.
+    """
+    K = len(motifs)
+    lengths = np.array([m.length for m in motifs], dtype=np.int64)
+    trans_arr = np.broadcast_to(np.asarray(trans_motif, dtype=np.float64), (K,))
+    if trans_arr.sum() >= 1.0:
+        raise ValueError(
+            f"sum(trans_motif) = {trans_arr.sum():.4g} must be < 1; "
+            "reduce per-motif transition probabilities"
+        )
+
+    unique_lengths, group_idx_by_motif = np.unique(lengths, return_inverse=True)
+    return ViterbiDecoderParams(
+        lengths=lengths,
+        log_trans=np.log(trans_arr),
+        log_stay=float(np.log(1.0 - trans_arr.sum())),
+        unique_lengths=unique_lengths.astype(np.int64, copy=False),
+        group_idx_by_motif=group_idx_by_motif.astype(np.int64, copy=False),
+    )
+
+
+def _precompute_group_best_motif(
+    scores: np.ndarray,
+    params: ViterbiDecoderParams,
+) -> np.ndarray:
+    """Return best motif index for each length group and start position.
+
+    Ties are resolved with strict ``>`` updates, preserving the original Viterbi
+    behavior where the lowest motif index wins among equal motif candidates.
+    """
+    G = params.unique_lengths.shape[0]
+    N = scores.shape[1]
+    group_best_val = np.full((G, N), -np.inf, dtype=np.float64)
+    group_best_motif = np.full((G, N), -1, dtype=np.int64)
+
+    for m, g in enumerate(params.group_idx_by_motif):
+        candidate = scores[m] + params.log_trans[m]
+        update = candidate > group_best_val[g]
+        group_best_val[g, update] = candidate[update]
+        group_best_motif[g, update] = m
+
+    return group_best_motif
 
 
 def _viterbi_dp_scalar(
@@ -110,6 +175,77 @@ def _viterbi_dp_scalar(
 _viterbi_dp = _njit(_viterbi_dp_scalar)
 
 
+def _viterbi_dp_grouped_scalar(
+    scores: np.ndarray,
+    alphas: np.ndarray,
+    lengths: np.ndarray,
+    unique_lengths: np.ndarray,
+    group_best_motif: np.ndarray,
+    log_trans: np.ndarray,
+    log_stay: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Length-grouped Viterbi DP kernel.
+
+    Motifs of the same length share the same ``best[end - L]`` term. The best
+    motif per length and start position is precomputed in ``group_best_motif``,
+    so the DP scans unique lengths instead of every motif.
+    """
+    G = unique_lengths.shape[0]
+    N = scores.shape[1]
+    K = alphas.shape[0]
+    NEG_INF = -np.inf
+
+    best = np.full(N + 1, NEG_INF)
+    best[0] = 0.0
+    back = np.full(N + 1, -2, dtype=np.int64)
+
+    for end in range(1, N + 1):
+        i = end - 1
+        best_val = best[end - 1] + log_stay + scores[K, i]
+        best_prev = -1
+
+        for g in range(G):
+            start_g = end - unique_lengths[g]
+            if start_g >= 0:
+                m = group_best_motif[g, start_g]
+                if m >= 0:
+                    c = best[start_g] + log_trans[m] + scores[m, start_g]
+                    if c > best_val or (best_prev >= 0 and c == best_val and m < best_prev):
+                        best_val = c
+                        best_prev = m
+
+        best[end] = best_val
+        back[end] = best_prev
+
+    ann_starts = np.empty(N, dtype=np.int64)
+    ann_ends = np.empty(N, dtype=np.int64)
+    ann_mot_idx = np.empty(N, dtype=np.int64)
+    ann_alphas = np.empty(N, dtype=np.float64)
+    ann_log_scores = np.empty(N, dtype=np.float64)
+    n_found = 0
+
+    idx = N
+    while idx > 0:
+        prev = back[idx]
+        if prev == -1:
+            idx -= 1
+        else:
+            m = prev
+            start = idx - lengths[m]
+            ann_starts[n_found] = start
+            ann_ends[n_found] = idx
+            ann_mot_idx[n_found] = m
+            ann_alphas[n_found] = alphas[m, start]
+            ann_log_scores[n_found] = scores[m, start]
+            n_found += 1
+            idx = start
+
+    return ann_starts, ann_ends, ann_mot_idx, ann_alphas, ann_log_scores, n_found
+
+
+_viterbi_dp_grouped = _njit(_viterbi_dp_grouped_scalar)
+
+
 def _viterbi_dp_np(
     scores: np.ndarray,
     alphas: np.ndarray,
@@ -183,6 +319,77 @@ def _viterbi_dp_np(
     return ann_starts, ann_ends, ann_mot_idx, ann_alphas, ann_log_scores, n_found
 
 
+class ViterbiDecoder:
+    """Reusable Viterbi decoder for a fixed motif set and transition model."""
+
+    def __init__(self, motifs: list[Motif], trans_motif: float | np.ndarray):
+        self.motifs = motifs
+        self.params = make_decoder_params(motifs, trans_motif)
+
+    def decode(self, scores: np.ndarray, alphas: np.ndarray) -> list[Annotation]:
+        """Decode one precomputed score matrix into motif annotations."""
+        K = len(self.motifs)
+        if K == 0:
+            return []
+
+        scores_arr = np.asarray(scores, dtype=np.float64)
+        alphas_arr = np.asarray(alphas, dtype=np.float64)
+
+        if _USE_NUMBA and self.params.unique_lengths.shape[0] < K:
+            group_best_motif = _precompute_group_best_motif(scores_arr, self.params)
+            starts, ends, mot_idx, ann_alphas, ann_scores, n = _viterbi_dp_grouped(
+                scores_arr,
+                alphas_arr,
+                self.params.lengths,
+                self.params.unique_lengths,
+                group_best_motif,
+                self.params.log_trans,
+                self.params.log_stay,
+            )
+        else:
+            _kernel = _viterbi_dp if _USE_NUMBA else _viterbi_dp_np
+            starts, ends, mot_idx, ann_alphas, ann_scores, n = _kernel(
+                scores_arr,
+                alphas_arr,
+                self.params.lengths,
+                self.params.log_trans,
+                self.params.log_stay,
+            )
+
+        # Sort by start position (traceback produces annotations in reverse order)
+        order = np.argsort(starts[:n])
+        return [
+            Annotation(
+                motif_name=self.motifs[mot_idx[order[k]]].name,
+                start=int(starts[order[k]]),
+                end=int(ends[order[k]]),
+                alpha=float(ann_alphas[order[k]]),
+                log_score=float(ann_scores[order[k]]),
+            )
+            for k in range(n)
+        ]
+
+    def annotate(
+        self,
+        attr_map: AttributionMap,
+        sigma2: float | np.ndarray = 1.0,
+        sigma2_bg: float = 1.0,
+        bg_freqs: np.ndarray | None = None,
+        filter_negative_alpha: bool = True,
+        min_alpha: float = 0.0,
+    ) -> list[Annotation]:
+        """Score and decode one attribution map using the cached decoder params."""
+        from hmmmph.emission import score_matrix
+
+        scores, alphas = score_matrix(attr_map, self.motifs, sigma2, sigma2_bg, bg_freqs)
+        anns = self.decode(scores, alphas)
+        if filter_negative_alpha:
+            anns = [a for a in anns if a.alpha > 0]
+        if min_alpha > 0.0:
+            anns = [a for a in anns if a.alpha >= min_alpha]
+        return anns
+
+
 def viterbi(
     scores: np.ndarray,
     alphas: np.ndarray,
@@ -241,37 +448,7 @@ def viterbi(
     if K == 0:
         return []
 
-    lengths = np.array([m.length for m in motifs], dtype=np.int64)
-    trans_arr = np.broadcast_to(np.asarray(trans_motif, dtype=np.float64), (K,)).copy()
-    if trans_arr.sum() >= 1.0:
-        raise ValueError(
-            f"sum(trans_motif) = {trans_arr.sum():.4g} must be < 1; "
-            "reduce per-motif transition probabilities"
-        )
-    log_trans = np.log(trans_arr)
-    log_stay = float(np.log(1.0 - trans_arr.sum()))
-
-    _kernel = _viterbi_dp if _USE_NUMBA else _viterbi_dp_np
-    starts, ends, mot_idx, ann_alphas, ann_scores, n = _kernel(
-        scores.astype(np.float64),
-        alphas.astype(np.float64),
-        lengths,
-        log_trans,
-        log_stay,
-    )
-
-    # Sort by start position (traceback produces annotations in reverse order)
-    order = np.argsort(starts[:n])
-    return [
-        Annotation(
-            motif_name=motifs[mot_idx[order[k]]].name,
-            start=int(starts[order[k]]),
-            end=int(ends[order[k]]),
-            alpha=float(ann_alphas[order[k]]),
-            log_score=float(ann_scores[order[k]]),
-        )
-        for k in range(n)
-    ]
+    return ViterbiDecoder(motifs, trans_motif).decode(scores, alphas)
 
 
 def annotate(
@@ -318,12 +495,12 @@ def annotate(
         Motif annotations sorted by start position, with anti-pattern hits
         removed when ``filter_negative_alpha`` is True.
     """
-    from hmmmph.emission import score_matrix
-
-    scores, alphas = score_matrix(attr_map, motifs, sigma2, sigma2_bg, bg_freqs)
-    anns = viterbi(scores, alphas, motifs, trans_motif)
-    if filter_negative_alpha:
-        anns = [a for a in anns if a.alpha > 0]
-    if min_alpha > 0.0:
-        anns = [a for a in anns if a.alpha >= min_alpha]
-    return anns
+    decoder = ViterbiDecoder(motifs, trans_motif)
+    return decoder.annotate(
+        attr_map,
+        sigma2=sigma2,
+        sigma2_bg=sigma2_bg,
+        bg_freqs=bg_freqs,
+        filter_negative_alpha=filter_negative_alpha,
+        min_alpha=min_alpha,
+    )
