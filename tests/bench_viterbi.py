@@ -24,6 +24,7 @@ SCENARIOS = [
     ("small ", dict(N=500, lengths=[8] * 10)),
     ("medium", dict(N=2000, lengths=[10] * 30)),
     ("mixed ", dict(N=2000, lengths=[8, 10, 12, 14, 16] * 10)),
+    ("unique", dict(N=2000, lengths=list(range(8, 57)) + [8])),
     ("large ", dict(N=10000, lengths=[12] * 50)),
 ]
 

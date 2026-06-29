@@ -5,6 +5,7 @@ from hmmmph.emission import score_matrix
 from hmmmph.types import AttributionMap, Motif
 from hmmmph.viterbi import (
     ViterbiDecoder,
+    _length_grouping_is_worthwhile,
     _precompute_group_best_motif,
     _precompute_group_best_motif_numba,
     _precompute_group_best_motif_scalar,
@@ -399,3 +400,10 @@ class TestKernelEquivalence:
         np.testing.assert_array_equal(expected, compiled)
         np.testing.assert_array_equal(expected, dispatched)
         assert expected[params.group_idx_by_motif[2], 8] == 2
+
+    def test_length_grouping_dispatch_uses_conservative_threshold(self):
+        assert _length_grouping_is_worthwhile(K=50, n_unique_lengths=1)
+        assert _length_grouping_is_worthwhile(K=50, n_unique_lengths=25)
+        assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=26)
+        assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=49)
+        assert not _length_grouping_is_worthwhile(K=10, n_unique_lengths=10)

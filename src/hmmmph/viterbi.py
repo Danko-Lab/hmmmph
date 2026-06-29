@@ -112,6 +112,17 @@ def _precompute_group_best_motif(
     )
 
 
+def _length_grouping_is_worthwhile(K: int, n_unique_lengths: int) -> bool:
+    """Return whether grouped Viterbi should beat the per-motif numba kernel.
+
+    Grouping pays a precompute cost over all motifs and starts before reducing
+    the DP recurrence from K motif checks to ``n_unique_lengths`` checks. Keep
+    dispatch conservative so mostly-unique motif catalogs stay on the original
+    per-motif numba path.
+    """
+    return n_unique_lengths * 2 <= K
+
+
 def _viterbi_dp_scalar(
     scores: np.ndarray,
     alphas: np.ndarray,
@@ -360,7 +371,7 @@ class ViterbiDecoder:
         scores_arr = np.asarray(scores, dtype=np.float64)
         alphas_arr = np.asarray(alphas, dtype=np.float64)
 
-        if _USE_NUMBA and self.params.unique_lengths.shape[0] < K:
+        if _USE_NUMBA and _length_grouping_is_worthwhile(K, self.params.unique_lengths.shape[0]):
             group_best_motif = _precompute_group_best_motif(scores_arr, self.params)
             starts, ends, mot_idx, ann_alphas, ann_scores, n = _viterbi_dp_grouped(
                 scores_arr,
