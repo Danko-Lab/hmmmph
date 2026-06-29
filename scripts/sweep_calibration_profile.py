@@ -18,7 +18,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, TypeVar
 
 import numpy as np
 from tqdm import tqdm
@@ -33,9 +33,22 @@ from hmmmph.io import (
     trim_motifs_by_contrib_scores,
     write_annotations,
 )
-from hmmmph.params import HMMParams, apply_sigma2_floor, fit_sigma2, fit_sigma2_bg, make_trans_motif
+from hmmmph.params import (
+    HMMParams,
+    apply_sigma2_floor,
+    fit_sigma2,
+    fit_sigma2_bg,
+    make_trans_motif,
+)
 from hmmmph.types import Annotation, AttributionMap, Motif
-from hmmmph.viterbi import annotate
+from hmmmph.viterbi import ViterbiDecoder
+
+T = TypeVar("T")
+
+_WORKER_DECODER: ViterbiDecoder | None = None
+_WORKER_SIGMA2: np.ndarray | None = None
+_WORKER_SIGMA2_BG: float | None = None
+_WORKER_FILTER_NEGATIVE_ALPHA = True
 
 
 def _sample_bg_windows(
@@ -57,21 +70,94 @@ def _sample_bg_windows(
     return [attr_maps[map_idx].attributions[:, col] for map_idx, col in all_positions]
 
 
-def _decode_one(task: tuple) -> tuple[str, list[Annotation], float]:
-    """Decode one sequence and return elapsed seconds."""
-    seq_id, am, motifs, trans_motif, sigma2, sigma2_bg, filter_negative_alpha = task
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
+def _chunks(items: Iterable[T], chunk_size: int) -> list[list[T]]:
+    chunk: list[T] = []
+    chunks: list[list[T]] = []
+    for item in items:
+        chunk.append(item)
+        if len(chunk) == chunk_size:
+            chunks.append(chunk)
+            chunk = []
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def _init_decode_worker(
+    motifs: list[Motif],
+    trans_motif: np.ndarray,
+    sigma2: np.ndarray,
+    sigma2_bg: float,
+    filter_negative_alpha: bool,
+) -> None:
+    """Initialize decode state once per worker process."""
+    global _WORKER_DECODER
+    global _WORKER_SIGMA2
+    global _WORKER_SIGMA2_BG
+    global _WORKER_FILTER_NEGATIVE_ALPHA
+
+    _WORKER_DECODER = ViterbiDecoder(motifs, trans_motif)
+    _WORKER_SIGMA2 = sigma2
+    _WORKER_SIGMA2_BG = sigma2_bg
+    _WORKER_FILTER_NEGATIVE_ALPHA = filter_negative_alpha
+
+
+def _decode_chunk(
+    chunk: list[tuple[str, AttributionMap]],
+) -> tuple[list[tuple[str, list[Annotation]]], float]:
+    """Decode one chunk and return chunk elapsed seconds."""
+    if _WORKER_DECODER is None or _WORKER_SIGMA2 is None or _WORKER_SIGMA2_BG is None:
+        raise RuntimeError("decode worker was not initialized")
+
     start = time.perf_counter()
-    anns = annotate(
-        am,
-        motifs,
-        trans_motif=trans_motif,
-        sigma2=sigma2,
-        sigma2_bg=sigma2_bg,
-        filter_negative_alpha=filter_negative_alpha,
-        min_alpha=0.0,
-    )
+    results = [
+        (
+            seq_id,
+            _WORKER_DECODER.annotate(
+                am,
+                sigma2=_WORKER_SIGMA2,
+                sigma2_bg=_WORKER_SIGMA2_BG,
+                filter_negative_alpha=_WORKER_FILTER_NEGATIVE_ALPHA,
+                min_alpha=0.0,
+            ),
+        )
+        for seq_id, am in chunk
+    ]
     elapsed = time.perf_counter() - start
-    return seq_id, anns, elapsed
+    return results, elapsed
+
+
+def _decode_chunk_with_decoder(
+    chunk: list[tuple[str, AttributionMap]],
+    decoder: ViterbiDecoder,
+    sigma2: np.ndarray,
+    sigma2_bg: float,
+    filter_negative_alpha: bool,
+) -> tuple[list[tuple[str, list[Annotation]]], float]:
+    """Decode a chunk in the current process."""
+    start = time.perf_counter()
+    results = [
+        (
+            seq_id,
+            decoder.annotate(
+                am,
+                sigma2=sigma2,
+                sigma2_bg=sigma2_bg,
+                filter_negative_alpha=filter_negative_alpha,
+                min_alpha=0.0,
+            ),
+        )
+        for seq_id, am in chunk
+    ]
+    elapsed = time.perf_counter() - start
+    return results, elapsed
 
 
 @dataclass
@@ -177,6 +263,7 @@ def _decode_sweep_run(
     trans_motif: np.ndarray,
     alpha_sweep: list[float],
     workers: int,
+    chunk_size: int,
     keep_negative_alpha: bool,
     output_dir: Path,
     write_annotations_for: set[int],
@@ -184,42 +271,56 @@ def _decode_sweep_run(
 ) -> tuple[list[AlphaSummary], float, float, int]:
     """Decode all sequences once, then summarize all alpha thresholds."""
     summaries = [AlphaSummary() for _ in alpha_sweep]
-    tasks = [
-        (
-            seq_id,
-            am,
-            motifs,
-            trans_motif,
-            sigma2,
-            sigma2_bg,
-            not keep_negative_alpha,
-        )
-        for seq_id, am in zip(sequence_ids, attr_maps)
-    ]
+    seq_tasks = list(zip(sequence_ids, attr_maps))
 
     annotation_results: list[tuple[str, list[Annotation]]] = []
     decode_wall_start = time.perf_counter()
     decode_cpu_seconds = 0.0
     n_sequences = 0
 
-    pool = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
-    iterator = pool.map(_decode_one, tasks) if pool is not None else map(_decode_one, tasks)
+    filter_negative_alpha = not keep_negative_alpha
+    decoder = ViterbiDecoder(motifs, trans_motif)
+    pool = (
+        ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_decode_worker,
+            initargs=(motifs, trans_motif, sigma2, sigma2_bg, filter_negative_alpha),
+        )
+        if workers > 1
+        else None
+    )
+    if pool is not None:
+        task_chunks = _chunks(seq_tasks, chunk_size)
+        iterator = pool.map(_decode_chunk, task_chunks, chunksize=1)
+    else:
+        iterator = (
+            _decode_chunk_with_decoder(
+                chunk,
+                decoder,
+                sigma2,
+                sigma2_bg,
+                filter_negative_alpha,
+            )
+            for chunk in _chunks(seq_tasks, chunk_size)
+        )
 
     try:
         progress = tqdm(
             iterator,
-            total=len(tasks),
+            total=len(seq_tasks),
             desc=f"Run {run_id}",
             unit="seq",
             disable=not progress,
         )
-        for seq_id, anns, elapsed in progress:
-            n_sequences += 1
+        for chunk_results, elapsed in progress:
+            n_sequences += len(chunk_results)
             decode_cpu_seconds += elapsed
-            for summary, min_alpha in zip(summaries, alpha_sweep):
-                summary.update(anns, min_alpha)
-            if run_id in write_annotations_for:
-                annotation_results.append((seq_id, anns))
+            for seq_id, anns in chunk_results:
+                for summary, min_alpha in zip(summaries, alpha_sweep):
+                    summary.update(anns, min_alpha)
+                if run_id in write_annotations_for:
+                    annotation_results.append((seq_id, anns))
+            progress.update(len(chunk_results) - 1)
     finally:
         if pool is not None:
             pool.shutdown()
@@ -269,6 +370,15 @@ def main() -> None:
         help="Use only the first N loaded sequences after --indices selection.",
     )
     parser.add_argument("--workers", type=int, default=1, help="Sequence-level worker count.")
+    parser.add_argument(
+        "--chunk-size",
+        type=_positive_int,
+        default=32,
+        help=(
+            "Number of sequences sent to each worker task when --workers > 1. Larger "
+            "chunks reduce multiprocessing overhead while preserving output order."
+        ),
+    )
     parser.add_argument("--max-bg-windows", type=int, default=20_000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -505,6 +615,7 @@ def main() -> None:
                                 trans_motif=trans_motif,
                                 alpha_sweep=alpha_sweep,
                                 workers=args.workers,
+                                chunk_size=args.chunk_size,
                                 keep_negative_alpha=args.keep_negative_alpha,
                                 output_dir=output_dir,
                                 write_annotations_for=write_annotations_for,

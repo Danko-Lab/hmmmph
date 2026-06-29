@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from typing import Iterable, TypeVar
 
 import numpy as np
 from tqdm import tqdm
@@ -18,22 +19,88 @@ from hmmmph.io import (
     trim_motifs_by_contrib_scores,
     write_annotations,
 )
-from hmmmph.params import HMMParams, apply_sigma2_floor, fit_sigma2, fit_sigma2_bg, make_trans_motif
-from hmmmph.viterbi import ViterbiDecoder, annotate
+from hmmmph.params import (
+    HMMParams,
+    apply_sigma2_floor,
+    fit_sigma2,
+    fit_sigma2_bg,
+    make_trans_motif,
+)
+from hmmmph.types import Annotation, AttributionMap, Motif
+from hmmmph.viterbi import ViterbiDecoder
+
+T = TypeVar("T")
+
+_WORKER_DECODER: ViterbiDecoder | None = None
+_WORKER_SIGMA2: float | np.ndarray | None = None
+_WORKER_SIGMA2_BG: float | None = None
+_WORKER_FILTER_NEGATIVE_ALPHA = True
+_WORKER_MIN_ALPHA = 0.0
 
 
-def _annotate_one(task: tuple) -> list:
-    """Top-level worker for ProcessPoolExecutor; must be module-level to be picklable."""
-    am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg, min_alpha = task
-    return annotate(
-        am,
-        motifs,
-        trans_motif=trans_motif,
-        sigma2=sigma2,
-        sigma2_bg=sigma2_bg,
-        filter_negative_alpha=filter_neg,
-        min_alpha=min_alpha,
-    )
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
+def _chunks(items: Iterable[T], chunk_size: int) -> list[list[T]]:
+    """Split an iterable into non-empty chunks."""
+    chunk: list[T] = []
+    chunks: list[list[T]] = []
+    for item in items:
+        chunk.append(item)
+        if len(chunk) == chunk_size:
+            chunks.append(chunk)
+            chunk = []
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def _init_annotate_worker(
+    motifs: list[Motif],
+    trans_motif: float | np.ndarray,
+    sigma2: float | np.ndarray,
+    sigma2_bg: float,
+    filter_negative_alpha: bool,
+    min_alpha: float,
+) -> None:
+    """Initialize decode state once per worker process."""
+    global _WORKER_DECODER
+    global _WORKER_SIGMA2
+    global _WORKER_SIGMA2_BG
+    global _WORKER_FILTER_NEGATIVE_ALPHA
+    global _WORKER_MIN_ALPHA
+
+    _WORKER_DECODER = ViterbiDecoder(motifs, trans_motif)
+    _WORKER_SIGMA2 = sigma2
+    _WORKER_SIGMA2_BG = sigma2_bg
+    _WORKER_FILTER_NEGATIVE_ALPHA = filter_negative_alpha
+    _WORKER_MIN_ALPHA = min_alpha
+
+
+def _annotate_chunk(
+    chunk: list[tuple[str, AttributionMap]],
+) -> list[tuple[str, list[Annotation]]]:
+    """Decode a chunk of sequences using process-local decoder state."""
+    if _WORKER_DECODER is None or _WORKER_SIGMA2 is None or _WORKER_SIGMA2_BG is None:
+        raise RuntimeError("annotation worker was not initialized")
+
+    return [
+        (
+            seq_id,
+            _WORKER_DECODER.annotate(
+                am,
+                sigma2=_WORKER_SIGMA2,
+                sigma2_bg=_WORKER_SIGMA2_BG,
+                filter_negative_alpha=_WORKER_FILTER_NEGATIVE_ALPHA,
+                min_alpha=_WORKER_MIN_ALPHA,
+            ),
+        )
+        for seq_id, am in chunk
+    ]
 
 
 def _sample_bg_windows(
@@ -139,6 +206,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "Number of parallel worker processes. Each worker annotates a subset of "
             "sequences independently. With numba, each worker compiles the Viterbi "
             "kernel on first use (~1 s, cached to disk for subsequent runs). Default: 1."
+        ),
+    )
+    ann.add_argument(
+        "--chunk-size",
+        type=_positive_int,
+        default=32,
+        metavar="N",
+        help=(
+            "Number of sequences sent to each worker task when --workers > 1. Larger "
+            "chunks reduce multiprocessing overhead while preserving output order."
         ),
     )
 
@@ -366,32 +443,52 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     filter_neg = not args.keep_negative_alpha
     decoder = ViterbiDecoder(decode_motifs, trans_motif)
+    seq_tasks = [
+        (str(indices[i]) if indices is not None else str(i), am)
+        for i, am in enumerate(attr_maps)
+    ]
 
-    pool = ProcessPoolExecutor(max_workers=args.workers) if args.workers > 1 else None
+    pool = (
+        ProcessPoolExecutor(
+            max_workers=args.workers,
+            initializer=_init_annotate_worker,
+            initargs=(
+                decode_motifs,
+                trans_motif,
+                sigma2,
+                sigma2_bg,
+                filter_neg,
+                args.min_alpha,
+            ),
+        )
+        if args.workers > 1
+        else None
+    )
     try:
         if pool:
-            tasks = [
-                (am, decode_motifs, trans_motif, sigma2, sigma2_bg, filter_neg, args.min_alpha)
-                for am in attr_maps
-            ]
-            results_iter = pool.map(_annotate_one, tasks)
+            task_chunks = _chunks(seq_tasks, args.chunk_size)
+            chunk_iter = pool.map(_annotate_chunk, task_chunks, chunksize=1)
         else:
-            results_iter = (
-                decoder.annotate(
-                    am,
-                    sigma2=sigma2,
-                    sigma2_bg=sigma2_bg,
-                    filter_negative_alpha=filter_neg,
-                    min_alpha=args.min_alpha,
-                )
-                for am in attr_maps
+            chunk_iter = (
+                [
+                    (
+                        seq_id,
+                        decoder.annotate(
+                            am,
+                            sigma2=sigma2,
+                            sigma2_bg=sigma2_bg,
+                            filter_negative_alpha=filter_neg,
+                            min_alpha=args.min_alpha,
+                        ),
+                    )
+                ]
+                for seq_id, am in seq_tasks
             )
         results = []
         with tqdm(total=len(attr_maps), desc="Annotating", unit="seq", disable=not verbose) as pbar:
-            for i, anns in enumerate(results_iter):
-                seq_id = str(indices[i]) if indices is not None else str(i)
-                results.append((seq_id, anns))
-                pbar.update(1)
+            for chunk_results in chunk_iter:
+                results.extend(chunk_results)
+                pbar.update(len(chunk_results))
     finally:
         if pool is not None:
             pool.shutdown()

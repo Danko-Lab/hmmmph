@@ -5,11 +5,58 @@ matrix precomputation for all motifs and background.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from hmmmph.types import AttributionMap, Motif
 
 _LOG2PI = np.log(2.0 * np.pi)
+
+try:
+    import numba
+
+    _njit = numba.njit(cache=True)
+    _USE_NUMBA = True
+except ImportError:
+
+    def _njit(fn):  # no-op decorator when numba is not installed
+        return fn
+
+    _USE_NUMBA = False
+
+
+@dataclass(frozen=True)
+class EmissionParams:
+    """Packed motif arrays for the optional numba emission kernel."""
+
+    lengths: np.ndarray
+    templates: np.ndarray
+    log_pwms: np.ndarray
+    f_sq_norms: np.ndarray
+
+
+def make_emission_params(motifs: list[Motif]) -> EmissionParams:
+    """Pack motif templates and log-PWMs into fixed-size arrays."""
+    K = len(motifs)
+    max_len = max((m.length for m in motifs), default=0)
+    lengths = np.array([m.length for m in motifs], dtype=np.int64)
+    templates = np.zeros((K, 4, max_len), dtype=np.float64)
+    log_pwms = np.zeros((K, 4, max_len), dtype=np.float64)
+    f_sq_norms = np.zeros(K, dtype=np.float64)
+
+    for m, motif in enumerate(motifs):
+        L = motif.length
+        templates[m, :, :L] = np.asarray(motif.mean_hyp_contrib, dtype=np.float64)
+        log_pwms[m, :, :L] = np.log(np.clip(np.asarray(motif.pwm, dtype=np.float64), 1e-9, 1.0))
+        f_sq_norms[m] = float((templates[m, :, :L] ** 2).sum())
+
+    return EmissionParams(
+        lengths=lengths,
+        templates=templates,
+        log_pwms=log_pwms,
+        f_sq_norms=f_sq_norms,
+    )
 
 
 def information_content(pwm: np.ndarray) -> np.ndarray:
@@ -147,6 +194,123 @@ def _sliding_log_pwm(pwm: np.ndarray, base_indices: np.ndarray) -> np.ndarray:
     return log_pwm[windows, np.arange(L)].sum(axis=1)
 
 
+def _sliding_log_pwm_from_windows(pwm: np.ndarray, windows: np.ndarray) -> np.ndarray:
+    """Sliding sum of log-PWM scores using precomputed base-index windows."""
+    L = pwm.shape[1]
+    log_pwm = np.log(np.clip(pwm, 1e-9, 1.0))  # (4, L)
+    return log_pwm[windows, np.arange(L)].sum(axis=1)
+
+
+def _motif_score_track_cached(
+    attr: np.ndarray,
+    base_windows: np.ndarray,
+    sq_sum: np.ndarray,
+    motif: Motif,
+    sigma2: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Motif score track using per-length sequence caches."""
+    F = motif.mean_hyp_contrib  # (4, L)
+    L = F.shape[1]
+
+    F_sq_norm = float((F**2).sum())  # ||F||_F^2
+
+    # <A_i, F>_F for every valid start position
+    inner = _sliding_inner(attr, F)  # (N-L+1,)
+
+    # MLE alpha at each position
+    alphas = inner / F_sq_norm  # (N-L+1,)
+
+    # Gaussian log-likelihood at MLE alpha: normalization + residual term
+    explained = inner**2 / F_sq_norm  # (N-L+1,)
+    log_attr = -2.0 * L * (_LOG2PI + np.log(sigma2)) - (sq_sum - explained) / (2.0 * sigma2)
+
+    # Log-PWM sequence score
+    log_seq = _sliding_log_pwm_from_windows(motif.pwm, base_windows)  # (N-L+1,)
+
+    return log_seq + log_attr, alphas
+
+
+def _score_matrix_numba_kernel_scalar(
+    attr: np.ndarray,
+    base_idx: np.ndarray,
+    lengths: np.ndarray,
+    templates: np.ndarray,
+    log_pwms: np.ndarray,
+    f_sq_norms: np.ndarray,
+    sigma2_arr: np.ndarray,
+    scores: np.ndarray,
+    alphas: np.ndarray,
+    log2pi: float,
+) -> None:
+    """Fill motif rows using explicit scalar loops for numba compilation."""
+    K = lengths.shape[0]
+    N = attr.shape[1]
+
+    for m in range(K):
+        L = lengths[m]
+        if L > N:
+            continue
+
+        f_sq_norm = f_sq_norms[m]
+        sigma2_m = sigma2_arr[m]
+        norm = -2.0 * L * (log2pi + np.log(sigma2_m))
+        n_valid = N - L + 1
+
+        for start in range(n_valid):
+            inner = 0.0
+            sq_sum = 0.0
+            log_seq = 0.0
+
+            for pos in range(L):
+                base = base_idx[start + pos]
+                log_seq += log_pwms[m, base, pos]
+
+                for ch in range(4):
+                    attr_val = attr[ch, start + pos]
+                    inner += attr_val * templates[m, ch, pos]
+                    sq_sum += attr_val * attr_val
+
+            alpha = inner / f_sq_norm
+            explained = inner * inner / f_sq_norm
+            scores[m, start] = log_seq + norm - (sq_sum - explained) / (2.0 * sigma2_m)
+            alphas[m, start] = alpha
+
+
+_score_matrix_numba_kernel = _njit(_score_matrix_numba_kernel_scalar)
+
+
+def _score_motif_rows_numpy(
+    attr: np.ndarray,
+    base_idx: np.ndarray,
+    motifs: list[Motif],
+    sigma2_arr: np.ndarray,
+    scores: np.ndarray,
+    alphas: np.ndarray,
+) -> None:
+    """Fill motif rows with the grouped NumPy implementation."""
+    N = attr.shape[1]
+
+    motif_indices_by_length: dict[int, list[int]] = {}
+    for m, motif in enumerate(motifs):
+        if motif.length <= N:
+            motif_indices_by_length.setdefault(motif.length, []).append(m)
+
+    for L, motif_indices in motif_indices_by_length.items():
+        n_valid = N - L + 1
+        base_windows = np.lib.stride_tricks.sliding_window_view(base_idx, L)
+        sq_sum = _sliding_sq_sum(attr, L)
+        for m in motif_indices:
+            s, a = _motif_score_track_cached(
+                attr,
+                base_windows,
+                sq_sum,
+                motifs[m],
+                float(sigma2_arr[m]),
+            )
+            scores[m, :n_valid] = s
+            alphas[m, :n_valid] = a
+
+
 # ---------------------------------------------------------------------------
 # Public emission functions
 # ---------------------------------------------------------------------------
@@ -194,28 +358,10 @@ def motif_score_track(
     alphas:
         Shape (N - L + 1,). MLE amplitude estimate for each start position.
     """
-    F = motif.mean_hyp_contrib  # (4, L)
-    L = F.shape[1]
-
-    F_sq_norm = float((F**2).sum())  # ||F||_F^2
-
-    # <A_i, F>_F for every valid start position
-    inner = _sliding_inner(attr, F)  # (N-L+1,)
-
-    # MLE alpha at each position
-    alphas = inner / F_sq_norm  # (N-L+1,)
-
-    # Sliding squared Frobenius norm of each L-window
-    sq_sum = _sliding_sq_sum(attr, L)  # (N-L+1,)
-
-    # Gaussian log-likelihood at MLE alpha: normalization + residual term
-    explained = inner**2 / F_sq_norm  # (N-L+1,)
-    log_attr = -2.0 * L * (_LOG2PI + np.log(sigma2)) - (sq_sum - explained) / (2.0 * sigma2)
-
-    # Log-PWM sequence score
-    log_seq = _sliding_log_pwm(motif.pwm, base_indices)  # (N-L+1,)
-
-    return log_seq + log_attr, alphas
+    L = motif.mean_hyp_contrib.shape[1]
+    base_windows = np.lib.stride_tricks.sliding_window_view(base_indices, L)
+    sq_sum = _sliding_sq_sum(attr, L)
+    return _motif_score_track_cached(attr, base_windows, sq_sum, motif, sigma2)
 
 
 def background_score_track(
@@ -258,6 +404,7 @@ def score_matrix(
     sigma2: float | np.ndarray,
     sigma2_bg: float,
     bg_freqs: np.ndarray | None = None,
+    emission_params: EmissionParams | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Precompute emission scores for all motifs and background.
 
@@ -274,6 +421,9 @@ def score_matrix(
         Background noise variance.
     bg_freqs:
         Shape (4,) background base frequencies. Defaults to uniform (0.25).
+    emission_params:
+        Optional packed motif arrays for the numba emission kernel. Supplying
+        this avoids repacking motifs for every sequence.
 
     Returns
     -------
@@ -288,7 +438,7 @@ def score_matrix(
     """
     K = len(motifs)
     N = attr_map.length
-    attr = attr_map.attributions
+    attr = np.asarray(attr_map.attributions, dtype=np.float64)
     base_idx = attr_map.base_indices()
 
     if bg_freqs is None:
@@ -305,14 +455,21 @@ def score_matrix(
     # Background row
     scores[K] = background_score_track(attr, base_idx, bg_log_freqs, sigma2_bg)
 
-    # Motif rows
-    for m, motif in enumerate(motifs):
-        L = motif.length
-        if L > N:
-            continue
-        n_valid = N - L + 1
-        s, a = motif_score_track(attr, base_idx, motif, float(sigma2_arr[m]))
-        scores[m, :n_valid] = s
-        alphas[m, :n_valid] = a
+    if _USE_NUMBA and K > 0:
+        params = emission_params if emission_params is not None else make_emission_params(motifs)
+        _score_matrix_numba_kernel(
+            attr,
+            base_idx.astype(np.int64, copy=False),
+            params.lengths,
+            params.templates,
+            params.log_pwms,
+            params.f_sq_norms,
+            sigma2_arr.astype(np.float64, copy=False),
+            scores,
+            alphas,
+            float(_LOG2PI),
+        )
+    else:
+        _score_motif_rows_numpy(attr, base_idx, motifs, sigma2_arr, scores, alphas)
 
     return scores, alphas

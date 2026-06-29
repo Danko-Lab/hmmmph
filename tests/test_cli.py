@@ -190,6 +190,7 @@ class TestParser:
         assert not args.keep_negative_alpha
         assert not args.verbose
         assert args.workers == 1
+        assert args.chunk_size == 32
         assert args.pattern_groups == ["pos_patterns", "neg_patterns"]
 
     def test_annotate_optional_flags(self):
@@ -225,6 +226,25 @@ class TestParser:
             "--workers", "4",
         ])
         assert args.workers == 4
+
+    def test_chunk_size_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--chunk-size", "3",
+        ])
+        assert args.chunk_size == 3
+
+    def test_chunk_size_must_be_positive(self):
+        parser = _build_parser()
+        with pytest.raises(SystemExit):
+            parser.parse_args([
+                "annotate",
+                "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz",
+                "--output", "out.tsv",
+                "--chunk-size", "0",
+            ])
 
     def test_sigma2_floor_frac_default(self):
         parser = _build_parser()
@@ -540,6 +560,7 @@ class TestRunAnnotate:
             "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
             "--output", str(out2),
             "--workers", "2",
+            "--chunk-size", "2",
         ])
         _run_annotate(args1)
         try:

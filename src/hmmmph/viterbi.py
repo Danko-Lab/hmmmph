@@ -361,6 +361,9 @@ class ViterbiDecoder:
     def __init__(self, motifs: list[Motif], trans_motif: float | np.ndarray):
         self.motifs = motifs
         self.params = make_decoder_params(motifs, trans_motif)
+        from hmmmph.emission import make_emission_params
+
+        self.emission_params = make_emission_params(motifs)
 
     def decode(self, scores: np.ndarray, alphas: np.ndarray) -> list[Annotation]:
         """Decode one precomputed score matrix into motif annotations."""
@@ -417,7 +420,14 @@ class ViterbiDecoder:
         """Score and decode one attribution map using the cached decoder params."""
         from hmmmph.emission import score_matrix
 
-        scores, alphas = score_matrix(attr_map, self.motifs, sigma2, sigma2_bg, bg_freqs)
+        scores, alphas = score_matrix(
+            attr_map,
+            self.motifs,
+            sigma2,
+            sigma2_bg,
+            bg_freqs,
+            emission_params=self.emission_params,
+        )
         anns = self.decode(scores, alphas)
         if filter_negative_alpha:
             anns = [a for a in anns if a.alpha > 0]
