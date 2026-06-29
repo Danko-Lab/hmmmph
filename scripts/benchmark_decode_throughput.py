@@ -18,7 +18,13 @@ from typing import Iterable, TypeVar
 
 import numpy as np
 
-from hmmmph.emission import _USE_NUMBA, make_emission_params, score_matrix
+from hmmmph.emission import (
+    _USE_NUMBA,
+    _score_motif_rows_numpy,
+    background_score_track,
+    make_emission_params,
+    score_matrix,
+)
 from hmmmph.io import load_attribution_maps, load_motifs, trim_motifs_by_contrib_scores
 from hmmmph.params import make_trans_motif
 from hmmmph.types import AttributionMap, Motif
@@ -60,6 +66,35 @@ def _time_once(fn) -> tuple[object, float]:
     start = time.perf_counter()
     result = fn()
     return result, (time.perf_counter() - start) * 1000.0
+
+
+def _score_matrix_numpy_correlate(
+    attr_map: AttributionMap,
+    motifs: list[Motif],
+    sigma2: np.ndarray,
+    sigma2_bg: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Score emissions with the grouped NumPy backend that uses np.correlate.
+
+    This bypasses the production auto-dispatch so the benchmark can compare
+    the serial Numba kernel against the grouped NumPy implementation directly.
+    The motif rows are filled by ``_score_motif_rows_numpy``, whose attribution
+    inner product uses ``np.correlate`` per channel while sharing sequence-only
+    length caches across motifs.
+    """
+    K = len(motifs)
+    N = attr_map.length
+    attr = np.asarray(attr_map.attributions, dtype=np.float64)
+    base_idx = attr_map.base_indices()
+    bg_log_freqs = np.log(np.full(4, 0.25))
+
+    scores = np.full((K + 1, N), -np.inf)
+    alphas = np.zeros((K, N))
+    sigma2_arr = np.broadcast_to(np.asarray(sigma2, dtype=float), (K,))
+
+    scores[K] = background_score_track(attr, base_idx, bg_log_freqs, sigma2_bg)
+    _score_motif_rows_numpy(attr, base_idx, motifs, sigma2_arr, scores, alphas)
+    return scores, alphas
 
 
 def _init_worker(
@@ -264,6 +299,14 @@ def main() -> None:
         sigma2_bg,
         emission_params=emission_params,
     )
+    numpy_scores, numpy_alphas = _score_matrix_numpy_correlate(
+        first_map,
+        decode_motifs,
+        sigma2,
+        sigma2_bg,
+    )
+    max_score_diff = float(np.nanmax(np.abs(scores - numpy_scores)))
+    max_alpha_diff = float(np.nanmax(np.abs(alphas - numpy_alphas)))
     emit_uncached_ms = _bench_ms(
         lambda: score_matrix(first_map, decode_motifs, sigma2, sigma2_bg),
         repeat=args.repeat,
@@ -276,6 +319,16 @@ def main() -> None:
             sigma2,
             sigma2_bg,
             emission_params=emission_params,
+        ),
+        repeat=args.repeat,
+        number=args.number,
+    )
+    emit_numpy_correlate_ms = _bench_ms(
+        lambda: _score_matrix_numpy_correlate(
+            first_map,
+            decode_motifs,
+            sigma2,
+            sigma2_bg,
         ),
         repeat=args.repeat,
         number=args.number,
@@ -295,6 +348,14 @@ def main() -> None:
         f"emission_uncached={emit_uncached_ms:.3f} "
         f"emission_cached={emit_cached_ms:.3f} "
         f"viterbi={viterbi_ms:.3f} full_decode={full_decode_ms:.3f}"
+    )
+    print(
+        "emission_backend_ms "
+        f"auto_uncached={emit_uncached_ms:.3f} "
+        f"auto_cached={emit_cached_ms:.3f} "
+        f"numpy_correlate={emit_numpy_correlate_ms:.3f} "
+        f"score_max_abs_diff={max_score_diff:.3g} "
+        f"alpha_max_abs_diff={max_alpha_diff:.3g}"
     )
 
     if args.workers > 1 and not args.skip_pool:
