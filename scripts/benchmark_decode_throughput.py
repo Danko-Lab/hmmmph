@@ -97,6 +97,21 @@ def _score_matrix_numpy_correlate(
     return scores, alphas
 
 
+def _max_abs_diff_on_finite_shared_entries(
+    left: np.ndarray,
+    right: np.ndarray,
+) -> tuple[float, bool]:
+    """Return max absolute difference without subtracting matching infinities."""
+    finite_left = np.isfinite(left)
+    finite_right = np.isfinite(right)
+    finite_masks_match = bool(np.array_equal(finite_left, finite_right))
+    shared_finite = finite_left & finite_right
+    if not np.any(shared_finite):
+        return 0.0, finite_masks_match
+    diff = np.abs(left[shared_finite] - right[shared_finite])
+    return float(diff.max()), finite_masks_match
+
+
 def _init_worker(
     motifs: list[Motif],
     trans_motif: np.ndarray,
@@ -305,8 +320,14 @@ def main() -> None:
         sigma2,
         sigma2_bg,
     )
-    max_score_diff = float(np.nanmax(np.abs(scores - numpy_scores)))
-    max_alpha_diff = float(np.nanmax(np.abs(alphas - numpy_alphas)))
+    max_score_diff, score_finite_masks_match = _max_abs_diff_on_finite_shared_entries(
+        scores,
+        numpy_scores,
+    )
+    max_alpha_diff, alpha_finite_masks_match = _max_abs_diff_on_finite_shared_entries(
+        alphas,
+        numpy_alphas,
+    )
     emit_uncached_ms = _bench_ms(
         lambda: score_matrix(first_map, decode_motifs, sigma2, sigma2_bg),
         repeat=args.repeat,
@@ -355,7 +376,9 @@ def main() -> None:
         f"auto_cached={emit_cached_ms:.3f} "
         f"numpy_correlate={emit_numpy_correlate_ms:.3f} "
         f"score_max_abs_diff={max_score_diff:.3g} "
-        f"alpha_max_abs_diff={max_alpha_diff:.3g}"
+        f"alpha_max_abs_diff={max_alpha_diff:.3g} "
+        f"score_finite_masks_match={score_finite_masks_match} "
+        f"alpha_finite_masks_match={alpha_finite_masks_match}"
     )
 
     if args.workers > 1 and not args.skip_pool:

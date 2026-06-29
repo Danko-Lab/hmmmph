@@ -188,6 +188,21 @@ Use `scripts/benchmark_decode_throughput.py` for performance-only checks on real
 It reports emission packing, first-call numba compilation when available, score matrix
 timings, sequential decode timings, and multiprocessing chunk-size throughput.
 
+Current real-data throughput notes:
+
+- With worker-local decoder initialization, `--chunk-size 1` is the preferred default.
+  Larger chunks did not improve 8-worker real-data throughput and often made load
+  balancing worse.
+- The serial numba emission backend is substantially faster than the grouped
+  `np.correlate` backend on both tested real catalogs. Keep `np.correlate` as a fallback
+  and benchmark reference, not as an auto-selected production backend.
+- First-worker timing should be read separately from steady-state throughput. It includes
+  process startup, worker initialization, packed emission params, and first-use JIT.
+  Subsequent tasks are much closer to steady-state decode cost.
+- Backend score comparisons should only subtract shared finite entries. Motif rows contain
+  `-inf` at invalid starts, so direct `scores - other_scores` can produce harmless
+  `-inf - -inf` warnings.
+
 ## Validation
 
 Unit tests cover the core emission, parameter, calibration, Viterbi, CLI, I/O, and report
@@ -209,6 +224,46 @@ run. In this repository's sandbox, use `UV_CACHE_DIR=.uv-cache uv run ...` if th
 uv cache is not accessible.
 
 ## Deferred ideas
+
+### Emission performance
+
+The current fast path packs motif templates/PWMs once per decoder and uses a serial numba
+kernel inside each process worker. This keeps CPU parallelism controlled by
+`ProcessPoolExecutor`, avoiding nested numba threads. The kernel also precomputes
+sequence-only squared attribution window sums once per unique motif length, so the hot
+loop is mostly motif-specific template dot products and PWM log-score accumulation.
+
+Benchmarks on real 10k-sequence runs showed:
+
+- chunk size 1 is best among tested chunk sizes after worker initialization;
+- grouped `np.correlate` is about 4x slower than serial numba emission;
+- manually unrolling the fixed four-channel inner loop did not help in toy benchmarks;
+- `sq_sum_by_length` clarified the calculation and removes redundant work, but did not
+  materially move real-data wall time.
+
+Further speedups probably require a more meaningful layout or algorithm change:
+
+- **Transposed attribution layout:** benchmark a kernel that consumes `(N, 4)` attribution
+  arrays, so the four channels at a position are contiguous in memory. This may improve
+  cache behavior for the motif/start/position loop, but it adds either a per-sequence
+  transpose or an upstream storage convention change.
+- **Template layout variants:** benchmark packed templates shaped `(K, L, 4)` instead of
+  `(K, 4, L)` to make the four template channels for a motif column contiguous when
+  paired with a transposed attribution view.
+- **Length-grouped numba kernels:** iterate by length group and use length-specific
+  packed motif blocks. This could improve memory locality and remove per-motif length
+  checks, but it needs careful packing and exactness checks.
+- **Batched same-length dot products:** for groups with many motifs of the same length,
+  benchmark a `sliding_window_view` plus `einsum`/`tensordot` path with a memory cap.
+  This may exploit optimized BLAS-like kernels but risks large temporary arrays and was
+  not added to production without real-data evidence.
+- **PWM/log-template decomposition:** separately time template dot products versus PWM
+  log-score accumulation. If PWM scoring is unexpectedly large, precomputing per-motif
+  PWM tracks or a small base/position lookup layout may be worthwhile.
+
+Any future backend should be compared with `scripts/benchmark_decode_throughput.py` on
+both count and profile attribution inputs, checking steady-state single-sequence emission,
+8-worker throughput, and finite-entry score/alpha agreement.
 
 Forward-backward posterior decoding would provide soft state probabilities and confidence
 scores. It is most valuable as a diagnostic or as the E-step for future parameter
