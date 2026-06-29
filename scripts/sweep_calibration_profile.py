@@ -29,6 +29,7 @@ from hmmmph.io import (
     load_motifs,
     load_seqlet_counts,
     load_seqlet_windows,
+    trim_motifs_by_contrib_scores,
     write_annotations,
 )
 from hmmmph.params import HMMParams, apply_sigma2_floor, fit_sigma2, fit_sigma2_bg, make_trans_motif
@@ -129,6 +130,13 @@ def _format_float(value: float) -> str:
     if np.isinf(value):
         return "inf"
     return f"{value:.6g}"
+
+
+def _length_distribution(lengths: np.ndarray) -> str:
+    if lengths.size == 0:
+        return "none"
+    unique, counts = np.unique(lengths, return_counts=True)
+    return ",".join(f"{int(length)}:{int(count)}" for length, count in zip(unique, counts))
 
 
 def _write_tsv(path: Path, rows: list[dict[str, object]], fieldnames: list[str]) -> None:
@@ -282,6 +290,16 @@ def main() -> None:
         default=[0.3],
         help="Use 0.0 to include full-window sigma2 fitting.",
     )
+    parser.add_argument(
+        "--decode-cwm-trim-threshold-sweep",
+        nargs="+",
+        type=float,
+        default=[0.3],
+        help=(
+            "Decode-time motif trim thresholds. Spans use contrib_scores when available, "
+            "falling back to hypothetical_contribs. Use 0.0 for full stored motif width."
+        ),
+    )
     parser.add_argument("--min-snr-sweep", nargs="+", type=float, default=[0.05])
     parser.add_argument("--min-mean-ic-sweep", nargs="+", type=float, default=[0.0])
     parser.add_argument("--min-informative-cols-sweep", nargs="+", type=int, default=[0])
@@ -315,6 +333,7 @@ def main() -> None:
     expected_gap_sweep = _parse_float_list(args.expected_gap_sweep)
     floor_sweep = _parse_float_list(args.sigma2_floor_frac_sweep)
     trim_sweep = _parse_float_list(args.sigma2_cwm_trim_threshold_sweep)
+    decode_trim_sweep = _parse_float_list(args.decode_cwm_trim_threshold_sweep)
     min_snr_sweep = _parse_float_list(args.min_snr_sweep)
     min_mean_ic_sweep = _parse_float_list(args.min_mean_ic_sweep)
     min_informative_cols_sweep = _parse_int_list(args.min_informative_cols_sweep)
@@ -417,135 +436,188 @@ def main() -> None:
                 seqlet_counts = {m.name: seqlet_counts_all.get(m.name, 0) for m in motifs}
                 seqlet_total = sum(seqlet_counts.values())
 
-                for expected_gap in expected_gap_sweep:
-                    run_id += 1
-                    print(
-                        f"Run {run_id}: K={len(motifs)} expected_gap={expected_gap:g} "
-                        f"trim={trim_threshold:g} floor={floor_frac:g} "
-                        f"min_snr={min_snr:g} min_mean_ic={min_mean_ic:g} "
-                        f"min_informative_cols={min_informative_cols}",
-                        flush=True,
+                for decode_trim_threshold in decode_trim_sweep:
+                    decode_motifs, decode_spans, decode_trim_sources = (
+                        trim_motifs_by_contrib_scores(
+                            args.motifs,
+                            motifs,
+                            threshold=decode_trim_threshold,
+                            pattern_groups=pattern_groups,
+                        )
                     )
-
-                    trans_motif = make_trans_motif(motifs, expected_gap=expected_gap)
-                    params = HMMParams(
-                        sigma2=sigma2,
-                        sigma2_bg=sigma2_bg,
-                        trans_motif=trans_motif,
+                    decode_lengths = np.array([m.length for m in decode_motifs])
+                    n_decode_trimmed = int(
+                        sum(
+                            (decode_spans[m.name][1] - decode_spans[m.name][0]) < m.length
+                            for m in motifs
+                        )
                     )
-                    params.validate(K=len(motifs))
+                    n_decode_contrib = int(
+                        sum(
+                            1
+                            for source in decode_trim_sources.values()
+                            if source == "contrib_scores"
+                        )
+                    )
+                    n_decode_fallback = len(decode_motifs) - n_decode_contrib
+                    if decode_trim_threshold > 0.0 and n_decode_fallback:
+                        print(
+                            "Warning: decoder motif trimming fell back to "
+                            "hypothetical_contribs for "
+                            f"{n_decode_fallback}/{len(decode_motifs)} motif(s) "
+                            f"at decode_trim={decode_trim_threshold:g}.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
-                    summaries, decode_wall_seconds, decode_cpu_seconds, n_sequences = (
-                        _decode_sweep_run(
-                            run_id=run_id,
-                            attr_maps=attr_maps,
-                            sequence_ids=sequence_ids,
-                            motifs=motifs,
+                    for expected_gap in expected_gap_sweep:
+                        run_id += 1
+                        print(
+                            f"Run {run_id}: K={len(decode_motifs)} expected_gap={expected_gap:g} "
+                            f"sigma2_trim={trim_threshold:g} "
+                            f"decode_trim={decode_trim_threshold:g} "
+                            f"decode_G={len(np.unique(decode_lengths))} "
+                            f"floor={floor_frac:g} "
+                            f"min_snr={min_snr:g} min_mean_ic={min_mean_ic:g} "
+                            f"min_informative_cols={min_informative_cols}",
+                            flush=True,
+                        )
+
+                        trans_motif = make_trans_motif(decode_motifs, expected_gap=expected_gap)
+                        params = HMMParams(
                             sigma2=sigma2,
                             sigma2_bg=sigma2_bg,
                             trans_motif=trans_motif,
-                            alpha_sweep=alpha_sweep,
-                            workers=args.workers,
-                            keep_negative_alpha=args.keep_negative_alpha,
-                            output_dir=output_dir,
-                            write_annotations_for=write_annotations_for,
-                            progress_every=args.progress_every,
                         )
-                    )
+                        params.validate(K=len(decode_motifs))
 
-                    for min_alpha, summary in zip(alpha_sweep, summaries):
-                        hits_per_seqlet = _ratio(summary.total, seqlet_total)
-                        row = {
-                            "run_id": run_id,
-                            "min_alpha": min_alpha,
-                            "total_hits": summary.total,
-                            "pos_hits": summary.pos,
-                            "neg_hits": summary.neg,
-                            "seqlet_total": seqlet_total,
-                            "hits_per_seqlet": _format_float(hits_per_seqlet),
-                            "mean_alpha": _format_float(summary.mean_alpha),
-                            "mean_pos_alpha": _format_float(summary.mean_pos_alpha),
-                            "mean_neg_alpha": _format_float(summary.mean_neg_alpha),
-                            "n_sequences": n_sequences,
-                            "total_bp": total_bp,
-                            "decode_wall_seconds": _format_float(decode_wall_seconds),
-                            "decode_cpu_seconds": _format_float(decode_cpu_seconds),
-                            "bp_per_wall_second": _format_float(
-                                total_bp / decode_wall_seconds if decode_wall_seconds else 0.0
-                            ),
-                            "seqs_per_wall_second": _format_float(
-                                n_sequences / decode_wall_seconds if decode_wall_seconds else 0.0
-                            ),
-                            "K": len(motifs),
-                            "motifs_dropped": int((~keep_mask).sum()),
-                            "expected_gap": expected_gap,
-                            "sum_pi": _format_float(float(trans_motif.sum())),
-                            "sigma2_cwm_trim_threshold": trim_threshold,
-                            "sigma2_floor_frac": floor_frac,
-                            "sigma2_bg_raw": _format_float(sigma2_bg_raw),
-                            "sigma2_bg": _format_float(sigma2_bg),
-                            "sigma2_min": _format_float(float(sigma2.min())),
-                            "sigma2_median": _format_float(float(np.median(sigma2))),
-                            "sigma2_max": _format_float(float(sigma2.max())),
-                            "snr_min": _format_float(float(snr.min())),
-                            "snr_median": _format_float(float(np.median(snr))),
-                            "snr_max": _format_float(float(snr.max())),
-                            "mean_ic_min": _format_float(float(mean_ic.min())),
-                            "mean_ic_median": _format_float(float(np.median(mean_ic))),
-                            "informative_cols_min": int(informative_cols.min()),
-                            "informative_cols_median": _format_float(
-                                float(np.median(informative_cols))
-                            ),
-                            "sigma2_calib_trimmed": n_calib_trimmed,
-                            "sigma2_calib_len_min": int(calib_lengths.min()),
-                            "sigma2_calib_len_median": _format_float(
-                                float(np.median(calib_lengths))
-                            ),
-                            "sigma2_calib_len_max": int(calib_lengths.max()),
-                            "min_snr": min_snr,
-                            "min_mean_ic": min_mean_ic,
-                            "min_informative_cols": min_informative_cols,
-                            "informative_ic_threshold": args.informative_ic_threshold,
-                            "motif_load_seconds": _format_float(motif_load_seconds),
-                            "map_load_seconds": _format_float(map_load_seconds),
-                            "bg_fit_seconds": _format_float(bg_seconds),
-                            "sigma2_fit_seconds": _format_float(fit_seconds),
-                        }
-                        summary_rows.append(row)
+                        summaries, decode_wall_seconds, decode_cpu_seconds, n_sequences = (
+                            _decode_sweep_run(
+                                run_id=run_id,
+                                attr_maps=attr_maps,
+                                sequence_ids=sequence_ids,
+                                motifs=decode_motifs,
+                                sigma2=sigma2,
+                                sigma2_bg=sigma2_bg,
+                                trans_motif=trans_motif,
+                                alpha_sweep=alpha_sweep,
+                                workers=args.workers,
+                                keep_negative_alpha=args.keep_negative_alpha,
+                                output_dir=output_dir,
+                                write_annotations_for=write_annotations_for,
+                                progress_every=args.progress_every,
+                            )
+                        )
 
-                        recommendation_rows.append(
-                            {
-                                **row,
-                                "target_distance": abs(
-                                    hits_per_seqlet - args.target_hits_per_seqlet
+                        for min_alpha, summary in zip(alpha_sweep, summaries):
+                            hits_per_seqlet = _ratio(summary.total, seqlet_total)
+                            row = {
+                                "run_id": run_id,
+                                "min_alpha": min_alpha,
+                                "total_hits": summary.total,
+                                "pos_hits": summary.pos,
+                                "neg_hits": summary.neg,
+                                "seqlet_total": seqlet_total,
+                                "hits_per_seqlet": _format_float(hits_per_seqlet),
+                                "mean_alpha": _format_float(summary.mean_alpha),
+                                "mean_pos_alpha": _format_float(summary.mean_pos_alpha),
+                                "mean_neg_alpha": _format_float(summary.mean_neg_alpha),
+                                "n_sequences": n_sequences,
+                                "total_bp": total_bp,
+                                "decode_wall_seconds": _format_float(decode_wall_seconds),
+                                "decode_cpu_seconds": _format_float(decode_cpu_seconds),
+                                "bp_per_wall_second": _format_float(
+                                    total_bp / decode_wall_seconds if decode_wall_seconds else 0.0
                                 ),
+                                "seqs_per_wall_second": _format_float(
+                                    n_sequences / decode_wall_seconds
+                                    if decode_wall_seconds
+                                    else 0.0
+                                ),
+                                "K": len(decode_motifs),
+                                "motifs_dropped": int((~keep_mask).sum()),
+                                "expected_gap": expected_gap,
+                                "sum_pi": _format_float(float(trans_motif.sum())),
+                                "sigma2_cwm_trim_threshold": trim_threshold,
+                                "decode_cwm_trim_threshold": decode_trim_threshold,
+                                "decode_trimmed": n_decode_trimmed,
+                                "decode_len_min": int(decode_lengths.min()),
+                                "decode_len_median": _format_float(
+                                    float(np.median(decode_lengths))
+                                ),
+                                "decode_len_max": int(decode_lengths.max()),
+                                "decode_unique_lengths": int(np.unique(decode_lengths).size),
+                                "decode_length_distribution": _length_distribution(
+                                    decode_lengths
+                                ),
+                                "decode_trim_contrib_scores": n_decode_contrib,
+                                "decode_trim_hyp_fallback": n_decode_fallback,
+                                "sigma2_floor_frac": floor_frac,
+                                "sigma2_bg_raw": _format_float(sigma2_bg_raw),
+                                "sigma2_bg": _format_float(sigma2_bg),
+                                "sigma2_min": _format_float(float(sigma2.min())),
+                                "sigma2_median": _format_float(float(np.median(sigma2))),
+                                "sigma2_max": _format_float(float(sigma2.max())),
+                                "snr_min": _format_float(float(snr.min())),
+                                "snr_median": _format_float(float(np.median(snr))),
+                                "snr_max": _format_float(float(snr.max())),
+                                "mean_ic_min": _format_float(float(mean_ic.min())),
+                                "mean_ic_median": _format_float(float(np.median(mean_ic))),
+                                "informative_cols_min": int(informative_cols.min()),
+                                "informative_cols_median": _format_float(
+                                    float(np.median(informative_cols))
+                                ),
+                                "sigma2_calib_trimmed": n_calib_trimmed,
+                                "sigma2_calib_len_min": int(calib_lengths.min()),
+                                "sigma2_calib_len_median": _format_float(
+                                    float(np.median(calib_lengths))
+                                ),
+                                "sigma2_calib_len_max": int(calib_lengths.max()),
+                                "min_snr": min_snr,
+                                "min_mean_ic": min_mean_ic,
+                                "min_informative_cols": min_informative_cols,
+                                "informative_ic_threshold": args.informative_ic_threshold,
+                                "motif_load_seconds": _format_float(motif_load_seconds),
+                                "map_load_seconds": _format_float(map_load_seconds),
+                                "bg_fit_seconds": _format_float(bg_seconds),
+                                "sigma2_fit_seconds": _format_float(fit_seconds),
                             }
-                        )
+                            summary_rows.append(row)
 
-                        for rank, (motif_name, hits) in enumerate(
-                            summary.per_motif.most_common(args.top_n),
-                            start=1,
-                        ):
-                            seqlets = seqlet_counts.get(motif_name, 0)
-                            motif_alpha_sum = summary.per_motif_alpha_sum[motif_name]
-                            per_motif_rows.append(
+                            recommendation_rows.append(
                                 {
-                                    "run_id": run_id,
-                                    "min_alpha": min_alpha,
-                                    "rank": rank,
-                                    "motif_name": motif_name,
-                                    "hits": hits,
-                                    "seqlets": seqlets,
-                                    "hits_per_seqlet": _format_float(_ratio(hits, seqlets)),
-                                    "mean_alpha": _format_float(motif_alpha_sum / hits),
-                                    "expected_gap": expected_gap,
-                                    "sigma2_cwm_trim_threshold": trim_threshold,
-                                    "sigma2_floor_frac": floor_frac,
-                                    "min_snr": min_snr,
-                                    "min_mean_ic": min_mean_ic,
-                                    "min_informative_cols": min_informative_cols,
+                                    **row,
+                                    "target_distance": abs(
+                                        hits_per_seqlet - args.target_hits_per_seqlet
+                                    ),
                                 }
                             )
+
+                            for rank, (motif_name, hits) in enumerate(
+                                summary.per_motif.most_common(args.top_n),
+                                start=1,
+                            ):
+                                seqlets = seqlet_counts.get(motif_name, 0)
+                                motif_alpha_sum = summary.per_motif_alpha_sum[motif_name]
+                                per_motif_rows.append(
+                                    {
+                                        "run_id": run_id,
+                                        "min_alpha": min_alpha,
+                                        "rank": rank,
+                                        "motif_name": motif_name,
+                                        "hits": hits,
+                                        "seqlets": seqlets,
+                                        "hits_per_seqlet": _format_float(_ratio(hits, seqlets)),
+                                        "mean_alpha": _format_float(motif_alpha_sum / hits),
+                                        "expected_gap": expected_gap,
+                                        "sigma2_cwm_trim_threshold": trim_threshold,
+                                        "decode_cwm_trim_threshold": decode_trim_threshold,
+                                        "sigma2_floor_frac": floor_frac,
+                                        "min_snr": min_snr,
+                                        "min_mean_ic": min_mean_ic,
+                                        "min_informative_cols": min_informative_cols,
+                                    }
+                                )
 
     summary_fieldnames = [
         "run_id",
@@ -569,6 +641,15 @@ def main() -> None:
         "expected_gap",
         "sum_pi",
         "sigma2_cwm_trim_threshold",
+        "decode_cwm_trim_threshold",
+        "decode_trimmed",
+        "decode_len_min",
+        "decode_len_median",
+        "decode_len_max",
+        "decode_unique_lengths",
+        "decode_length_distribution",
+        "decode_trim_contrib_scores",
+        "decode_trim_hyp_fallback",
         "sigma2_floor_frac",
         "sigma2_bg_raw",
         "sigma2_bg",
@@ -606,6 +687,7 @@ def main() -> None:
         "mean_alpha",
         "expected_gap",
         "sigma2_cwm_trim_threshold",
+        "decode_cwm_trim_threshold",
         "sigma2_floor_frac",
         "min_snr",
         "min_mean_ic",
@@ -630,7 +712,8 @@ def main() -> None:
             fh.write(
                 "run_id={run_id} min_alpha={min_alpha} hits={total_hits} "
                 "hits_per_seqlet={hits_per_seqlet} K={K} expected_gap={expected_gap} "
-                "trim={sigma2_cwm_trim_threshold} floor={sigma2_floor_frac} "
+                "sigma2_trim={sigma2_cwm_trim_threshold} "
+                "decode_trim={decode_cwm_trim_threshold} floor={sigma2_floor_frac} "
                 "min_snr={min_snr} min_mean_ic={min_mean_ic} "
                 "min_informative_cols={min_informative_cols} "
                 "wall_seconds={decode_wall_seconds}\n".format(**row)

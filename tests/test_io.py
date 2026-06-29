@@ -1,8 +1,6 @@
 """Tests for hmmmph.io — uses synthetic HDF5 and npz fixtures built in memory."""
 from __future__ import annotations
 
-import io
-import tempfile
 from pathlib import Path
 
 import h5py
@@ -11,13 +9,14 @@ import pytest
 
 from hmmmph.io import (
     _sorted_pattern_keys,
+    contribution_support_span,
     load_attribution_maps,
     load_motifs,
     load_seqlet_windows,
+    trim_motifs_by_contrib_scores,
     write_annotations,
 )
 from hmmmph.types import Annotation, Motif
-
 
 # ---------------------------------------------------------------------------
 # Fixture builders
@@ -144,7 +143,14 @@ class TestLoadMotifs:
         p = tmp_path / "m.h5"
         rng = np.random.default_rng(1)
         L = 4
-        pos = [(rng.dirichlet(np.ones(4), size=L), rng.standard_normal((L, 4)), rng.standard_normal((2, L, 4))) for _ in range(11)]
+        pos = [
+            (
+                rng.dirichlet(np.ones(4), size=L),
+                rng.standard_normal((L, 4)),
+                rng.standard_normal((2, L, 4)),
+            )
+            for _ in range(11)
+        ]
         _make_h5(p, {"pos_patterns": pos})
         motifs = load_motifs(p)
         names = [m.name for m in motifs]
@@ -153,7 +159,7 @@ class TestLoadMotifs:
 
     def test_empty_file_returns_empty(self, tmp_path):
         p = tmp_path / "empty.h5"
-        with h5py.File(p, "w") as f:
+        with h5py.File(p, "w"):
             pass
         assert load_motifs(p) == []
 
@@ -205,6 +211,58 @@ class TestLoadMotifs:
         with pytest.raises(ValueError, match="shape"):
             load_motifs(p)
 
+    def test_contribution_support_span_trims_weak_flanks(self):
+        track = np.zeros((4, 10))
+        track[:, 3:7] = 1.0
+        track[:, 2] = 0.05
+        track[:, 7] = 0.05
+        assert contribution_support_span(track, threshold=0.3) == (3, 7)
+
+    def test_contribution_support_span_threshold_zero_keeps_full_width(self):
+        track = np.zeros((4, 10))
+        track[:, 3:7] = 1.0
+        assert contribution_support_span(track, threshold=0.0) == (0, 10)
+
+    def test_trim_motifs_prefers_contrib_scores(self, tmp_path):
+        p = tmp_path / "m.h5"
+        L = 10
+        pwm = np.arange(L * 4, dtype=float).reshape(L, 4)
+        mhc = np.arange(100, 100 + L * 4, dtype=float).reshape(L, 4)
+        seqlets = np.zeros((2, L, 4))
+        _make_h5(p, {"pos_patterns": [(pwm, mhc, seqlets)]})
+        with h5py.File(p, "a") as f:
+            contrib = np.zeros((L, 4))
+            contrib[3:7] = 1.0
+            contrib[2] = 0.05
+            contrib[7] = 0.05
+            f["pos_patterns/pattern_0"].create_dataset("contrib_scores", data=contrib)
+
+        motifs = load_motifs(p)
+        trimmed, spans, sources = trim_motifs_by_contrib_scores(p, motifs, threshold=0.3)
+
+        assert spans["pos_pattern_0"] == (3, 7)
+        assert sources["pos_pattern_0"] == "contrib_scores"
+        assert trimmed[0].length == 4
+        np.testing.assert_array_equal(trimmed[0].pwm, pwm.T[:, 3:7])
+        np.testing.assert_array_equal(trimmed[0].mean_hyp_contrib, mhc.T[:, 3:7])
+
+    def test_trim_motifs_falls_back_to_hypothetical_contribs(self, tmp_path):
+        p = tmp_path / "m.h5"
+        L = 8
+        rng = np.random.default_rng(5)
+        pwm = rng.dirichlet(np.ones(4), size=L)
+        mhc = np.zeros((L, 4))
+        mhc[2:5] = 2.0
+        seqlets = np.zeros((2, L, 4))
+        _make_h5(p, {"pos_patterns": [(pwm, mhc, seqlets)]})
+
+        motifs = load_motifs(p)
+        trimmed, spans, sources = trim_motifs_by_contrib_scores(p, motifs, threshold=0.3)
+
+        assert spans["pos_pattern_0"] == (2, 5)
+        assert sources["pos_pattern_0"] == "hypothetical_contribs"
+        assert trimmed[0].length == 3
+
 
 # ---------------------------------------------------------------------------
 # load_seqlet_windows
@@ -250,8 +308,16 @@ class TestLoadSeqletWindows:
         L = 5
         # Two patterns: pos_pattern_0 and pos_pattern_1
         pos = [
-            (rng.dirichlet(np.ones(4), size=L), rng.standard_normal((L, 4)), rng.standard_normal((4, L, 4))),
-            (rng.dirichlet(np.ones(4), size=L), rng.standard_normal((L, 4)), rng.standard_normal((3, L, 4))),
+            (
+                rng.dirichlet(np.ones(4), size=L),
+                rng.standard_normal((L, 4)),
+                rng.standard_normal((4, L, 4)),
+            ),
+            (
+                rng.dirichlet(np.ones(4), size=L),
+                rng.standard_normal((L, 4)),
+                rng.standard_normal((3, L, 4)),
+            ),
         ]
         _make_h5(p, {"pos_patterns": pos})
         # Load only pattern_0
@@ -286,8 +352,16 @@ class TestLoadSeqletWindows:
         rng = np.random.default_rng(0)
         L = 5
         pos = [
-            (rng.dirichlet(np.ones(4), size=L), rng.standard_normal((L, 4)), rng.standard_normal((4, L, 4))),
-            (rng.dirichlet(np.ones(4), size=L), rng.standard_normal((L, 4)), rng.standard_normal((7, L, 4))),
+            (
+                rng.dirichlet(np.ones(4), size=L),
+                rng.standard_normal((L, 4)),
+                rng.standard_normal((4, L, 4)),
+            ),
+            (
+                rng.dirichlet(np.ones(4), size=L),
+                rng.standard_normal((L, 4)),
+                rng.standard_normal((7, L, 4)),
+            ),
         ]
         _make_h5(p, {"pos_patterns": pos})
         windows = load_seqlet_windows(p)

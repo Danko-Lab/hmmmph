@@ -69,6 +69,7 @@ def _write_synthetic_h5(path: Path, motifs: list[Motif], n_seqlets: int = 10) ->
             pg = grp.create_group(f"pattern_{i}")
             pg.create_dataset("sequence", data=m.pwm.T)                     # (L, 4)
             pg.create_dataset("hypothetical_contribs", data=m.mean_hyp_contrib.T)  # (L, 4)
+            pg.create_dataset("contrib_scores", data=np.ones((L, 4)))
             hyp = rng.standard_normal((n_seqlets, L, 4))
             pg.create_dataset("seqlets/hypothetical_contribs", data=hyp)
 
@@ -245,6 +246,7 @@ class TestParser:
         assert args.min_informative_cols == 0
         assert args.informative_ic_threshold == 0.5
         assert args.sigma2_cwm_trim_threshold == 0.3
+        assert args.decode_cwm_trim_threshold == 0.3
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
@@ -281,6 +283,15 @@ class TestParser:
             "--sigma2-cwm-trim-threshold", "0.0",
         ])
         assert args.sigma2_cwm_trim_threshold == 0.0
+
+    def test_decode_cwm_trim_threshold_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--decode-cwm-trim-threshold", "0.0",
+        ])
+        assert args.decode_cwm_trim_threshold == 0.0
 
     def test_ic_filter_flags(self):
         parser = _build_parser()
@@ -482,6 +493,36 @@ class TestRunAnnotate:
         ])
         _run_annotate(args)
         assert out.exists()
+
+    def test_verbose_reports_decoder_length_distribution(self, tmp_path, capsys):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out),
+            "--verbose",
+        ])
+        _run_annotate(args)
+        captured = capsys.readouterr()
+        assert "decoder motif spans:" in captured.out
+        assert "unique lengths" in captured.out
+        assert "trim source contrib_scores=" in captured.out
+
+    def test_warns_when_decode_trim_falls_back_to_hypothetical(self, tmp_path, capsys):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        with h5py.File(h5, "a") as f:
+            del f["pos_patterns/pattern_0/contrib_scores"]
+
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out),
+        ])
+        _run_annotate(args)
+        captured = capsys.readouterr()
+        assert "fell back to hypothetical_contribs" in captured.err
 
     def test_workers_2_produces_same_output(self, tmp_path):
         """--workers 2 produces the same output as the default sequential run."""

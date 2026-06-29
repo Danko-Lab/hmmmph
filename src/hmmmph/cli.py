@@ -11,7 +11,13 @@ from tqdm import tqdm
 
 from hmmmph.calibration import make_sigma2_calibration_inputs
 from hmmmph.emission import information_content
-from hmmmph.io import load_attribution_maps, load_motifs, load_seqlet_windows, write_annotations
+from hmmmph.io import (
+    load_attribution_maps,
+    load_motifs,
+    load_seqlet_windows,
+    trim_motifs_by_contrib_scores,
+    write_annotations,
+)
 from hmmmph.params import HMMParams, apply_sigma2_floor, fit_sigma2, fit_sigma2_bg, make_trans_motif
 from hmmmph.viterbi import ViterbiDecoder, annotate
 
@@ -49,6 +55,14 @@ def _sample_bg_windows(
         chosen = rng.choice(len(all_positions), size=max_windows, replace=False)
         all_positions = [all_positions[i] for i in chosen]
     return [am.attributions[:, col] for am, col in all_positions]
+
+
+def _length_distribution(lengths: np.ndarray) -> str:
+    """Summarize unique motif lengths as compact ``length:count`` pairs."""
+    if lengths.size == 0:
+        return "none"
+    unique, counts = np.unique(lengths, return_counts=True)
+    return ", ".join(f"{int(length)}:{int(count)}" for length, count in zip(unique, counts))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -175,6 +189,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     ann.add_argument(
+        "--decode-cwm-trim-threshold",
+        type=float,
+        default=0.3,
+        metavar="FRAC",
+        help=(
+            "CWM support threshold used to crop motifs for decoding. The span is derived "
+            "from TF-MoDISco contrib_scores when available, falling back to hypothetical "
+            "contribs otherwise. Set 0.0 to decode with full stored motif width."
+        ),
+    )
+    ann.add_argument(
         "--min-snr",
         type=float,
         default=0.05,
@@ -293,10 +318,46 @@ def _run_annotate(args: argparse.Namespace) -> None:
         motifs = [m for m, k in zip(motifs, keep_mask) if k]
         sigma2 = sigma2[keep_mask]
 
-    trans_motif = make_trans_motif(motifs, expected_gap=args.expected_gap)
+    decode_motifs, decode_spans, decode_trim_sources = trim_motifs_by_contrib_scores(
+        args.motifs,
+        motifs,
+        threshold=args.decode_cwm_trim_threshold,
+        pattern_groups=pattern_groups,
+    )
+    n_contrib = sum(1 for source in decode_trim_sources.values() if source == "contrib_scores")
+    n_fallback = len(decode_motifs) - n_contrib
+    if args.decode_cwm_trim_threshold > 0.0 and n_fallback:
+        print(
+            "Warning: decoder motif trimming fell back to hypothetical_contribs "
+            f"for {n_fallback}/{len(decode_motifs)} motif(s) because contrib_scores "
+            "was unavailable.",
+            file=sys.stderr,
+            flush=True,
+        )
+    if verbose:
+        decode_lengths = np.array([m.length for m in decode_motifs])
+        n_decode_trimmed = sum(
+            1
+            for motif in motifs
+            if (decode_spans[motif.name][1] - decode_spans[motif.name][0]) < motif.length
+        )
+        print(
+            "  decoder motif spans: "
+            f"{n_decode_trimmed}/{len(decode_motifs)} trimmed at "
+            f"{args.decode_cwm_trim_threshold:g}; "
+            f"length min/median/max="
+            f"{decode_lengths.min()}/{np.median(decode_lengths):.1f}/{decode_lengths.max()}; "
+            f"unique lengths ({len(np.unique(decode_lengths))})="
+            f"{_length_distribution(decode_lengths)}; "
+            f"trim source contrib_scores={n_contrib}, "
+            f"hypothetical_fallback={n_fallback}",
+            flush=True,
+        )
+
+    trans_motif = make_trans_motif(decode_motifs, expected_gap=args.expected_gap)
 
     params = HMMParams(sigma2=sigma2, sigma2_bg=sigma2_bg, trans_motif=trans_motif)
-    params.validate(K=len(motifs))
+    params.validate(K=len(decode_motifs))
     if verbose:
         print(
             f"  sigma2 range [{sigma2.min():.4g}, {sigma2.max():.4g}]  sigma2_bg={sigma2_bg:.4g}",
@@ -304,13 +365,13 @@ def _run_annotate(args: argparse.Namespace) -> None:
         )
 
     filter_neg = not args.keep_negative_alpha
-    decoder = ViterbiDecoder(motifs, trans_motif)
+    decoder = ViterbiDecoder(decode_motifs, trans_motif)
 
     pool = ProcessPoolExecutor(max_workers=args.workers) if args.workers > 1 else None
     try:
         if pool:
             tasks = [
-                (am, motifs, trans_motif, sigma2, sigma2_bg, filter_neg, args.min_alpha)
+                (am, decode_motifs, trans_motif, sigma2, sigma2_bg, filter_neg, args.min_alpha)
                 for am in attr_maps
             ]
             results_iter = pool.map(_annotate_one, tasks)
