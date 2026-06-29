@@ -64,27 +64,52 @@ def make_decoder_params(
     )
 
 
-def _precompute_group_best_motif(
+def _precompute_group_best_motif_scalar(
     scores: np.ndarray,
-    params: ViterbiDecoderParams,
+    log_trans: np.ndarray,
+    group_idx_by_motif: np.ndarray,
+    n_groups: int,
 ) -> np.ndarray:
     """Return best motif index for each length group and start position.
 
     Ties are resolved with strict ``>`` updates, preserving the original Viterbi
     behavior where the lowest motif index wins among equal motif candidates.
     """
-    G = params.unique_lengths.shape[0]
+    K = group_idx_by_motif.shape[0]
     N = scores.shape[1]
-    group_best_val = np.full((G, N), -np.inf, dtype=np.float64)
-    group_best_motif = np.full((G, N), -1, dtype=np.int64)
+    group_best_val = np.full((n_groups, N), -np.inf, dtype=np.float64)
+    group_best_motif = np.full((n_groups, N), -1, dtype=np.int64)
 
-    for m, g in enumerate(params.group_idx_by_motif):
-        candidate = scores[m] + params.log_trans[m]
-        update = candidate > group_best_val[g]
-        group_best_val[g, update] = candidate[update]
-        group_best_motif[g, update] = m
+    for m in range(K):
+        g = group_idx_by_motif[m]
+        for start in range(N):
+            candidate = scores[m, start] + log_trans[m]
+            if candidate > group_best_val[g, start]:
+                group_best_val[g, start] = candidate
+                group_best_motif[g, start] = m
 
     return group_best_motif
+
+
+_precompute_group_best_motif_numba = _njit(_precompute_group_best_motif_scalar)
+
+
+def _precompute_group_best_motif(
+    scores: np.ndarray,
+    params: ViterbiDecoderParams,
+) -> np.ndarray:
+    """Return best motif index for each length group and start position."""
+    kernel = (
+        _precompute_group_best_motif_numba
+        if _USE_NUMBA
+        else _precompute_group_best_motif_scalar
+    )
+    return kernel(
+        scores,
+        params.log_trans,
+        params.group_idx_by_motif,
+        params.unique_lengths.shape[0],
+    )
 
 
 def _viterbi_dp_scalar(

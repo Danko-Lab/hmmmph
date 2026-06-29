@@ -6,6 +6,8 @@ from hmmmph.types import AttributionMap, Motif
 from hmmmph.viterbi import (
     ViterbiDecoder,
     _precompute_group_best_motif,
+    _precompute_group_best_motif_numba,
+    _precompute_group_best_motif_scalar,
     _viterbi_dp,
     _viterbi_dp_grouped,
     _viterbi_dp_grouped_scalar,
@@ -370,3 +372,30 @@ class TestKernelEquivalence:
         np.testing.assert_array_equal(s_starts[:s_n], g_starts[:g_n])
         np.testing.assert_array_equal(s_idx[:s_n], g_idx[:g_n])
         assert np.all(g_idx[:g_n] == 0)
+
+    def test_grouped_precompute_compiled_matches_scalar(self):
+        motifs = [make_motif(L=L, seed=i) for i, L in enumerate([4, 4, 6, 6, 6])]
+        params = make_decoder_params(motifs, trans_motif=0.05 / len(motifs))
+        rng = np.random.default_rng(12)
+        scores = rng.standard_normal((len(motifs) + 1, 30)).astype(np.float64)
+        scores[0, 3] = -np.inf
+        scores[1, 3] = -np.inf
+        scores[2:5, 8] = 2.0
+
+        expected = _precompute_group_best_motif_scalar(
+            scores,
+            params.log_trans,
+            params.group_idx_by_motif,
+            params.unique_lengths.shape[0],
+        )
+        compiled = _precompute_group_best_motif_numba(
+            scores,
+            params.log_trans,
+            params.group_idx_by_motif,
+            params.unique_lengths.shape[0],
+        )
+        dispatched = _precompute_group_best_motif(scores, params)
+
+        np.testing.assert_array_equal(expected, compiled)
+        np.testing.assert_array_equal(expected, dispatched)
+        assert expected[params.group_idx_by_motif[2], 8] == 2

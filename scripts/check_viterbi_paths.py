@@ -29,6 +29,8 @@ from hmmmph.viterbi import (  # noqa: E402
     _USE_NUMBA,
     ViterbiDecoder,
     _precompute_group_best_motif,
+    _precompute_group_best_motif_numba,
+    _precompute_group_best_motif_scalar,
     _viterbi_dp,
     _viterbi_dp_grouped,
     _viterbi_dp_grouped_scalar,
@@ -118,6 +120,16 @@ def grouped_args(
     )
 
 
+def precompute_args(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    params = make_decoder_params(case.motifs, case.trans_motif)
+    return (
+        case.scores,
+        params.log_trans,
+        params.group_idx_by_motif,
+        params.unique_lengths.shape[0],
+    )
+
+
 def annotations_from_kernel(case: Case, result: KernelResult) -> list[Annotation]:
     starts, ends, mot_idx, ann_alphas, ann_scores, n = result
     order = np.argsort(starts[:n])
@@ -177,6 +189,11 @@ def check_exactness() -> None:
             ),
         ]
         if _USE_NUMBA:
+            precompute_expected = _precompute_group_best_motif_scalar(*precompute_args(case))
+            precompute_actual = _precompute_group_best_motif_numba(*precompute_args(case))
+            if not np.array_equal(precompute_expected, precompute_actual):
+                raise AssertionError(f"{case.name}: compiled group precompute mismatch")
+
             paths.extend(
                 [
                     ("numba", lambda case=case: _viterbi_dp(*scalar_args(case))),
@@ -223,7 +240,7 @@ def benchmark(repeat: int, number: int) -> None:
         f"{'viterbi':>9} {'decoder':>9}"
     )
     if _USE_NUMBA:
-        header += f" {'numba':>9} {'group-nb':>9} {'group-all':>9}"
+        header += f" {'numba':>9} {'precomp':>9} {'group-nb':>9} {'group-total':>11}"
     print(header)
     print("-" * len(header))
 
@@ -231,6 +248,12 @@ def benchmark(repeat: int, number: int) -> None:
         params = make_decoder_params(case.motifs, case.trans_motif)
         s_args = scalar_args(case)
         g_args = grouped_args(case)
+        pc_args = (
+            case.scores,
+            params.log_trans,
+            params.group_idx_by_motif,
+            params.unique_lengths.shape[0],
+        )
         decoder = ViterbiDecoder(case.motifs, case.trans_motif)
 
         timings = {
@@ -248,9 +271,15 @@ def benchmark(repeat: int, number: int) -> None:
         if _USE_NUMBA:
             _viterbi_dp(*s_args)
             _viterbi_dp_grouped(*g_args)
+            _precompute_group_best_motif_numba(*pc_args)
             timings["numba"] = bench_ms(lambda: _viterbi_dp(*s_args), repeat, number)
+            timings["precomp"] = bench_ms(
+                lambda: _precompute_group_best_motif_numba(*pc_args),
+                repeat,
+                number,
+            )
             timings["group-nb"] = bench_ms(lambda: _viterbi_dp_grouped(*g_args), repeat, number)
-            timings["group-all"] = bench_ms(
+            timings["group-total"] = bench_ms(
                 lambda case=case, params=params: _viterbi_dp_grouped(
                     *grouped_args_with_params(case, params)
                 ),
@@ -267,8 +296,8 @@ def benchmark(repeat: int, number: int) -> None:
         )
         if _USE_NUMBA:
             row += (
-                f" {timings['numba']:>9.2f} {timings['group-nb']:>9.2f} "
-                f"{timings['group-all']:>9.2f}"
+                f" {timings['numba']:>9.2f} {timings['precomp']:>9.2f} "
+                f"{timings['group-nb']:>9.2f} {timings['group-total']:>11.2f}"
             )
         print(row)
 
