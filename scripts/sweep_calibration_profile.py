@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Iterable
 
 import numpy as np
+from tqdm import tqdm
 
 from hmmmph.calibration import make_sigma2_calibration_inputs
 from hmmmph.emission import information_content
@@ -179,7 +180,7 @@ def _decode_sweep_run(
     keep_negative_alpha: bool,
     output_dir: Path,
     write_annotations_for: set[int],
-    progress_every: int,
+    progress: bool,
 ) -> tuple[list[AlphaSummary], float, float, int]:
     """Decode all sequences once, then summarize all alpha thresholds."""
     summaries = [AlphaSummary() for _ in alpha_sweep]
@@ -205,18 +206,20 @@ def _decode_sweep_run(
     iterator = pool.map(_decode_one, tasks) if pool is not None else map(_decode_one, tasks)
 
     try:
-        for seq_id, anns, elapsed in iterator:
+        progress = tqdm(
+            iterator,
+            total=len(tasks),
+            desc=f"Run {run_id}",
+            unit="seq",
+            disable=not progress,
+        )
+        for seq_id, anns, elapsed in progress:
             n_sequences += 1
             decode_cpu_seconds += elapsed
             for summary, min_alpha in zip(summaries, alpha_sweep):
                 summary.update(anns, min_alpha)
             if run_id in write_annotations_for:
                 annotation_results.append((seq_id, anns))
-            if progress_every > 0 and n_sequences % progress_every == 0:
-                print(
-                    f"  run {run_id}: decoded {n_sequences}/{len(tasks)} sequences",
-                    flush=True,
-                )
     finally:
         if pool is not None:
             pool.shutdown()
@@ -269,10 +272,10 @@ def main() -> None:
     parser.add_argument("--max-bg-windows", type=int, default=20_000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
-        "--progress-every",
-        type=int,
-        default=1000,
-        help="Print decode progress every N sequences; use 0 to disable.",
+        "--progress",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Show per-run progress bars.",
     )
     parser.add_argument(
         "--keep-negative-alpha",
@@ -505,7 +508,7 @@ def main() -> None:
                                 keep_negative_alpha=args.keep_negative_alpha,
                                 output_dir=output_dir,
                                 write_annotations_for=write_annotations_for,
-                                progress_every=args.progress_every,
+                                progress=args.progress,
                             )
                         )
 
