@@ -47,7 +47,6 @@ TATA region may fragment into 2-3 consecutive TA calls.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from hmmmph.emission import score_matrix
 from hmmmph.params import make_trans_motif
@@ -428,19 +427,15 @@ class TestTATAvsTA:
         # background may win entirely.  The point is that confidence in the
         # TATA call degrades at low alpha while TA fragmentation does not.
         tata_hits = [a for a in anns if a.motif_name == "TATA" and a.start == planted]
-        # Just record — no hard assertion — this is a diagnostic test.
-        # The presence of TA hits within the TATA window at low alpha is informative.
-        ta_within_tata = [
-            a
-            for a in anns
-            if a.motif_name == "TA_inr" and planted <= a.start < planted + tata.length
-        ]
+        # TA hits within the TATA window at low alpha are informative when inspecting
+        # failures, but this diagnostic test does not assert on their presence.
         # Either the signal was too weak to call anything (background wins),
         # or TA fragmentation occurred.  TATA should not be confidently called.
         if tata_hits:
             # If TATA was called, alpha should reflect the low signal
             assert tata_hits[0].alpha < alpha_weak * 2, (
-                f"TATA alpha {tata_hits[0].alpha:.2f} implausibly large for weak signal {alpha_weak}"
+                f"TATA alpha {tata_hits[0].alpha:.2f} implausibly large "
+                f"for weak signal {alpha_weak}"
             )
 
 
@@ -479,7 +474,6 @@ class TestTransitionCostStructure:
         sigma2_arr = np.array([sigma2, sigma2])
         scores, alphas = score_matrix(am, motifs, sigma2=sigma2_arr, sigma2_bg=sigma2_bg)
         log_trans = np.log(trans)
-        log_stay = float(np.log(1.0 - trans.sum()))
 
         # Score of one TATA call at planted
         tata_motif_score = float(scores[0, planted])  # motif index 0 = tata

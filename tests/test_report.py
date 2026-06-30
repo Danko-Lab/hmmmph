@@ -5,21 +5,18 @@ from pathlib import Path
 
 import h5py
 import numpy as np
-import pytest
 
 from hmmmph.io import load_contrib_scores, load_seqlet_counts
 from hmmmph.report import (
     _abbrev,
     _alpha_hist_b64,
     _cooccurrence_b64,
-    _fig_to_b64,
     _hit_vs_seqlet_scatter_b64,
     _hits_per_seq_hist_b64,
     _logo_b64,
     _trim_cwm,
     write_report,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers

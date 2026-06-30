@@ -5,8 +5,10 @@ from hmmmph.emission import (
     _sliding_inner,
     _sliding_log_pwm,
     _sliding_sq_sum,
+    _sliding_sq_sums_by_length,
     background_score_track,
     information_content,
+    make_emission_params,
     motif_score_track,
     score_matrix,
     template_from_pwm,
@@ -38,6 +40,51 @@ def make_motif(L: int = 6, seed: int = 0) -> Motif:
 def make_attr_map(seq: str, seed: int = 0) -> AttributionMap:
     rng = np.random.default_rng(seed)
     return AttributionMap(sequence=seq, attributions=rng.standard_normal((4, len(seq))))
+
+
+def score_matrix_reference(
+    attr_map: AttributionMap,
+    motifs: list[Motif],
+    sigma2: float | np.ndarray,
+    sigma2_bg: float,
+    bg_freqs: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pre-grouping reference implementation for exactness tests."""
+    K = len(motifs)
+    N = attr_map.length
+    attr = attr_map.attributions
+    base_idx = attr_map.base_indices()
+
+    if bg_freqs is None:
+        bg_freqs = np.full(4, 0.25)
+    bg_log_freqs = np.log(bg_freqs)
+    sigma2_arr = np.broadcast_to(np.asarray(sigma2, dtype=float), (K,))
+
+    scores = np.full((K + 1, N), -np.inf)
+    alphas = np.zeros((K, N))
+    scores[K] = background_score_track(attr, base_idx, bg_log_freqs, sigma2_bg)
+
+    for m, motif in enumerate(motifs):
+        L = motif.length
+        if L > N:
+            continue
+
+        F = motif.mean_hyp_contrib
+        F_sq_norm = float((F**2).sum())
+        inner = _sliding_inner(attr, F)
+        motif_alphas = inner / F_sq_norm
+        sq_sum = _sliding_sq_sum(attr, L)
+        explained = inner**2 / F_sq_norm
+        log_attr = -2.0 * L * (np.log(2.0 * np.pi) + np.log(sigma2_arr[m])) - (
+            sq_sum - explained
+        ) / (2.0 * sigma2_arr[m])
+        log_seq = _sliding_log_pwm(motif.pwm, base_idx)
+
+        n_valid = N - L + 1
+        scores[m, :n_valid] = log_seq + log_attr
+        alphas[m, :n_valid] = motif_alphas
+
+    return scores, alphas
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +184,27 @@ class TestSlidingSqSum:
         np.testing.assert_allclose(result, 4.0 * L)
 
 
+class TestSlidingSqSumsByLength:
+    def test_matches_individual_sliding_sq_sum(self):
+        rng = np.random.default_rng(0)
+        attr = rng.standard_normal((4, 12))
+        lengths = np.array([2, 5, 9])
+
+        result = _sliding_sq_sums_by_length(attr, lengths)
+
+        assert result.shape == (3, 12)
+        for g, L in enumerate(lengths):
+            expected = _sliding_sq_sum(attr, int(L))
+            np.testing.assert_allclose(result[g, : expected.shape[0]], expected)
+            np.testing.assert_allclose(result[g, expected.shape[0] :], 0.0)
+
+    def test_length_longer_than_sequence_is_left_zero(self):
+        result = _sliding_sq_sums_by_length(np.ones((4, 4)), np.array([2, 10]))
+        np.testing.assert_allclose(result[0, :3], 8.0)
+        np.testing.assert_allclose(result[0, 3:], 0.0)
+        np.testing.assert_allclose(result[1], 0.0)
+
+
 class TestSlidingLogPWM:
     def test_perfect_match_gives_zero(self):
         # PWM = conserved A; sequence = "AAA"
@@ -214,7 +282,6 @@ class TestMotifScoreTrack:
 
     def test_score_decreases_with_larger_sigma2(self):
         """At a matched position, a tighter sigma2 should give a higher score."""
-        rng = np.random.default_rng(5)
         L, N = 6, 20
         motif = make_motif(L=L, seed=4)
         F = motif.mean_hyp_contrib
@@ -348,3 +415,57 @@ class TestScoreMatrix:
         valid_scores = scores[0, : N - L + 1]
         assert valid_scores.argmax() == planted
         np.testing.assert_allclose(alphas[0, planted], true_alpha, rtol=0.01)
+
+    @pytest.mark.parametrize(
+        ("lengths", "sigma2"),
+        [
+            ([6, 6, 6, 6], 0.7),
+            ([4, 6, 9, 6, 4], np.array([0.4, 0.7, 1.1, 1.4, 2.0])),
+            ([6, 20, 5], np.array([0.5, 1.5, 2.5])),
+        ],
+    )
+    def test_matches_reference_for_length_grouping_cases(self, lengths, sigma2):
+        attr_map = make_attr_map("ACGTACGTACGT", seed=123)
+        motifs = [make_motif(L=L, seed=100 + i) for i, L in enumerate(lengths)]
+
+        scores, alphas = score_matrix(attr_map, motifs, sigma2=sigma2, sigma2_bg=1.3)
+        ref_scores, ref_alphas = score_matrix_reference(
+            attr_map,
+            motifs,
+            sigma2=sigma2,
+            sigma2_bg=1.3,
+        )
+
+        np.testing.assert_allclose(scores, ref_scores, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(alphas, ref_alphas, rtol=1e-12, atol=1e-12)
+
+    def test_prepacked_emission_params_match_default(self):
+        attr_map = make_attr_map("ACGTACGTACGT", seed=456)
+        motifs = [make_motif(L=L, seed=200 + i) for i, L in enumerate([4, 6, 6])]
+        sigma2 = np.array([0.6, 1.2, 1.8])
+        params = make_emission_params(motifs)
+
+        scores, alphas = score_matrix(
+            attr_map,
+            motifs,
+            sigma2=sigma2,
+            sigma2_bg=1.3,
+            emission_params=params,
+        )
+        ref_scores, ref_alphas = score_matrix(
+            attr_map,
+            motifs,
+            sigma2=sigma2,
+            sigma2_bg=1.3,
+        )
+
+        np.testing.assert_allclose(scores, ref_scores, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(alphas, ref_alphas, rtol=1e-12, atol=1e-12)
+
+    def test_prepacked_emission_params_include_length_groups(self):
+        motifs = [make_motif(L=L, seed=300 + i) for i, L in enumerate([6, 4, 6, 9, 4])]
+        params = make_emission_params(motifs)
+
+        np.testing.assert_array_equal(params.lengths, [6, 4, 6, 9, 4])
+        np.testing.assert_array_equal(params.unique_lengths, [4, 6, 9])
+        np.testing.assert_array_equal(params.group_idx_by_motif, [1, 0, 1, 2, 0])

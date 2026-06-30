@@ -8,10 +8,8 @@ import numpy as np
 import pytest
 
 from hmmmph.cli import _build_parser, _run_annotate, _sample_bg_windows
-from hmmmph.io import load_attribution_maps
-from hmmmph.types import Annotation, AttributionMap, Motif
+from hmmmph.types import AttributionMap, Motif
 from hmmmph.viterbi import annotate
-
 
 # ---------------------------------------------------------------------------
 # Shared synthetic data helpers
@@ -53,6 +51,14 @@ def _make_degenerate_motif(L: int = 6, seed: int = 99) -> Motif:
     return Motif(name=f"degenerate_{seed}", pwm=pwm, mean_hyp_contrib=mhc)
 
 
+def _make_low_ic_motif(L: int = 6, seed: int = 123) -> Motif:
+    """Motif with uniform PWM but nonzero CWM — fails IC filtering, not SNR filtering."""
+    rng = np.random.default_rng(seed)
+    pwm = np.full((4, L), 0.25)
+    mhc = rng.standard_normal((4, L))
+    return Motif(name=f"low_ic_{seed}", pwm=pwm, mean_hyp_contrib=mhc)
+
+
 def _write_synthetic_h5(path: Path, motifs: list[Motif], n_seqlets: int = 10) -> None:
     """Write a minimal TFModisco H5 with one pos_pattern per motif."""
     rng = np.random.default_rng(42)
@@ -63,6 +69,7 @@ def _write_synthetic_h5(path: Path, motifs: list[Motif], n_seqlets: int = 10) ->
             pg = grp.create_group(f"pattern_{i}")
             pg.create_dataset("sequence", data=m.pwm.T)                     # (L, 4)
             pg.create_dataset("hypothetical_contribs", data=m.mean_hyp_contrib.T)  # (L, 4)
+            pg.create_dataset("contrib_scores", data=np.ones((L, 4)))
             hyp = rng.standard_normal((n_seqlets, L, 4))
             pg.create_dataset("seqlets/hypothetical_contribs", data=hyp)
 
@@ -183,6 +190,7 @@ class TestParser:
         assert not args.keep_negative_alpha
         assert not args.verbose
         assert args.workers == 1
+        assert args.chunk_size == 1
         assert args.pattern_groups == ["pos_patterns", "neg_patterns"]
 
     def test_annotate_optional_flags(self):
@@ -219,6 +227,25 @@ class TestParser:
         ])
         assert args.workers == 4
 
+    def test_chunk_size_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--chunk-size", "3",
+        ])
+        assert args.chunk_size == 3
+
+    def test_chunk_size_must_be_positive(self):
+        parser = _build_parser()
+        with pytest.raises(SystemExit):
+            parser.parse_args([
+                "annotate",
+                "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz",
+                "--output", "out.tsv",
+                "--chunk-size", "0",
+            ])
+
     def test_sigma2_floor_frac_default(self):
         parser = _build_parser()
         args = parser.parse_args([
@@ -234,6 +261,12 @@ class TestParser:
             "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
         ])
         assert args.min_snr == 0.05
+        assert args.min_alpha == 0.0
+        assert args.min_mean_ic == 0.0
+        assert args.min_informative_cols == 0
+        assert args.informative_ic_threshold == 0.5
+        assert args.sigma2_cwm_trim_threshold == 0.3
+        assert args.decode_cwm_trim_threshold == 0.3
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
@@ -252,6 +285,46 @@ class TestParser:
             "--min-snr", "0.5",
         ])
         assert args.min_snr == 0.5
+
+    def test_min_alpha_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--min-alpha", "0.25",
+        ])
+        assert args.min_alpha == 0.25
+
+    def test_sigma2_cwm_trim_threshold_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--sigma2-cwm-trim-threshold", "0.0",
+        ])
+        assert args.sigma2_cwm_trim_threshold == 0.0
+
+    def test_decode_cwm_trim_threshold_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--decode-cwm-trim-threshold", "0.0",
+        ])
+        assert args.decode_cwm_trim_threshold == 0.0
+
+    def test_ic_filter_flags(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--min-mean-ic", "0.3",
+            "--min-informative-cols", "4",
+            "--informative-ic-threshold", "0.75",
+        ])
+        assert args.min_mean_ic == 0.3
+        assert args.min_informative_cols == 4
+        assert args.informative_ic_threshold == 0.75
 
     def test_missing_required_arg_raises(self):
         parser = _build_parser()
@@ -351,6 +424,19 @@ class TestRunAnnotate:
         _run_annotate(args)
         assert out.exists()
 
+    def test_min_alpha_filters_written_annotations(self, tmp_path):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out),
+            "--min-alpha", "2.0",
+        ])
+        _run_annotate(args)
+        lines = out.read_text().splitlines()[1:]
+        assert all(float(line.split("\t")[4]) >= 2.0 for line in lines)
+
     def test_only_pos_patterns(self, tmp_path):
         """--pattern-groups pos_patterns should restrict motif loading."""
         h5, attr, ohe, out, _ = self._setup(tmp_path)
@@ -390,6 +476,31 @@ class TestRunAnnotate:
         motif_names = {line.split("\t")[1] for line in lines}
         assert "degenerate_99" not in motif_names
 
+    def test_ic_filter_drops_uniform_pwm_motif(self, tmp_path):
+        strong = _make_motif(L=6, seed=0)
+        low_ic = _make_low_ic_motif(L=6, seed=123)
+        motifs = [strong, low_ic]
+        attr_maps = [_make_planted_attr_map(strong, planted=5, N=40, true_alpha=3.0, seed=s)
+                     for s in range(5)]
+        h5_path = tmp_path / "motifs.h5"
+        attr_path = tmp_path / "attr.npz"
+        ohe_path = tmp_path / "ohe.npz"
+        out_path = tmp_path / "out.tsv"
+        _write_synthetic_h5(h5_path, motifs)
+        _write_synthetic_npz(attr_path, ohe_path, attr_maps)
+
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
+            "--output", str(out_path),
+            "--min-mean-ic", "0.1",
+        ])
+        _run_annotate(args)
+        lines = out_path.read_text().splitlines()[1:]
+        motif_names = {line.split("\t")[1] for line in lines}
+        assert "pos_pattern_1" not in motif_names
+
     def test_sigma2_floor_frac_zero_runs_without_error(self, tmp_path):
         """--sigma2-floor-frac 0.0 disables per-motif flooring; run must complete."""
         h5, attr, ohe, out, _ = self._setup(tmp_path)
@@ -402,6 +513,36 @@ class TestRunAnnotate:
         ])
         _run_annotate(args)
         assert out.exists()
+
+    def test_verbose_reports_decoder_length_distribution(self, tmp_path, capsys):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out),
+            "--verbose",
+        ])
+        _run_annotate(args)
+        captured = capsys.readouterr()
+        assert "decoder motif spans:" in captured.out
+        assert "unique lengths" in captured.out
+        assert "trim source contrib_scores=" in captured.out
+
+    def test_warns_when_decode_trim_falls_back_to_hypothetical(self, tmp_path, capsys):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        with h5py.File(h5, "a") as f:
+            del f["pos_patterns/pattern_0/contrib_scores"]
+
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out),
+        ])
+        _run_annotate(args)
+        captured = capsys.readouterr()
+        assert "fell back to hypothetical_contribs" in captured.err
 
     def test_workers_2_produces_same_output(self, tmp_path):
         """--workers 2 produces the same output as the default sequential run."""
@@ -419,8 +560,12 @@ class TestRunAnnotate:
             "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
             "--output", str(out2),
             "--workers", "2",
+            "--chunk-size", "2",
         ])
         _run_annotate(args1)
-        _run_annotate(args2)
+        try:
+            _run_annotate(args2)
+        except (NotImplementedError, PermissionError):
+            pytest.skip("multiprocessing semaphores unavailable in this environment")
 
         assert out1.read_text() == out2.read_text()

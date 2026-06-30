@@ -2,6 +2,20 @@
 
 A record of early design discussions about the core modeling approach for HMMMPH.
 
+## Current implementation note
+
+The implemented system is the semi-Markov HMM design, with two important refinements
+relative to the early sketches below:
+
+- Attribution observations use the full 4-channel hypothetical contribution vector at
+  each sequence position, scored against TF-MoDISco `mean_hyp_contrib` templates.
+- Motif amplitude is fitted per candidate window by closed-form MLE and plugged into
+  Viterbi emission scores.
+
+The production status, CLI surface, calibration defaults, and diagnostics now live in
+`notes/implementation_plan.md` and `notes/calibration_handoff.md`. Keep this file as
+design history rather than an operational handoff.
+
 ---
 
 ## Problem Statement
