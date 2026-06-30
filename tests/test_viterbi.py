@@ -3,7 +3,21 @@ import pytest  # noqa
 
 from hmmmph.emission import score_matrix
 from hmmmph.types import AttributionMap, Motif
-from hmmmph.viterbi import annotate, viterbi, _viterbi_dp, _viterbi_dp_np, _viterbi_dp_scalar
+from hmmmph.viterbi import (
+    ViterbiDecoder,
+    _length_grouping_is_worthwhile,
+    _precompute_group_best_motif,
+    _precompute_group_best_motif_numba,
+    _precompute_group_best_motif_scalar,
+    _viterbi_dp,
+    _viterbi_dp_grouped,
+    _viterbi_dp_grouped_scalar,
+    _viterbi_dp_np,
+    _viterbi_dp_scalar,
+    annotate,
+    make_decoder_params,
+    viterbi,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -175,6 +189,18 @@ class TestViterbi:
         anns_array = viterbi(scores, alphas, [motif], trans_motif=np.array([0.1]))
         assert [(a.start, a.end) for a in anns_scalar] == [(a.start, a.end) for a in anns_array]
 
+    def test_reusable_decoder_matches_viterbi(self):
+        """ViterbiDecoder should reuse params without changing decode output."""
+        motifs = [make_motif(L=L, seed=i) for i, L in enumerate([5, 5, 7, 9])]
+        attr_map = make_planted_attr_map(motifs[1], planted=8, N=40, seed=11)
+        scores, alphas = score_matrix(attr_map, motifs, sigma2=0.01, sigma2_bg=1.0)
+
+        decoder = ViterbiDecoder(motifs, trans_motif=0.02)
+        expected = viterbi(scores, alphas, motifs, trans_motif=0.02)
+        result = decoder.decode(scores, alphas)
+
+        assert result == expected
+
 
 # ---------------------------------------------------------------------------
 # annotate()
@@ -195,6 +221,28 @@ class TestAnnotate:
         assert [(a.start, a.end, a.motif_name) for a in result] == [
             (a.start, a.end, a.motif_name) for a in expected
         ]
+
+    def test_min_alpha_filters_output(self):
+        motif = make_motif(L=5, seed=10)
+        attr_map = make_planted_attr_map(motif, planted=7, N=25, seed=10)
+        anns_lo = annotate(
+            attr_map,
+            [motif],
+            trans_motif=0.1,
+            sigma2=0.01,
+            sigma2_bg=1.0,
+            min_alpha=0.0,
+        )
+        anns_hi = annotate(
+            attr_map,
+            [motif],
+            trans_motif=0.1,
+            sigma2=0.01,
+            sigma2_bg=1.0,
+            min_alpha=2.0,
+        )
+        assert all(a.alpha >= 2.0 for a in anns_hi)
+        assert {(a.start, a.end) for a in anns_hi} <= {(a.start, a.end) for a in anns_lo}
 
     def test_no_motifs(self):
         attr_map = AttributionMap(sequence="ACGTACGT", attributions=np.zeros((4, 8)))
@@ -254,3 +302,108 @@ class TestKernelEquivalence:
             *_, n_a = fn_a(*args)
             *_, n_b = fn_b(*args)
             assert n_a == n_b
+
+    def test_grouped_matches_scalar_with_shared_lengths(self):
+        lengths_by_motif = [4, 4, 6, 6, 9]
+        motifs = [make_motif(L=L, seed=i) for i, L in enumerate(lengths_by_motif)]
+        attr_map = make_planted_attr_map(motifs[2], planted=12, N=70, seed=3)
+        scores, alphas = score_matrix(attr_map, motifs, sigma2=0.01, sigma2_bg=1.0)
+        params = make_decoder_params(motifs, trans_motif=0.05 / len(motifs))
+        group_best_motif = _precompute_group_best_motif(scores, params)
+
+        args_scalar = (
+            scores.astype(np.float64),
+            alphas.astype(np.float64),
+            params.lengths,
+            params.log_trans,
+            params.log_stay,
+        )
+        args_grouped = (
+            scores.astype(np.float64),
+            alphas.astype(np.float64),
+            params.lengths,
+            params.unique_lengths,
+            group_best_motif,
+            params.log_trans,
+            params.log_stay,
+        )
+        s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp_scalar(*args_scalar)
+        g_starts, g_ends, g_idx, g_alphas, g_scores, g_n = _viterbi_dp_grouped_scalar(
+            *args_grouped
+        )
+        c_starts, c_ends, c_idx, c_alphas, c_scores, c_n = _viterbi_dp_grouped(
+            *args_grouped
+        )
+
+        assert s_n == g_n == c_n
+        np.testing.assert_array_equal(s_starts[:s_n], g_starts[:g_n])
+        np.testing.assert_array_equal(s_ends[:s_n], g_ends[:g_n])
+        np.testing.assert_array_equal(s_idx[:s_n], g_idx[:g_n])
+        np.testing.assert_array_almost_equal(s_alphas[:s_n], g_alphas[:g_n])
+        np.testing.assert_array_almost_equal(s_scores[:s_n], g_scores[:g_n])
+        np.testing.assert_array_equal(s_starts[:s_n], c_starts[:c_n])
+        np.testing.assert_array_equal(s_ends[:s_n], c_ends[:c_n])
+        np.testing.assert_array_equal(s_idx[:s_n], c_idx[:c_n])
+        np.testing.assert_array_almost_equal(s_alphas[:s_n], c_alphas[:c_n])
+        np.testing.assert_array_almost_equal(s_scores[:s_n], c_scores[:c_n])
+
+    def test_grouped_tie_break_matches_scalar(self):
+        motifs = [make_motif(L=4, seed=i) for i in range(3)]
+        N = 12
+        scores = np.zeros((4, N), dtype=np.float64)
+        alphas = np.ones((3, N), dtype=np.float64)
+        scores[-1] = -10.0
+        params = make_decoder_params(motifs, trans_motif=0.05)
+        group_best_motif = _precompute_group_best_motif(scores, params)
+
+        args_scalar = scores, alphas, params.lengths, params.log_trans, params.log_stay
+        args_grouped = (
+            scores,
+            alphas,
+            params.lengths,
+            params.unique_lengths,
+            group_best_motif,
+            params.log_trans,
+            params.log_stay,
+        )
+        s_starts, _, s_idx, _, _, s_n = _viterbi_dp_scalar(*args_scalar)
+        g_starts, _, g_idx, _, _, g_n = _viterbi_dp_grouped_scalar(*args_grouped)
+
+        assert s_n == g_n
+        np.testing.assert_array_equal(s_starts[:s_n], g_starts[:g_n])
+        np.testing.assert_array_equal(s_idx[:s_n], g_idx[:g_n])
+        assert np.all(g_idx[:g_n] == 0)
+
+    def test_grouped_precompute_compiled_matches_scalar(self):
+        motifs = [make_motif(L=L, seed=i) for i, L in enumerate([4, 4, 6, 6, 6])]
+        params = make_decoder_params(motifs, trans_motif=0.05 / len(motifs))
+        rng = np.random.default_rng(12)
+        scores = rng.standard_normal((len(motifs) + 1, 30)).astype(np.float64)
+        scores[0, 3] = -np.inf
+        scores[1, 3] = -np.inf
+        scores[2:5, 8] = 2.0
+
+        expected = _precompute_group_best_motif_scalar(
+            scores,
+            params.log_trans,
+            params.group_idx_by_motif,
+            params.unique_lengths.shape[0],
+        )
+        compiled = _precompute_group_best_motif_numba(
+            scores,
+            params.log_trans,
+            params.group_idx_by_motif,
+            params.unique_lengths.shape[0],
+        )
+        dispatched = _precompute_group_best_motif(scores, params)
+
+        np.testing.assert_array_equal(expected, compiled)
+        np.testing.assert_array_equal(expected, dispatched)
+        assert expected[params.group_idx_by_motif[2], 8] == 2
+
+    def test_length_grouping_dispatch_uses_conservative_threshold(self):
+        assert _length_grouping_is_worthwhile(K=50, n_unique_lengths=1)
+        assert _length_grouping_is_worthwhile(K=50, n_unique_lengths=25)
+        assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=26)
+        assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=49)
+        assert not _length_grouping_is_worthwhile(K=10, n_unique_lengths=10)

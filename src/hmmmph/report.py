@@ -399,15 +399,27 @@ code { background: #f0f0f0; padding: 1px 5px; border-radius: 3px; font-size: 0.9
     &nbsp;|&nbsp; mean α = {{ "%.3f"|format(motif.mean_alpha) }}
   </p>
   <h3>Contribution weight matrix</h3>
-  <img class="logo" src="data:image/png;base64,{{ motif.logo_b64 }}" alt="{{ motif.name }} CWM logo">
+  <img
+    class="logo"
+    src="data:image/png;base64,{{ motif.logo_b64 }}"
+    alt="{{ motif.name }} CWM logo"
+  >
   <div class="motif-grid">
     <div>
       <h3>Alpha distribution</h3>
-      <img class="hist" src="data:image/png;base64,{{ motif.alpha_hist_b64 }}" alt="alpha distribution">
+      <img
+        class="hist"
+        src="data:image/png;base64,{{ motif.alpha_hist_b64 }}"
+        alt="alpha distribution"
+      >
     </div>
     <div>
       <h3>Hits per sequence</h3>
-      <img class="hist" src="data:image/png;base64,{{ motif.hits_per_seq_hist_b64 }}" alt="hits per sequence">
+      <img
+        class="hist"
+        src="data:image/png;base64,{{ motif.hits_per_seq_hist_b64 }}"
+        alt="hits per sequence"
+      >
     </div>
   </div>
 </div>

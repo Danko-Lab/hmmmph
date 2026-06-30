@@ -98,6 +98,97 @@ def load_motifs(
     return motifs
 
 
+def contribution_support_span(track: np.ndarray, threshold: float = 0.3) -> tuple[int, int]:
+    """Return CWM-supported span using sum(abs(track)) per motif column.
+
+    This mirrors the common TF-MoDISco/Fi-NeMo display and hit-calling trim
+    convention: keep columns whose summed absolute contribution is at least
+    ``threshold * max_column_support``. ``threshold <= 0`` disables trimming.
+    All-zero tracks fall back to the full span.
+    """
+    if track.ndim != 2 or track.shape[0] != 4:
+        raise ValueError(f"track must have shape (4, L), got {track.shape}")
+
+    length = track.shape[1]
+    if threshold <= 0.0:
+        return 0, length
+
+    support = np.sum(np.abs(track), axis=0)
+    max_support = float(support.max()) if support.size else 0.0
+    if max_support <= 0.0:
+        return 0, length
+
+    idx = np.flatnonzero(support >= threshold * max_support)
+    if idx.size == 0:
+        return 0, length
+    return int(idx[0]), int(idx[-1] + 1)
+
+
+def trim_motifs_by_contrib_scores(
+    h5_path: str | Path,
+    motifs: list[Motif],
+    threshold: float = 0.3,
+    pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+) -> tuple[list[Motif], dict[str, tuple[int, int]], dict[str, str]]:
+    """Trim decoding motifs using ``contrib_scores`` support when available.
+
+    The trim span is computed from per-pattern ``contrib_scores`` using
+    :func:`contribution_support_span`. If ``contrib_scores`` is absent for a
+    pattern, the motif's ``mean_hyp_contrib`` is used as a fallback support
+    track. The returned motifs preserve names and ordering, and both PWM and
+    hypothetical contribution templates are cropped to the same span.
+    """
+    motif_by_name = {m.name: m for m in motifs}
+    trim_tracks: dict[str, np.ndarray] = {}
+    trim_sources: dict[str, str] = {}
+
+    with h5py.File(h5_path, "r") as f:
+        for group_name in pattern_groups:
+            if group_name not in f:
+                continue
+            prefix = "pos" if "pos" in group_name else "neg"
+            for pattern_key in _sorted_pattern_keys(f[group_name]):
+                name = f"{prefix}_{pattern_key}"
+                if name not in motif_by_name:
+                    continue
+                p = f[group_name][pattern_key]
+                if "contrib_scores" not in p:
+                    continue
+                arr = p["contrib_scores"]
+                if arr.ndim != 2 or arr.shape[1] != 4:
+                    raise ValueError(
+                        f"Pattern '{pattern_key}' dataset 'contrib_scores' must have shape "
+                        f"(L, 4); got {arr.shape}"
+                    )
+                trim_tracks[name] = np.array(arr, dtype=np.float64).T
+                trim_sources[name] = "contrib_scores"
+
+    trimmed: list[Motif] = []
+    spans: dict[str, tuple[int, int]] = {}
+    for motif in motifs:
+        track = trim_tracks.get(motif.name)
+        if track is None:
+            track = motif.mean_hyp_contrib
+            trim_sources[motif.name] = "hypothetical_contribs"
+        if track.shape != motif.mean_hyp_contrib.shape:
+            raise ValueError(
+                f"Trim track for motif '{motif.name}' has shape {track.shape}; "
+                f"expected {motif.mean_hyp_contrib.shape}"
+            )
+
+        start, end = contribution_support_span(track, threshold)
+        spans[motif.name] = (start, end)
+        trimmed.append(
+            Motif(
+                name=motif.name,
+                pwm=motif.pwm[:, start:end].copy(),
+                mean_hyp_contrib=motif.mean_hyp_contrib[:, start:end].copy(),
+            )
+        )
+
+    return trimmed, spans, trim_sources
+
+
 def load_seqlet_windows(
     h5_path: str | Path,
     motifs: list[Motif] | None = None,
