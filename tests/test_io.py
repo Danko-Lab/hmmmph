@@ -15,6 +15,11 @@ from hmmmph.io import (
     load_seqlet_windows,
     trim_motifs_by_contrib_scores,
     write_annotations,
+    write_hits,
+    write_motif_data,
+    write_parameters,
+    write_run_outputs,
+    write_summary,
 )
 from hmmmph.types import Annotation, Motif
 
@@ -653,3 +658,78 @@ class TestWriteAnnotations:
         write_annotations(p, [("s1", [self._make_ann("m", 1, 7)])])
         lines = p.read_text().splitlines()
         assert len(lines[1].split("\t")) == 6
+
+
+class TestRichOutputs:
+    def _ann(self, name="m", start=1, end=5, alpha=2.0, log_score=-1.0):
+        return Annotation(name, start, end, alpha, log_score)
+
+    def test_write_hits_schema_and_rank(self, tmp_path):
+        p = tmp_path / "hits.tsv"
+        results = [("s1", [self._ann(start=10, end=14), self._ann(start=2, end=6)])]
+        write_hits(p, results, {"m": 4})
+        lines = p.read_text().splitlines()
+        assert lines[0] == (
+            "sequence_id\tstart\tend\tmotif_name\talpha\tlog_score"
+            "\tmotif_length\trank_in_sequence"
+        )
+        assert lines[1].split("\t")[1:3] == ["2", "6"]
+        assert lines[1].endswith("\t1")
+        assert lines[2].endswith("\t2")
+
+    def test_write_motif_data(self, tmp_path):
+        p = tmp_path / "motif_data.tsv"
+        write_motif_data(
+            p,
+            [
+                {
+                    "motif_name": "m",
+                    "length": 4,
+                    "snr": 1.25,
+                    "mean_ic": 0.75,
+                    "informative_cols": 3,
+                    "decode_trim_start": 1,
+                    "decode_trim_end": 5,
+                    "decode_trim_source": "contrib_scores",
+                }
+            ],
+        )
+        lines = p.read_text().splitlines()
+        assert lines[0].startswith("motif_name\tlength\tsnr")
+        assert lines[1].split("\t")[0] == "m"
+
+    def test_write_summary_empty_annotations_includes_motif(self, tmp_path):
+        p = tmp_path / "summary.tsv"
+        write_summary(p, [("s1", [])], ["m"])
+        lines = p.read_text().splitlines()
+        assert lines[1].split("\t")[:3] == ["m", "0", "0"]
+
+    def test_write_parameters_json(self, tmp_path):
+        p = tmp_path / "parameters.json"
+        write_parameters(p, {"arr": np.array([1.0, 2.0]), "nested": {"x": np.int64(3)}})
+        text = p.read_text()
+        assert '"arr": [' in text
+        assert '"x": 3' in text
+
+    def test_write_run_outputs_creates_all_files(self, tmp_path):
+        out_dir = tmp_path / "run"
+        rows = [
+            {
+                "motif_name": "m",
+                "length": 4,
+                "snr": 1.0,
+                "mean_ic": 0.5,
+                "informative_cols": 2,
+                "decode_trim_start": 0,
+                "decode_trim_end": 4,
+                "decode_trim_source": "hypothetical_contribs",
+            }
+        ]
+        write_run_outputs(out_dir, [("s1", [self._ann()])], rows, {"inputs": {"motifs": "m.h5"}})
+        assert sorted(p.name for p in out_dir.iterdir()) == [
+            "annotations.tsv",
+            "hits.tsv",
+            "motif_data.tsv",
+            "parameters.json",
+            "summary.tsv",
+        ]

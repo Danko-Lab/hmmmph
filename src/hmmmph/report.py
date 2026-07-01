@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 from collections import defaultdict
 from datetime import date as _date
 from pathlib import Path
@@ -296,6 +297,9 @@ code { background: #f0f0f0; padding: 1px 5px; border-radius: 3px; font-size: 0.9
   Generated {{ date }}
   &nbsp;|&nbsp; {{ n_motifs }} motifs
   &nbsp;|&nbsp; {{ n_seqs_total }} sequences
+  {% if run_dir %}
+  &nbsp;|&nbsp; run directory: <code>{{ run_dir }}</code>
+  {% endif %}
 </p>
 
 <h2>Overview</h2>
@@ -331,6 +335,18 @@ code { background: #f0f0f0; padding: 1px 5px; border-radius: 3px; font-size: 0.9
   Blue = pos patterns, orange = neg patterns.
 </p>
 <img class="scatter" src="data:image/png;base64,{{ scatter_b64 }}" alt="Hit vs seqlet scatter">
+{% endif %}
+
+{% if run_files %}
+<h2>Run Outputs</h2>
+<table>
+<thead><tr><th>File</th><th>Status</th></tr></thead>
+<tbody>
+{% for item in run_files %}
+<tr><td><code>{{ item.name }}</code></td><td>{{ item.status }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
 {% endif %}
 
 <h2>Motif Summary</h2>
@@ -438,6 +454,8 @@ def write_report(
     motifs_path: str | Path,
     output_path: str | Path,
     pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+    run_dir: str | Path | None = None,
+    run_files: list[dict[str, str]] | None = None,
 ) -> None:
     """Generate a self-contained HTML report from hmmmph annotation results.
 
@@ -590,6 +608,8 @@ def write_report(
         total_seqlets=total_seqlets,
         overall_hits_per_seqlet=overall_hits_per_seqlet,
         scatter_b64=scatter_b64,
+        run_dir=str(run_dir) if run_dir is not None else "",
+        run_files=run_files or [],
         summary_rows=summary_rows,
         cooccurrence_b64=cooccurrence_b64,
         motif_details=motif_details,
@@ -597,3 +617,46 @@ def write_report(
 
     with open(output_path, "w") as fh:
         fh.write(html)
+
+
+def write_report_from_run_dir(
+    run_dir: str | Path,
+    output_path: str | Path,
+    motifs_path: str | Path | None = None,
+    pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+) -> None:
+    """Generate a report from a HMMMPH output directory."""
+    run_path = Path(run_dir)
+    annotations_path = run_path / "annotations.tsv"
+    if not annotations_path.exists():
+        raise FileNotFoundError(f"run directory is missing annotations.tsv: {run_path}")
+
+    params_path = run_path / "parameters.json"
+    params = {}
+    if params_path.exists():
+        with params_path.open() as fh:
+            params = json.load(fh)
+
+    resolved_motifs = motifs_path
+    if resolved_motifs is None:
+        resolved_motifs = params.get("inputs", {}).get("motifs")
+    if resolved_motifs is None:
+        raise ValueError("run directory has no motif path in parameters.json; pass --motifs")
+
+    run_files = []
+    for name in ("annotations.tsv", "hits.tsv", "motif_data.tsv", "summary.tsv", "parameters.json"):
+        run_files.append(
+            {
+                "name": name,
+                "status": "present" if (run_path / name).exists() else "missing",
+            }
+        )
+
+    write_report(
+        annotations_path=annotations_path,
+        motifs_path=resolved_motifs,
+        output_path=output_path,
+        pattern_groups=pattern_groups,
+        run_dir=run_path,
+        run_files=run_files,
+    )

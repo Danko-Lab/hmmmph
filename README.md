@@ -50,7 +50,7 @@ hmmmph annotate \
   --motifs motifs.h5 \       # TFModisco HDF5 file
   --attr attr.npz \          # attribution maps, shape (n, 4, N)
   --ohe ohe.npz \            # one-hot sequences, shape (n, 4, N)
-  --output annotations.tsv \
+  --out-dir hmmmph_run \
   --verbose                  # progress bar + timing
 
 # options
@@ -71,7 +71,23 @@ hmmmph annotate \
 #   --chunk-size N           sequences per worker task when --workers > 1 (default: 32)
 ```
 
-Output is a TSV with columns: `sequence_id`, `motif_name`, `start`, `end`, `alpha`, `log_score`.
+The recommended `--out-dir` workflow writes a HMMMPH-native run directory:
+
+- `annotations.tsv`: legacy-compatible annotation table with `sequence_id`, `motif_name`, `start`, `end`, `alpha`, `log_score`
+- `hits.tsv`: richer sequence-local hit table with motif length and per-sequence rank
+- `motif_data.tsv`: motif metadata used for decoding and filtering
+- `summary.tsv`: per-motif hit and alpha summaries
+- `parameters.json`: fitted calibration values and command parameters
+
+The legacy single-file workflow is still supported:
+
+```bash
+hmmmph annotate \
+  --motifs motifs.h5 \
+  --attr attr.npz \
+  --ohe ohe.npz \
+  --output annotations.tsv
+```
 
 Generate a self-contained HTML report from the annotations:
 
@@ -82,7 +98,23 @@ hmmmph report \
   --output report.html
 ```
 
+Or report directly from a run directory:
+
+```bash
+hmmmph report \
+  --run-dir hmmmph_run \
+  --output report.html
+```
+
 The report includes per-motif CWM logos, alpha distributions, and a normalised co-occurrence heatmap.
+
+Collapse overlapping sequence-local hits by marking the best hit in each overlap group:
+
+```bash
+hmmmph collapse-hits \
+  --hits hmmmph_run/hits.tsv \
+  --output hmmmph_run/hits_collapsed.tsv
+```
 
 ### Python API
 

@@ -15,6 +15,11 @@ from hmmmph.io import (
     load_seqlet_windows,
     trim_motifs_by_contrib_scores,
     write_annotations,
+    write_hits,
+    write_motif_data,
+    write_parameters,
+    write_run_outputs,
+    write_summary,
 )
 from hmmmph.params import HMMParams, fit_sigma2, fit_sigma2_bg, make_trans_motif
 from hmmmph.types import Annotation, AttributionMap, Motif
@@ -39,6 +44,11 @@ __all__ = [
     "trim_motifs_by_contrib_scores",
     "viterbi",
     "write_annotations",
+    "write_hits",
+    "write_motif_data",
+    "write_parameters",
+    "write_run_outputs",
+    "write_summary",
     "__version__",
 ]
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 from typing import Iterable, TypeVar
 
 import numpy as np
@@ -18,6 +19,7 @@ from hmmmph.io import (
     load_seqlet_windows,
     trim_motifs_by_contrib_scores,
     write_annotations,
+    write_run_outputs,
 )
 from hmmmph.params import (
     HMMParams,
@@ -169,9 +171,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ann.add_argument(
         "--output",
-        required=True,
+        default=None,
         metavar="OUTPUT_TSV",
-        help="Output TSV file path.",
+        help="Legacy annotation TSV output path.",
+    )
+    ann.add_argument(
+        "--out-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Write a HMMMPH-native output directory with annotations, hits, "
+            "summaries, and parameters."
+        ),
     )
 
     # Optional filtering
@@ -313,11 +324,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     _add_report_subparser(sub)
+    _add_collapse_subparser(sub)
 
     return parser
 
 
 def _run_annotate(args: argparse.Namespace) -> None:
+    if args.output is None and args.out_dir is None:
+        raise SystemExit("annotate requires at least one of --output or --out-dir")
+
     verbose = args.verbose
     pattern_groups = tuple(args.pattern_groups)
     indices = np.array(args.indices) if args.indices is not None else None
@@ -394,6 +409,9 @@ def _run_annotate(args: argparse.Namespace) -> None:
             )
         motifs = [m for m, k in zip(motifs, keep_mask) if k]
         sigma2 = sigma2[keep_mask]
+        snr = snr[keep_mask]
+        mean_ic = mean_ic[keep_mask]
+        informative_cols = informative_cols[keep_mask]
 
     decode_motifs, decode_spans, decode_trim_sources = trim_motifs_by_contrib_scores(
         args.motifs,
@@ -497,11 +515,108 @@ def _run_annotate(args: argparse.Namespace) -> None:
         total_anns = sum(len(a) for _, a in results)
         print(f"  {total_anns} annotations across {len(attr_maps)} sequences.", flush=True)
 
-    if verbose:
-        print(f"Writing {args.output} ...", flush=True)
-    write_annotations(args.output, results)
+    if args.output is not None:
+        if verbose:
+            print(f"Writing {args.output} ...", flush=True)
+        write_annotations(args.output, results)
+    if args.out_dir is not None:
+        if verbose:
+            print(f"Writing output directory {args.out_dir} ...", flush=True)
+        motif_rows = _make_motif_rows(
+            decode_motifs,
+            snr=snr,
+            mean_ic=mean_ic,
+            informative_cols=informative_cols,
+            decode_spans=decode_spans,
+            decode_trim_sources=decode_trim_sources,
+        )
+        run_params = _make_run_parameters(
+            args,
+            pattern_groups=pattern_groups,
+            indices=indices,
+            sigma2=sigma2,
+            sigma2_bg=sigma2_bg,
+            trans_motif=trans_motif,
+            n_sequences=len(attr_maps),
+            n_annotations=sum(len(a) for _, a in results),
+        )
+        write_run_outputs(args.out_dir, results, motif_rows, run_params)
     if verbose:
         print("Done.", flush=True)
+
+
+def _make_motif_rows(
+    motifs: list[Motif],
+    snr: np.ndarray,
+    mean_ic: np.ndarray,
+    informative_cols: np.ndarray,
+    decode_spans: dict[str, tuple[int, int]],
+    decode_trim_sources: dict[str, str],
+) -> list[dict[str, object]]:
+    rows = []
+    for motif, snr_val, mean_ic_val, n_info in zip(motifs, snr, mean_ic, informative_cols):
+        start, end = decode_spans[motif.name]
+        rows.append(
+            {
+                "motif_name": motif.name,
+                "length": motif.length,
+                "snr": float(snr_val),
+                "mean_ic": float(mean_ic_val),
+                "informative_cols": int(n_info),
+                "decode_trim_start": int(start),
+                "decode_trim_end": int(end),
+                "decode_trim_source": decode_trim_sources[motif.name],
+            }
+        )
+    return rows
+
+
+def _make_run_parameters(
+    args: argparse.Namespace,
+    pattern_groups: tuple[str, ...],
+    indices: np.ndarray | None,
+    sigma2: np.ndarray,
+    sigma2_bg: float,
+    trans_motif: np.ndarray,
+    n_sequences: int,
+    n_annotations: int,
+) -> dict[str, object]:
+    return {
+        "inputs": {
+            "motifs": str(Path(args.motifs)),
+            "attr": str(Path(args.attr)),
+            "ohe": str(Path(args.ohe)),
+            "pattern_groups": list(pattern_groups),
+            "indices": None if indices is None else [int(i) for i in indices],
+        },
+        "filters": {
+            "keep_negative_alpha": bool(args.keep_negative_alpha),
+            "min_alpha": float(args.min_alpha),
+            "min_snr": float(args.min_snr),
+            "min_mean_ic": float(args.min_mean_ic),
+            "min_informative_cols": int(args.min_informative_cols),
+            "informative_ic_threshold": float(args.informative_ic_threshold),
+        },
+        "calibration": {
+            "sigma2": sigma2,
+            "sigma2_bg": float(sigma2_bg),
+            "sigma2_floor_frac": float(args.sigma2_floor_frac),
+            "sigma2_cwm_trim_threshold": float(args.sigma2_cwm_trim_threshold),
+            "decode_cwm_trim_threshold": float(args.decode_cwm_trim_threshold),
+        },
+        "decoder": {
+            "expected_gap": float(args.expected_gap),
+            "trans_motif": trans_motif,
+        },
+        "execution": {
+            "workers": int(args.workers),
+            "chunk_size": int(args.chunk_size),
+        },
+        "outputs": {
+            "n_sequences": int(n_sequences),
+            "n_annotations": int(n_annotations),
+        },
+    }
 
 
 def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
@@ -512,15 +627,21 @@ def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
     )
     rep.add_argument(
         "--annotations",
-        required=True,
+        default=None,
         metavar="ANNOTATIONS_TSV",
         help="TSV file produced by 'hmmmph annotate'.",
     )
     rep.add_argument(
         "--motifs",
-        required=True,
+        default=None,
         metavar="MOTIFS_H5",
         help="TFModisco HDF5 file used during annotation.",
+    )
+    rep.add_argument(
+        "--run-dir",
+        default=None,
+        metavar="DIR",
+        help="Output directory produced by 'hmmmph annotate --out-dir'.",
     )
     rep.add_argument(
         "--output",
@@ -538,19 +659,56 @@ def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
     rep.add_argument("-v", "--verbose", action="store_true", help="Print progress messages.")
 
 
+def _add_collapse_subparser(sub: argparse._SubParsersAction) -> None:
+    collapse = sub.add_parser(
+        "collapse-hits",
+        help="Mark primary hits among overlapping sequence-local hits.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    collapse.add_argument(
+        "--hits",
+        required=True,
+        metavar="HITS_TSV",
+        help="HMMMPH-native hits.tsv produced by 'hmmmph annotate --out-dir'.",
+    )
+    collapse.add_argument(
+        "--output",
+        required=True,
+        metavar="OUTPUT_TSV",
+        help="Output TSV with an added is_primary column.",
+    )
+
+
 def _run_report(args: argparse.Namespace) -> None:
-    from hmmmph.report import write_report
+    from hmmmph.report import write_report, write_report_from_run_dir
 
     if args.verbose:
-        print(f"Generating report from {args.annotations} ...", flush=True)
-    write_report(
-        annotations_path=args.annotations,
-        motifs_path=args.motifs,
-        output_path=args.output,
-        pattern_groups=tuple(args.pattern_groups),
-    )
+        source = args.run_dir if args.run_dir is not None else args.annotations
+        print(f"Generating report from {source} ...", flush=True)
+    if args.run_dir is not None:
+        write_report_from_run_dir(
+            run_dir=args.run_dir,
+            output_path=args.output,
+            motifs_path=args.motifs,
+            pattern_groups=tuple(args.pattern_groups),
+        )
+    else:
+        if args.annotations is None or args.motifs is None:
+            raise SystemExit("report requires --run-dir or both --annotations and --motifs")
+        write_report(
+            annotations_path=args.annotations,
+            motifs_path=args.motifs,
+            output_path=args.output,
+            pattern_groups=tuple(args.pattern_groups),
+        )
     if args.verbose:
         print(f"Report written to {args.output}", flush=True)
+
+
+def _run_collapse_hits(args: argparse.Namespace) -> None:
+    from hmmmph.postprocessing import collapse_hits_file
+
+    collapse_hits_file(args.hits, args.output)
 
 
 def main() -> None:
@@ -560,3 +718,5 @@ def main() -> None:
         _run_annotate(args)
     elif args.command == "report":
         _run_report(args)
+    elif args.command == "collapse-hits":
+        _run_collapse_hits(args)

@@ -5,9 +5,10 @@ attribution maps from npz files, and write annotations to TSV.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import h5py
 import numpy as np
@@ -432,3 +433,142 @@ def write_annotations(
                     f"{seq_id}\t{ann.motif_name}\t{ann.start}\t{ann.end}"
                     f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}\n"
                 )
+
+
+def write_hits(
+    path: str | Path,
+    results: Iterable[tuple[str, list[Annotation]]],
+    motif_lengths: dict[str, int],
+) -> None:
+    """Write a sequence-local rich hit table.
+
+    The schema is intentionally HMMMPH-native and does not invent genomic
+    coordinates. ``rank_in_sequence`` is 1-based within each sequence after
+    sorting hits by start, end, and motif name.
+    """
+    path = Path(path)
+    with path.open("w") as fh:
+        fh.write(
+            "sequence_id\tstart\tend\tmotif_name\talpha\tlog_score"
+            "\tmotif_length\trank_in_sequence\n"
+        )
+        for seq_id, annotations in results:
+            anns = sorted(annotations, key=lambda a: (a.start, a.end, a.motif_name))
+            for rank, ann in enumerate(anns, start=1):
+                fh.write(
+                    f"{seq_id}\t{ann.start}\t{ann.end}\t{ann.motif_name}"
+                    f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}"
+                    f"\t{motif_lengths.get(ann.motif_name, ann.end - ann.start)}\t{rank}\n"
+                )
+
+
+def write_motif_data(path: str | Path, rows: Iterable[dict[str, Any]]) -> None:
+    """Write per-motif decoding metadata to TSV."""
+    path = Path(path)
+    columns = [
+        "motif_name",
+        "length",
+        "snr",
+        "mean_ic",
+        "informative_cols",
+        "decode_trim_start",
+        "decode_trim_end",
+        "decode_trim_source",
+    ]
+    with path.open("w") as fh:
+        fh.write("\t".join(columns) + "\n")
+        for row in rows:
+            values = [row.get(col, "") for col in columns]
+            fh.write("\t".join(_tsv_value(v) for v in values) + "\n")
+
+
+def write_summary(
+    path: str | Path,
+    results: Iterable[tuple[str, list[Annotation]]],
+    motif_names: Iterable[str],
+) -> None:
+    """Write per-motif count and alpha summary statistics."""
+    path = Path(path)
+    alphas_by_motif = {name: [] for name in motif_names}
+    seqs_by_motif = {name: set() for name in motif_names}
+    total_sequences = 0
+    for seq_id, anns in results:
+        total_sequences += 1
+        for ann in anns:
+            alphas_by_motif.setdefault(ann.motif_name, []).append(ann.alpha)
+            seqs_by_motif.setdefault(ann.motif_name, set()).add(seq_id)
+
+    columns = [
+        "motif_name",
+        "hit_count",
+        "sequence_count",
+        "hits_per_sequence",
+        "mean_alpha",
+        "median_alpha",
+        "alpha_p25",
+        "alpha_p75",
+    ]
+    with path.open("w") as fh:
+        fh.write("\t".join(columns) + "\n")
+        for name in motif_names:
+            alphas = np.array(alphas_by_motif.get(name, []), dtype=float)
+            hit_count = int(alphas.size)
+            row = {
+                "motif_name": name,
+                "hit_count": hit_count,
+                "sequence_count": len(seqs_by_motif.get(name, set())),
+                "hits_per_sequence": hit_count / total_sequences if total_sequences else 0.0,
+                "mean_alpha": float(alphas.mean()) if hit_count else 0.0,
+                "median_alpha": float(np.median(alphas)) if hit_count else 0.0,
+                "alpha_p25": float(np.percentile(alphas, 25)) if hit_count else 0.0,
+                "alpha_p75": float(np.percentile(alphas, 75)) if hit_count else 0.0,
+            }
+            fh.write("\t".join(_tsv_value(row[col]) for col in columns) + "\n")
+
+
+def write_parameters(path: str | Path, params: dict[str, Any]) -> None:
+    """Write run parameters as stable, JSON-serialisable metadata."""
+    path = Path(path)
+    with path.open("w") as fh:
+        json.dump(_json_ready(params), fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
+def write_run_outputs(
+    out_dir: str | Path,
+    results: list[tuple[str, list[Annotation]]],
+    motif_rows: list[dict[str, Any]],
+    parameters: dict[str, Any],
+) -> None:
+    """Write the HMMMPH-native output directory."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    motif_lengths = {str(row["motif_name"]): int(row["length"]) for row in motif_rows}
+    motif_names = [str(row["motif_name"]) for row in motif_rows]
+    write_annotations(out_path / "annotations.tsv", results)
+    write_hits(out_path / "hits.tsv", results, motif_lengths)
+    write_motif_data(out_path / "motif_data.tsv", motif_rows)
+    write_summary(out_path / "summary.tsv", results, motif_names)
+    write_parameters(out_path / "parameters.json", parameters)
+
+
+def _tsv_value(value: Any) -> str:
+    if isinstance(value, float | np.floating):
+        return f"{float(value):.6g}"
+    if isinstance(value, int | np.integer):
+        return str(int(value))
+    return str(value)
+
+
+def _json_ready(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return [_json_ready(v) for v in value.tolist()]
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(k): _json_ready(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(v) for v in value]
+    if isinstance(value, Path):
+        return str(value)
+    return value

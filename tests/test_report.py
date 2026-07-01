@@ -1,6 +1,7 @@
 """Tests for hmmmph.report."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import h5py
@@ -16,6 +17,7 @@ from hmmmph.report import (
     _logo_b64,
     _trim_cwm,
     write_report,
+    write_report_from_run_dir,
 )
 
 # ---------------------------------------------------------------------------
@@ -247,6 +249,34 @@ class TestWriteReport:
         write_report(tsv, h5, out)
         content = out.read_text()
         assert "Hits per sequence" in content
+
+    def test_write_report_from_run_dir_uses_parameters_motif_path(self, tmp_path):
+        h5, tsv, out = self._setup(tmp_path)
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        (run_dir / "annotations.tsv").write_text(tsv.read_text())
+        (run_dir / "hits.tsv").write_text(
+            "sequence_id\tstart\tend\tmotif_name\talpha\tlog_score"
+            "\tmotif_length\trank_in_sequence\n"
+        )
+        (run_dir / "motif_data.tsv").write_text("motif_name\tlength\n")
+        (run_dir / "summary.tsv").write_text("motif_name\thit_count\n")
+        (run_dir / "parameters.json").write_text(json.dumps({"inputs": {"motifs": str(h5)}}))
+
+        write_report_from_run_dir(run_dir, out)
+        content = out.read_text()
+        assert out.exists()
+        assert "Run Outputs" in content
+        assert "parameters.json" in content
+
+    def test_write_report_from_run_dir_accepts_motif_override(self, tmp_path):
+        h5, tsv, out = self._setup(tmp_path)
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        (run_dir / "annotations.tsv").write_text(tsv.read_text())
+
+        write_report_from_run_dir(run_dir, out, motifs_path=h5)
+        assert out.exists()
 
 
 # ---------------------------------------------------------------------------

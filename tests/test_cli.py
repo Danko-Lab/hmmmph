@@ -326,6 +326,25 @@ class TestParser:
         assert args.min_informative_cols == 4
         assert args.informative_ic_threshold == 0.75
 
+    def test_out_dir_flag(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--out-dir", "run",
+        ])
+        assert args.out_dir == "run"
+        assert args.output is None
+
+    def test_output_and_out_dir_flags(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz",
+            "--output", "out.tsv", "--out-dir", "run",
+        ])
+        assert args.output == "out.tsv"
+        assert args.out_dir == "run"
+
     def test_missing_required_arg_raises(self):
         parser = _build_parser()
         with pytest.raises(SystemExit):
@@ -362,6 +381,45 @@ class TestRunAnnotate:
         ])
         _run_annotate(args)
         assert out.exists()
+
+    def test_missing_output_and_out_dir_raises(self, tmp_path):
+        h5, attr, ohe, _out, _ = self._setup(tmp_path)
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+        ])
+        with pytest.raises(SystemExit, match="--output or --out-dir"):
+            _run_annotate(args)
+
+    def test_out_dir_writes_expected_files(self, tmp_path):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        run_dir = tmp_path / "run"
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+            "--output", str(out),
+            "--out-dir", str(run_dir),
+        ])
+        _run_annotate(args)
+        assert out.exists()
+        expected_files = [
+            "annotations.tsv",
+            "hits.tsv",
+            "motif_data.tsv",
+            "parameters.json",
+            "summary.tsv",
+        ]
+        for name in expected_files:
+            assert (run_dir / name).exists()
+        assert (run_dir / "annotations.tsv").read_text().splitlines()[0] == (
+            "sequence_id\tmotif_name\tstart\tend\talpha\tlog_score"
+        )
+        assert (run_dir / "hits.tsv").read_text().splitlines()[0] == (
+            "sequence_id\tstart\tend\tmotif_name\talpha\tlog_score"
+            "\tmotif_length\trank_in_sequence"
+        )
 
     def test_output_has_header(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path)
