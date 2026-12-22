@@ -5,6 +5,8 @@ over the emission model.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +15,7 @@ from typing import Callable
 
 import numpy as np
 
-from hmmmph.emission import _LOG2PI, _dot4_sliding_f32, _log_norm_cdf
+from hmmmph.emission import _LOG2PI, _log_norm_cdf
 from hmmmph.types import (
     Annotation,
     AttributionBatch,
@@ -21,6 +23,65 @@ from hmmmph.types import (
     Motif,
     unpack_bases_2bit_1d,
 )
+
+
+@contextlib.contextmanager
+def _single_thread_blas():
+    """Pin OpenBLAS / MKL thread pools to 1 while outer worker threads run SGEMM."""
+    try:
+        from threadpoolctl import threadpool_limits  # type: ignore[import-not-found]
+
+        with threadpool_limits(limits=1):
+            yield
+        return
+    except ImportError:
+        pass
+
+    restorers: list[tuple[Callable[[int], None], int]] = []
+    seen_libs: set[str] = set()
+    try:
+        with open("/proc/self/maps", "r") as fh:
+            for line in fh:
+                if ".so" not in line:
+                    continue
+                low = line.lower()
+                if "openblas" not in low and "mkl_rt" not in low:
+                    continue
+                path = line.strip().split()[-1]
+                if path in seen_libs:
+                    continue
+                seen_libs.add(path)
+                try:
+                    lib = ctypes.CDLL(path)
+                except OSError:
+                    continue
+                for get_sym, set_sym in (
+                    ("scipy_openblas_get_num_threads64_", "scipy_openblas_set_num_threads64_"),
+                    ("scipy_openblas_get_num_threads", "scipy_openblas_set_num_threads"),
+                    ("openblas_get_num_threads", "openblas_set_num_threads"),
+                    ("MKL_Get_Max_Threads", "MKL_Set_Num_Threads"),
+                ):
+                    getter = getattr(lib, get_sym, None)
+                    setter = getattr(lib, set_sym, None)
+                    if getter is not None and setter is not None:
+                        getter.restype = ctypes.c_int
+                        setter.argtypes = [ctypes.c_int]
+                        prev = int(getter())
+                        if prev > 1:
+                            setter(1)
+                            restorers.append((setter, prev))
+                        break
+    except OSError:
+        pass
+
+    try:
+        yield
+    finally:
+        for setter, prev in restorers:
+            try:
+                setter(prev)
+            except Exception:
+                pass
 
 try:
     import numba
@@ -572,29 +633,150 @@ def _viterbi_dp_two_state_grouped_scalar(
 _viterbi_dp_two_state_grouped = _njit(_viterbi_dp_two_state_grouped_scalar)
 
 
-def _decode_chunk_gb_f32_scalar(
+def _prep_minibatch_gb_scalar(
     attributions: np.ndarray,
     packed_bases: np.ndarray,
     start_idx: int,
-    end_idx: int,
+    n_batch: int,
+    max_L: int,
+    bg_log_freqs: np.ndarray,
+    w_hyp_inv_s2: float,
+    w_proj_inv_s2: float,
+    bg_const_active: float,
+    w_hyp_inv_s2_q: float,
+    w_proj_inv_s2_q: float,
+    bg_const_quiet: float,
+    seq_weight: float,
+    use_hyp: bool,
+    use_proj: bool,
+    use_seq: bool,
+    two_state_bg: bool,
+    base_mb: np.ndarray,
+    cs_hyp_mb: np.ndarray,
+    cs_proj_mb: np.ndarray,
+    bg_quiet_mb: np.ndarray,
+    bg_active_mb: np.ndarray,
+    X_hyp: np.ndarray,
+    X_proj: np.ndarray,
+    a_pad: np.ndarray,
+    p_pad: np.ndarray,
+) -> None:
+    """Unpack 2-bit DNA, compute prefix norms & bg tracks, and build im2col for B sequences."""
+    N = attributions.shape[2]
+    zero_f32 = np.float32(0.0)
+
+    for bi in range(n_batch):
+        seq_i = start_idx + bi
+        base_row = base_mb[bi]
+        unpack_bases_2bit_1d(packed_bases[seq_i], N, base_row)
+
+        cs_h = cs_hyp_mb[bi]
+        cs_p = cs_proj_mb[bi]
+        bg_a = bg_active_mb[bi]
+        bg_q = bg_quiet_mb[bi]
+        cs_h[0] = 0.0
+        cs_p[0] = 0.0
+
+        seq_attr = attributions[seq_i]
+        for i in range(N):
+            v0 = np.float32(seq_attr[0, i])
+            v1 = np.float32(seq_attr[1, i])
+            v2 = np.float32(seq_attr[2, i])
+            v3 = np.float32(seq_attr[3, i])
+            a_pad[0, i] = v0
+            a_pad[1, i] = v1
+            a_pad[2, i] = v2
+            a_pad[3, i] = v3
+
+            f0 = float(v0)
+            f1 = float(v1)
+            f2 = float(v2)
+            f3 = float(v3)
+            h_sq = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3
+
+            b = base_row[i]
+            p_pad[0, i] = zero_f32
+            p_pad[1, i] = zero_f32
+            p_pad[2, i] = zero_f32
+            p_pad[3, i] = zero_f32
+            if b == 0:
+                ov = f0
+                p_pad[0, i] = v0
+            elif b == 1:
+                ov = f1
+                p_pad[1, i] = v1
+            elif b == 2:
+                ov = f2
+                p_pad[2, i] = v2
+            else:
+                ov = f3
+                p_pad[3, i] = v3
+
+            o_sq = ov * ov
+            cs_h[i + 1] = cs_h[i] + h_sq
+            cs_p[i + 1] = cs_p[i] + o_sq
+
+            seq_bg = seq_weight * bg_log_freqs[b] if use_seq else 0.0
+            bg_a[i] = (
+                seq_bg
+                + bg_const_active
+                - 0.5 * (w_hyp_inv_s2 * h_sq + w_proj_inv_s2 * o_sq)
+            )
+            if two_state_bg:
+                bg_q[i] = (
+                    seq_bg
+                    + bg_const_quiet
+                    - 0.5 * (w_hyp_inv_s2_q * h_sq + w_proj_inv_s2_q * o_sq)
+                )
+
+        col_off = bi * N
+        if use_hyp:
+            for pos in range(max_L):
+                r_base = pos * 4
+                for ch in range(4):
+                    row = r_base + ch
+                    for i in range(N):
+                        X_hyp[row, col_off + i] = a_pad[ch, i + pos]
+        if use_proj:
+            for pos in range(max_L):
+                r_base = pos * 4
+                for ch in range(4):
+                    row = r_base + ch
+                    for i in range(N):
+                        X_proj[row, col_off + i] = p_pad[ch, i + pos]
+
+
+_prep_minibatch_gb = _njit(_prep_minibatch_gb_scalar)
+
+
+def _viterbi_minibatch_gb_scalar(
+    ih_all: np.ndarray,
+    ip_all: np.ndarray,
+    base_mb: np.ndarray,
+    cs_hyp_mb: np.ndarray,
+    cs_proj_mb: np.ndarray,
+    bg_quiet_mb: np.ndarray,
+    bg_active_mb: np.ndarray,
+    start_idx: int,
+    n_batch: int,
     lengths: np.ndarray,
     unique_lengths: np.ndarray,
     group_idx_by_motif: np.ndarray,
-    templates_f32: np.ndarray,
-    contrib_templates_f32: np.ndarray,
-    log_pwms_f32: np.ndarray,
-    f_sq_norms: np.ndarray,
-    c_sq_norms: np.ndarray,
-    alpha_mu: np.ndarray,
-    alpha_sigma: np.ndarray,
-    bg_log_freqs: np.ndarray,
-    s2_hyp: float,
-    s2_proj: float,
-    s2_quiet_hyp: float,
-    s2_quiet_proj: float,
-    w_proj: float,
-    w_hyp: float,
+    sgemm_motif_order: np.ndarray,
+    log_pwms_t: np.ndarray,
+    m_valid: np.ndarray,
+    m_v_post: np.ndarray,
+    m_inv_v_post: np.ndarray,
+    m_inv_sqrt_v_post: np.ndarray,
+    m_prior_const: np.ndarray,
+    m_bg_norm_win: np.ndarray,
+    m_mu_inv_tau2: np.ndarray,
+    w_hyp_inv_s2: float,
+    w_proj_inv_s2: float,
     seq_weight: float,
+    use_hyp: bool,
+    use_proj: bool,
+    use_seq: bool,
     allow_negative_alpha: bool,
     filter_negative_alpha: bool,
     min_alpha: float,
@@ -607,122 +789,27 @@ def _decode_chunk_gb_f32_scalar(
     log_aa: float,
     log_init_q: float,
     log_init_a: float,
+    group_best_val: np.ndarray,
+    group_best_raw: np.ndarray,
+    group_best_alpha: np.ndarray,
+    group_best_motif: np.ndarray,
+    best_q: np.ndarray,
+    best_a: np.ndarray,
+    back_q: np.ndarray,
+    back_a: np.ndarray,
+    tb_starts: np.ndarray,
+    tb_ends: np.ndarray,
+    tb_mot: np.ndarray,
+    tb_alpha: np.ndarray,
+    tb_score: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Fused zero-GIL chunk decoder for ``gaussian_bayes`` with 2-bit DNA & float32 SIMD.
-
-    For every sequence in ``[start_idx, end_idx)``:
-    1. Unpacks 2-bit DNA into L1 cache and builds contiguous float32 channel slices.
-    2. Computes all motif dot products via AVX2-vectorizable ``_dot4_sliding_f32``.
-    3. Streams directly into compact ``(G, N)`` length-grouped best tables (no ``(K, N)``
-       score/alpha matrices allocated!).
-    4. Runs length-grouped single- or two-state semi-Markov Viterbi DP + traceback.
-    """
+    """Consume SGEMM inner products with lazy branch-and-bound log_seq + Viterbi DP."""
     K = lengths.shape[0]
     G = unique_lengths.shape[0]
-    N = attributions.shape[2]
-    n_chunk = end_idx - start_idx
+    N = base_mb.shape[1]
     neg_inf = -np.inf
 
-    inv_s2_hyp = 1.0 / s2_hyp
-    inv_s2_proj = 1.0 / s2_proj
-    w_hyp_inv_s2 = w_hyp * inv_s2_hyp
-    w_proj_inv_s2 = w_proj * inv_s2_proj
-    norm_hyp_1 = -1.5 * (_LOG2PI + math.log(s2_hyp))
-    norm_proj_1 = -0.5 * (_LOG2PI + math.log(s2_proj))
-    bg_const_active = w_hyp * norm_hyp_1 + w_proj * norm_proj_1
-
-    inv_s2_q_hyp = 1.0 / s2_quiet_hyp
-    inv_s2_q_proj = 1.0 / s2_quiet_proj
-    w_hyp_inv_s2_q = w_hyp * inv_s2_q_hyp
-    w_proj_inv_s2_q = w_proj * inv_s2_q_proj
-    bg_const_quiet = (
-        w_hyp * (-1.5 * (_LOG2PI + math.log(s2_quiet_hyp)))
-        + w_proj * (-0.5 * (_LOG2PI + math.log(s2_quiet_proj)))
-    )
-
-    use_hyp = w_hyp > 0.0
-    use_proj = w_proj > 0.0
-    use_seq = seq_weight > 0.0
-
-    # Precompute per-motif Bayes constants ONCE per chunk
-    m_valid = np.zeros(K, dtype=np.uint8)
-    m_v_post = np.zeros(K, dtype=np.float64)
-    m_inv_v_post = np.zeros(K, dtype=np.float64)
-    m_inv_sqrt_v_post = np.zeros(K, dtype=np.float64)
-    m_prior_const = np.zeros(K, dtype=np.float64)
-    m_bg_norm_win = np.zeros(K, dtype=np.float64)
-    m_mu_inv_tau2 = np.zeros(K, dtype=np.float64)
-
-    for m in range(K):
-        L = lengths[m]
-        if L > N:
-            continue
-        f_sq = f_sq_norms[m]
-        c_sq = c_sq_norms[m]
-        if (use_hyp and f_sq <= 0.0) or (use_proj and c_sq <= 0.0):
-            continue
-        e_prec = w_hyp_inv_s2 * f_sq + w_proj_inv_s2 * c_sq
-        if e_prec <= 0.0:
-            continue
-        mu_m = alpha_mu[m]
-        tau_m = alpha_sigma[m]
-        inv_tau2 = 1.0 / (tau_m * tau_m)
-        inv_vp = e_prec + inv_tau2
-        vp = 1.0 / inv_vp
-        m_valid[m] = 1
-        m_v_post[m] = vp
-        m_inv_v_post[m] = inv_vp
-        m_inv_sqrt_v_post[m] = math.sqrt(inv_vp)
-        m_prior_const[m] = (
-            0.5 * math.log(vp * inv_tau2)
-            - 0.5 * mu_m * mu_m * inv_tau2
-            - _log_norm_cdf(mu_m / tau_m)
-        )
-        m_bg_norm_win[m] = L * bg_const_active
-        m_mu_inv_tau2[m] = mu_m * inv_tau2
-
-    # Reusable per-chunk L1/L2-resident scratch buffers (allocated ONCE per chunk)
-    base_buf = np.empty(N, dtype=np.uint8)
-    a0 = np.empty(N, dtype=np.float32)
-    a1 = np.empty(N, dtype=np.float32)
-    a2 = np.empty(N, dtype=np.float32)
-    a3 = np.empty(N, dtype=np.float32)
-    p0 = np.empty(N, dtype=np.float32)
-    p1 = np.empty(N, dtype=np.float32)
-    p2 = np.empty(N, dtype=np.float32)
-    p3 = np.empty(N, dtype=np.float32)
-    o0 = np.empty(N, dtype=np.float32)
-    o1 = np.empty(N, dtype=np.float32)
-    o2 = np.empty(N, dtype=np.float32)
-    o3 = np.empty(N, dtype=np.float32)
-
-    cs_hyp = np.empty(N + 1, dtype=np.float64)
-    cs_proj = np.empty(N + 1, dtype=np.float64)
-    bg_quiet = np.empty(N, dtype=np.float64)
-    bg_active = np.empty(N, dtype=np.float64)
-
-    inner_hyp_buf = np.empty(N, dtype=np.float32)
-    inner_proj_buf = np.empty(N, dtype=np.float32)
-    log_seq_buf = np.empty(N, dtype=np.float32)
-
-    group_best_val = np.empty((G, N), dtype=np.float64)
-    group_best_raw = np.empty((G, N), dtype=np.float64)
-    group_best_alpha = np.empty((G, N), dtype=np.float64)
-    group_best_motif = np.empty((G, N), dtype=np.int64)
-
-    best_q = np.empty(N + 1, dtype=np.float64)
-    best_a = np.empty(N + 1, dtype=np.float64)
-    back_q = np.empty(N + 1, dtype=np.int64)
-    back_a = np.empty(N + 1, dtype=np.int64)
-
-    tb_starts = np.empty(N, dtype=np.int64)
-    tb_ends = np.empty(N, dtype=np.int64)
-    tb_mot = np.empty(N, dtype=np.int64)
-    tb_alpha = np.empty(N, dtype=np.float64)
-    tb_score = np.empty(N, dtype=np.float64)
-
-    # Flat output arrays for all hits across the chunk (grow if needed)
-    cap = max(4096, n_chunk * 32)
+    cap = max(512, n_batch * 32)
     out_seq = np.empty(cap, dtype=np.int64)
     out_start = np.empty(cap, dtype=np.int64)
     out_end = np.empty(cap, dtype=np.int64)
@@ -731,96 +818,26 @@ def _decode_chunk_gb_f32_scalar(
     out_score = np.empty(cap, dtype=np.float64)
     n_total_hits = 0
 
-    zero_f32 = np.float32(0.0)
-    one_f32 = np.float32(1.0)
+    for bi in range(n_batch):
+        seq_i = start_idx + bi
+        col_off = bi * N
+        base_buf = base_mb[bi]
+        cs_hyp = cs_hyp_mb[bi]
+        cs_proj = cs_proj_mb[bi]
+        bg_quiet = bg_quiet_mb[bi]
+        bg_active = bg_active_mb[bi]
 
-    for seq_i in range(start_idx, end_idx):
-        unpack_bases_2bit_1d(packed_bases[seq_i], N, base_buf)
-
-        # Single pass: populate contiguous float32 channels, prefix sums, and bg tracks
-        cs_hyp[0] = 0.0
-        cs_proj[0] = 0.0
-        seq_attr = attributions[seq_i]
-        for i in range(N):
-            v0 = np.float32(seq_attr[0, i])
-            v1 = np.float32(seq_attr[1, i])
-            v2 = np.float32(seq_attr[2, i])
-            v3 = np.float32(seq_attr[3, i])
-            a0[i] = v0
-            a1[i] = v1
-            a2[i] = v2
-            a3[i] = v3
-
-            f0 = float(v0)
-            f1 = float(v1)
-            f2 = float(v2)
-            f3 = float(v3)
-            h_sq = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3
-
-            b = base_buf[i]
-            p0[i] = zero_f32
-            p1[i] = zero_f32
-            p2[i] = zero_f32
-            p3[i] = zero_f32
-            o0[i] = zero_f32
-            o1[i] = zero_f32
-            o2[i] = zero_f32
-            o3[i] = zero_f32
-            if b == 0:
-                ov = f0
-                p0[i] = v0
-                o0[i] = one_f32
-            elif b == 1:
-                ov = f1
-                p1[i] = v1
-                o1[i] = one_f32
-            elif b == 2:
-                ov = f2
-                p2[i] = v2
-                o2[i] = one_f32
-            else:
-                ov = f3
-                p3[i] = v3
-                o3[i] = one_f32
-
-            o_sq = ov * ov
-            cs_hyp[i + 1] = cs_hyp[i] + h_sq
-            cs_proj[i + 1] = cs_proj[i] + o_sq
-
-            seq_bg = seq_weight * bg_log_freqs[b] if use_seq else 0.0
-            bg_active[i] = (
-                seq_bg
-                + bg_const_active
-                - 0.5 * (w_hyp_inv_s2 * h_sq + w_proj_inv_s2 * o_sq)
-            )
-            if two_state_bg:
-                bg_quiet[i] = (
-                    seq_bg
-                    + bg_const_quiet
-                    - 0.5 * (w_hyp_inv_s2_q * h_sq + w_proj_inv_s2_q * o_sq)
-                )
-
-        # Reset compact (G, N) best-per-length tables
         for g in range(G):
             for i in range(N):
                 group_best_val[g, i] = neg_inf
                 group_best_motif[g, i] = -1
 
-        # Score all K motifs, streaming directly into (G, N) best tables
-        for m in range(K):
+        for row_idx in range(K):
+            m = sgemm_motif_order[row_idx]
             if m_valid[m] == 0:
                 continue
             L = lengths[m]
             n_valid = N - L + 1
-            if use_hyp:
-                _dot4_sliding_f32(a0, a1, a2, a3, templates_f32[m], L, n_valid, inner_hyp_buf)
-            if use_proj:
-                _dot4_sliding_f32(
-                    p0, p1, p2, p3, contrib_templates_f32[m], L, n_valid, inner_proj_buf
-                )
-            if use_seq:
-                _dot4_sliding_f32(o0, o1, o2, o3, log_pwms_f32[m], L, n_valid, log_seq_buf)
-
             g = group_idx_by_motif[m]
             vp = m_v_post[m]
             inv_vp = m_inv_v_post[m]
@@ -831,8 +848,9 @@ def _decode_chunk_gb_f32_scalar(
             lt_m = log_trans_eff[m]
 
             for start in range(n_valid):
-                ih = float(inner_hyp_buf[start]) if use_hyp else 0.0
-                ip = float(inner_proj_buf[start]) if use_proj else 0.0
+                c_pos = col_off + start
+                ih = float(ih_all[row_idx, c_pos]) if use_hyp else 0.0
+                ip = float(ip_all[row_idx, c_pos]) if use_proj else 0.0
                 if not allow_negative_alpha:
                     if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0):
                         continue
@@ -853,8 +871,20 @@ def _decode_chunk_gb_f32_scalar(
                     + 0.5 * alpha_map * alpha_map * inv_vp
                     + _log_norm_cdf(alpha_map * inv_svp)
                 )
-                ls = float(log_seq_buf[start]) if use_seq else 0.0
-                raw_score = seq_weight * ls + bg_attr_win + llr_attr
+                attr_score = bg_attr_win + llr_attr
+                upper_cand = attr_score + lt_m
+                # Exact branch-and-bound: log_pwms <= 0 so seq_weight * ls <= 0
+                if upper_cand <= group_best_val[g, start]:
+                    continue
+
+                if use_seq:
+                    ls = 0.0
+                    for pos in range(L):
+                        ls += log_pwms_t[m, pos, base_buf[start + pos]]
+                    raw_score = attr_score + seq_weight * ls
+                else:
+                    raw_score = attr_score
+
                 cand = raw_score + lt_m
                 if cand > group_best_val[g, start]:
                     group_best_val[g, start] = cand
@@ -1018,7 +1048,7 @@ def _decode_chunk_gb_f32_scalar(
     return out_seq, out_start, out_end, out_mot, out_alpha, out_score, n_total_hits
 
 
-_decode_chunk_gb_f32 = _njit(_decode_chunk_gb_f32_scalar)
+_viterbi_minibatch_gb = _njit(_viterbi_minibatch_gb_scalar)
 
 
 def _two_state_log_transitions(
@@ -1307,87 +1337,301 @@ class ViterbiDecoder:
             strands = self._motif_strands
             attrs_arr = batch.attributions
             packed_arr = batch.packed_bases
+            G = self.params.unique_lengths.shape[0]
+            n_buckets = ep.sgemm_bucket_L.shape[0]
+            max_L = int(ep.sgemm_bucket_L[n_buckets - 1]) if n_buckets > 0 else 0
+            use_hyp = w_hyp > 0.0
+            use_proj = w_proj > 0.0
+            use_seq = seq_weight > 0.0
+
+            w_hyp_inv_s2 = w_hyp / s2_hyp
+            w_proj_inv_s2 = w_proj / s2_proj
+            bg_const_active = (
+                w_hyp * (-1.5 * (_LOG2PI + math.log(s2_hyp)))
+                + w_proj * (-0.5 * (_LOG2PI + math.log(s2_proj)))
+            )
+            w_hyp_inv_s2_q = w_hyp / s2_quiet_hyp
+            w_proj_inv_s2_q = w_proj / s2_quiet_proj
+            bg_const_quiet = (
+                w_hyp * (-1.5 * (_LOG2PI + math.log(s2_quiet_hyp)))
+                + w_proj * (-0.5 * (_LOG2PI + math.log(s2_quiet_proj)))
+            )
+
+            # Precompute per-motif Bayes constants ONCE across the entire batch
+            m_valid = np.zeros(K, dtype=np.uint8)
+            m_v_post = np.zeros(K, dtype=np.float64)
+            m_inv_v_post = np.zeros(K, dtype=np.float64)
+            m_inv_sqrt_v_post = np.zeros(K, dtype=np.float64)
+            m_prior_const = np.zeros(K, dtype=np.float64)
+            m_bg_norm_win = np.zeros(K, dtype=np.float64)
+            m_mu_inv_tau2 = np.zeros(K, dtype=np.float64)
+            for m in range(K):
+                L_m = int(self.params.lengths[m])
+                if L_m > N:
+                    continue
+                f_sq = float(ep.f_sq_norms[m])
+                c_sq = float(ep.c_sq_norms[m])
+                if (use_hyp and f_sq <= 0.0) or (use_proj and c_sq <= 0.0):
+                    continue
+                e_prec = w_hyp_inv_s2 * f_sq + w_proj_inv_s2 * c_sq
+                if e_prec <= 0.0:
+                    continue
+                mu_m = float(mu_arr[m])
+                tau_m = float(sig_arr[m])
+                inv_tau2 = 1.0 / (tau_m * tau_m)
+                inv_vp = e_prec + inv_tau2
+                vp = 1.0 / inv_vp
+                m_valid[m] = 1
+                m_v_post[m] = vp
+                m_inv_v_post[m] = inv_vp
+                m_inv_sqrt_v_post[m] = math.sqrt(inv_vp)
+                m_prior_const[m] = (
+                    0.5 * math.log(vp * inv_tau2)
+                    - 0.5 * mu_m * mu_m * inv_tau2
+                    - _log_norm_cdf(mu_m / tau_m)
+                )
+                m_bg_norm_win[m] = L_m * bg_const_active
+                m_mu_inv_tau2[m] = mu_m * inv_tau2
+
+            # Pre-sliced contiguous bucket weight matrices for NumPy OpenBLAS SGEMM
+            bucket_specs: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
+            for b_idx in range(n_buckets):
+                k0 = int(ep.sgemm_bucket_k_offsets[b_idx])
+                k1 = int(ep.sgemm_bucket_k_offsets[b_idx + 1])
+                K_b = k1 - k0
+                D_b = 4 * int(ep.sgemm_bucket_L[b_idx])
+                w0 = int(ep.sgemm_bucket_w_offsets[b_idx])
+                w1 = int(ep.sgemm_bucket_w_offsets[b_idx + 1])
+                W_h = ep.sgemm_W_hyp[w0:w1].reshape((K_b, D_b))
+                W_p = ep.sgemm_W_proj[w0:w1].reshape((K_b, D_b))
+                bucket_specs.append((k0, k1, D_b, W_h, W_p))
+
+            mb_size = 8
+            tls_mb = threading.local()
+
+            def _get_mb_buffers():
+                bufs = getattr(tls_mb, "bufs", None)
+                if bufs is None:
+                    bufs = (
+                        np.empty((mb_size, N), dtype=np.uint8),
+                        np.empty((mb_size, N + 1), dtype=np.float64),
+                        np.empty((mb_size, N + 1), dtype=np.float64),
+                        np.empty((mb_size, N), dtype=np.float64),
+                        np.empty((mb_size, N), dtype=np.float64),
+                        np.empty(4 * max_L * mb_size * N, dtype=np.float32)
+                        if (use_hyp and max_L > 0)
+                        else np.empty(1, dtype=np.float32),
+                        np.empty(4 * max_L * mb_size * N, dtype=np.float32)
+                        if (use_proj and max_L > 0)
+                        else np.empty(1, dtype=np.float32),
+                        np.empty(K * mb_size * N, dtype=np.float32)
+                        if use_hyp
+                        else np.empty(1, dtype=np.float32),
+                        np.empty(K * mb_size * N, dtype=np.float32)
+                        if use_proj
+                        else np.empty(1, dtype=np.float32),
+                        np.zeros((4, N + max_L), dtype=np.float32),
+                        np.zeros((4, N + max_L), dtype=np.float32),
+                        np.empty((G, N), dtype=np.float64),
+                        np.empty((G, N), dtype=np.float64),
+                        np.empty((G, N), dtype=np.float64),
+                        np.empty((G, N), dtype=np.int64),
+                        np.empty(N + 1, dtype=np.float64),
+                        np.empty(N + 1, dtype=np.float64),
+                        np.empty(N + 1, dtype=np.int64),
+                        np.empty(N + 1, dtype=np.int64),
+                        np.empty(N, dtype=np.int64),
+                        np.empty(N, dtype=np.int64),
+                        np.empty(N, dtype=np.int64),
+                        np.empty(N, dtype=np.float64),
+                        np.empty(N, dtype=np.float64),
+                    )
+                    tls_mb.bufs = bufs
+                return bufs
+
+            dummy_2d = np.empty((1, 1), dtype=np.float32)
 
             def _decode_chunk_fused(
                 start_i: int, end_i: int
             ) -> list[tuple[str, list[Annotation]]]:
-                o_seq, o_st, o_en, o_mo, o_al, o_sc, n_h = _decode_chunk_gb_f32(
-                    attrs_arr,
-                    packed_arr,
-                    start_i,
-                    end_i,
-                    self.params.lengths,
-                    self.params.unique_lengths,
-                    self.params.group_idx_by_motif,
-                    ep.templates_f32,
-                    ep.contrib_templates_f32,
-                    ep.log_pwms_f32,
-                    ep.f_sq_norms,
-                    ep.c_sq_norms,
-                    mu_arr,
-                    sig_arr,
-                    bg_log_freqs,
-                    s2_hyp,
-                    s2_proj,
-                    s2_quiet_hyp,
-                    s2_quiet_proj,
-                    w_proj,
-                    w_hyp,
-                    float(seq_weight),
-                    allow_neg,
-                    filter_negative_alpha,
-                    float(min_alpha),
-                    two_state_bg,
-                    log_trans_eff,
-                    self.params.log_stay,
-                    log_qq,
-                    log_qa,
-                    log_aq,
-                    log_aa,
-                    log_init_q,
-                    log_init_a,
-                )
+                (
+                    base_mb,
+                    cs_hyp_mb,
+                    cs_proj_mb,
+                    bg_quiet_mb,
+                    bg_active_mb,
+                    X_hyp_flat,
+                    X_proj_flat,
+                    ih_flat,
+                    ip_flat,
+                    a_pad,
+                    p_pad,
+                    gb_val,
+                    gb_raw,
+                    gb_alpha,
+                    gb_mot,
+                    best_q,
+                    best_a,
+                    back_q,
+                    back_a,
+                    tb_st,
+                    tb_en,
+                    tb_mo,
+                    tb_al,
+                    tb_sc,
+                ) = _get_mb_buffers()
+
                 chunk_lists: list[list[Annotation]] = [[] for _ in range(end_i - start_i)]
-                for h_i in range(n_h):
-                    rel = int(o_seq[h_i]) - start_i
-                    m_i = int(o_mo[h_i])
-                    chunk_lists[rel].append(
-                        Annotation(
-                            motif_name=names[m_i],
-                            start=int(o_st[h_i]),
-                            end=int(o_en[h_i]),
-                            alpha=float(o_al[h_i]),
-                            log_score=float(o_sc[h_i]),
-                            strand=strands[m_i],
-                        )
+                pos = start_i
+                while pos < end_i:
+                    B = min(mb_size, end_i - pos)
+                    cols = B * N
+                    X_h = (
+                        X_hyp_flat[: 4 * max_L * cols].reshape((4 * max_L, cols))
+                        if (use_hyp and max_L > 0)
+                        else dummy_2d
                     )
+                    X_p = (
+                        X_proj_flat[: 4 * max_L * cols].reshape((4 * max_L, cols))
+                        if (use_proj and max_L > 0)
+                        else dummy_2d
+                    )
+                    ih_v = ih_flat[: K * cols].reshape((K, cols)) if use_hyp else dummy_2d
+                    ip_v = ip_flat[: K * cols].reshape((K, cols)) if use_proj else dummy_2d
+
+                    _prep_minibatch_gb(
+                        attrs_arr,
+                        packed_arr,
+                        pos,
+                        B,
+                        max_L,
+                        bg_log_freqs,
+                        w_hyp_inv_s2,
+                        w_proj_inv_s2,
+                        bg_const_active,
+                        w_hyp_inv_s2_q,
+                        w_proj_inv_s2_q,
+                        bg_const_quiet,
+                        float(seq_weight),
+                        use_hyp,
+                        use_proj,
+                        use_seq,
+                        two_state_bg,
+                        base_mb,
+                        cs_hyp_mb,
+                        cs_proj_mb,
+                        bg_quiet_mb,
+                        bg_active_mb,
+                        X_h,
+                        X_p,
+                        a_pad,
+                        p_pad,
+                    )
+
+                    # Bucketed BLAS-3 float32 SGEMM via NumPy OpenBLAS (zero scipy, releases GIL)
+                    for k0, k1, D_b, W_h, W_p in bucket_specs:
+                        if use_hyp:
+                            np.matmul(W_h, X_h[:D_b], out=ih_v[k0:k1])
+                        if use_proj:
+                            np.matmul(W_p, X_p[:D_b], out=ip_v[k0:k1])
+
+                    o_seq, o_st, o_en, o_mo, o_al, o_sc, n_h = _viterbi_minibatch_gb(
+                        ih_v,
+                        ip_v,
+                        base_mb,
+                        cs_hyp_mb,
+                        cs_proj_mb,
+                        bg_quiet_mb,
+                        bg_active_mb,
+                        pos,
+                        B,
+                        self.params.lengths,
+                        self.params.unique_lengths,
+                        self.params.group_idx_by_motif,
+                        ep.sgemm_motif_order,
+                        ep.log_pwms_t,
+                        m_valid,
+                        m_v_post,
+                        m_inv_v_post,
+                        m_inv_sqrt_v_post,
+                        m_prior_const,
+                        m_bg_norm_win,
+                        m_mu_inv_tau2,
+                        w_hyp_inv_s2,
+                        w_proj_inv_s2,
+                        float(seq_weight),
+                        use_hyp,
+                        use_proj,
+                        use_seq,
+                        allow_neg,
+                        filter_negative_alpha,
+                        float(min_alpha),
+                        two_state_bg,
+                        log_trans_eff,
+                        self.params.log_stay,
+                        log_qq,
+                        log_qa,
+                        log_aq,
+                        log_aa,
+                        log_init_q,
+                        log_init_a,
+                        gb_val,
+                        gb_raw,
+                        gb_alpha,
+                        gb_mot,
+                        best_q,
+                        best_a,
+                        back_q,
+                        back_a,
+                        tb_st,
+                        tb_en,
+                        tb_mo,
+                        tb_al,
+                        tb_sc,
+                    )
+                    for h_i in range(n_h):
+                        rel = int(o_seq[h_i]) - start_i
+                        m_i = int(o_mo[h_i])
+                        chunk_lists[rel].append(
+                            Annotation(
+                                motif_name=names[m_i],
+                                start=int(o_st[h_i]),
+                                end=int(o_en[h_i]),
+                                alpha=float(o_al[h_i]),
+                                log_score=float(o_sc[h_i]),
+                                strand=strands[m_i],
+                            )
+                        )
+                    pos += B
+
                 return [
                     (seq_ids[start_i + rel], anns) for rel, anns in enumerate(chunk_lists)
                 ]
 
-            first_res = _decode_chunk_fused(0, 1)
-            if progress_cb is not None:
-                progress_cb(1)
-            if n_seqs == 1:
-                return first_res
+            with _single_thread_blas():
+                first_res = _decode_chunk_fused(0, 1)
+                if progress_cb is not None:
+                    progress_cb(1)
+                if n_seqs == 1:
+                    return first_res
 
-            step = max(1, int(chunk_size))
-            ranges = [(s, min(s + step, n_seqs)) for s in range(1, n_seqs, step)]
-            results: list[tuple[str, list[Annotation]]] = list(first_res)
-            if n_workers <= 1:
-                for s, e in ranges:
-                    chunk_out = _decode_chunk_fused(s, e)
-                    results.extend(chunk_out)
-                    if progress_cb is not None:
-                        progress_cb(e - s)
-            else:
-                with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                    for chunk_out in pool.map(
-                        lambda r: _decode_chunk_fused(r[0], r[1]), ranges
-                    ):
+                step = max(1, int(chunk_size))
+                ranges = [(s, min(s + step, n_seqs)) for s in range(1, n_seqs, step)]
+                results: list[tuple[str, list[Annotation]]] = list(first_res)
+                if n_workers <= 1:
+                    for s, e in ranges:
+                        chunk_out = _decode_chunk_fused(s, e)
                         results.extend(chunk_out)
                         if progress_cb is not None:
-                            progress_cb(len(chunk_out))
+                            progress_cb(e - s)
+                else:
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        for chunk_out in pool.map(
+                            lambda r: _decode_chunk_fused(r[0], r[1]), ranges
+                        ):
+                            results.extend(chunk_out)
+                            if progress_cb is not None:
+                                progress_cb(len(chunk_out))
             return results
 
         tls = threading.local()

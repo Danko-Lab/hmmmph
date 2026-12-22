@@ -16,13 +16,12 @@ from __future__ import annotations
 
 import base64
 import csv
+import html as _html
 import io
-import multiprocessing
 import resource
 import sys
 import time
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
 from datetime import date as _date
 from functools import lru_cache
 from pathlib import Path
@@ -345,56 +344,118 @@ def _logo_b64(cwm: np.ndarray, height_inches: float = 1.5, *, trim: bool = True)
     return base64.b64encode(svg.encode("utf-8")).decode("ascii")
 
 
-def _render_motif_plots_worker(
-    task: tuple[str, np.ndarray, list[int], MotifMetaplot | None, str],
-) -> tuple[str, str, str, str, str]:
-    """Render per-motif Matplotlib PNGs (metaplot thumb/full, alpha & hits/seq hists)."""
-    name, alphas, hps_counts, mp, signal_label = task
-    mp_thumb = (
-        _metaplot_b64(mp, signal_label=signal_label, thumbnail=True) if mp is not None else ""
+def _fmt_tick(v: float) -> str:
+    """Format a compact human-readable axis tick value."""
+    av = abs(v)
+    if av == 0.0:
+        return "0"
+    if av >= 10000.0:
+        return f"{v / 1000.0:.0f}k"
+    if av >= 100.0:
+        return f"{v:.0f}"
+    if av >= 1.0:
+        return f"{v:.2g}"
+    return f"{v:.2g}"
+
+
+def _svg_hist_b64(
+    values: np.ndarray,
+    *,
+    n_bins: int,
+    color: str,
+    xlabel: str,
+    ylabel: str,
+    width: float = 340.0,
+    height: float = 190.0,
+) -> str:
+    """Render a crisp pure-Python vector SVG histogram as base64."""
+    ml, mr, mt, mb = 48.0, 12.0, 12.0, 34.0
+    pw = width - ml - mr
+    ph = height - mt - mb
+    elems: list[str] = [
+        f'<line x1="{ml:.1f}" y1="{mt:.1f}" x2="{ml:.1f}" y2="{mt + ph:.1f}" '
+        'stroke="#333" stroke-width="1"/>',
+        f'<line x1="{ml:.1f}" y1="{mt + ph:.1f}" x2="{ml + pw:.1f}" y2="{mt + ph:.1f}" '
+        'stroke="#333" stroke-width="1"/>',
+    ]
+
+    if values.size > 0:
+        vmin = float(values.min())
+        vmax = float(values.max())
+        if vmax <= vmin:
+            vmax = vmin + 1.0
+        counts, edges = np.histogram(values, bins=max(1, n_bins), range=(vmin, vmax))
+        cmax = max(1, int(counts.max()))
+        x_span = edges[-1] - edges[0]
+        for i, cnt in enumerate(counts):
+            if cnt <= 0:
+                continue
+            x0 = ml + (float(edges[i]) - float(edges[0])) / x_span * pw
+            x1 = ml + (float(edges[i + 1]) - float(edges[0])) / x_span * pw
+            bw = max(0.8, x1 - x0 - 0.6)
+            bh = (cnt / cmax) * ph
+            y0 = mt + ph - bh
+            elems.append(
+                f'<rect x="{x0:.2f}" y="{y0:.2f}" width="{bw:.2f}" height="{bh:.2f}" '
+                f'fill="{color}" stroke="#fff" stroke-width="0.5"/>'
+            )
+
+        # X ticks (4 evenly spaced)
+        for frac in (0.0, 0.333, 0.667, 1.0):
+            xv = vmin + frac * (vmax - vmin)
+            xp = ml + frac * pw
+            elems.append(
+                f'<line x1="{xp:.1f}" y1="{mt + ph:.1f}" x2="{xp:.1f}" y2="{mt + ph + 3.5:.1f}" '
+                'stroke="#333" stroke-width="0.8"/>'
+                f'<text x="{xp:.1f}" y="{mt + ph + 13.5:.1f}" text-anchor="middle" '
+                f'font-size="9" fill="#444">{_fmt_tick(xv)}</text>'
+            )
+        # Y ticks (0, mid, max)
+        for frac in (0.0, 0.5, 1.0):
+            yv = frac * cmax
+            yp = mt + ph - frac * ph
+            elems.append(
+                f'<line x1="{ml - 3.5:.1f}" y1="{yp:.1f}" x2="{ml:.1f}" y2="{yp:.1f}" '
+                'stroke="#333" stroke-width="0.8"/>'
+                f'<text x="{ml - 6.0:.1f}" y="{yp + 3.0:.1f}" text-anchor="end" '
+                f'font-size="9" fill="#444">{_fmt_tick(yv)}</text>'
+            )
+    else:
+        elems.append(
+            f'<text x="{ml + pw * 0.5:.1f}" y="{mt + ph * 0.5:.1f}" text-anchor="middle" '
+            'font-size="10" fill="#999">No hits</text>'
+        )
+
+    xl_esc = _html.escape(xlabel)
+    yl_esc = _html.escape(ylabel)
+    elems.append(
+        f'<text x="{ml + pw * 0.5:.1f}" y="{height - 5.0:.1f}" text-anchor="middle" '
+        f'font-size="10" fill="#222">{xl_esc}</text>'
+        f'<text x="12" y="{mt + ph * 0.5:.1f}" text-anchor="middle" font-size="10" '
+        f'fill="#222" transform="rotate(-90 12 {mt + ph * 0.5:.1f})">{yl_esc}</text>'
     )
-    mp_full = (
-        _metaplot_b64(mp, signal_label=signal_label, thumbnail=False) if mp is not None else ""
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0f}" height="{height:.0f}" '
+        f'viewBox="0 0 {width:.0f} {height:.0f}" '
+        'font-family="-apple-system,BlinkMacSystemFont,sans-serif">'
+        f"{''.join(elems)}</svg>"
     )
-    alpha_h = _alpha_hist_b64(alphas)
-    hps_h = _hits_per_seq_hist_b64(hps_counts)
-    return name, mp_thumb, mp_full, alpha_h, hps_h
+    return base64.b64encode(svg.encode("utf-8")).decode("ascii")
 
 
 def _alpha_hist_b64(alphas: np.ndarray) -> str:
-    fig, ax = plt.subplots(figsize=(4, 2.2))
-    if len(alphas) > 0:
-        ax.hist(
-            alphas,
-            bins=min(50, max(5, len(alphas) // 5)),
-            color="#4C8BB5",
-            edgecolor="white",
-            linewidth=0.5,
-        )
-    ax.set_xlabel("α", fontsize=9)
-    ax.set_ylabel("Count", fontsize=9)
-    ax.tick_params(labelsize=8)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    fig.tight_layout(pad=0.4)
-    return _fig_to_b64(fig)
+    arr = np.asarray(alphas, dtype=np.float64)
+    n_bins = min(50, max(5, len(arr) // 5)) if len(arr) > 0 else 5
+    return _svg_hist_b64(arr, n_bins=n_bins, color="#4C8BB5", xlabel="α", ylabel="Count")
 
 
 def _hits_per_seq_hist_b64(counts: list[int]) -> str:
-    """Histogram of per-sequence hit counts for a single motif."""
-    fig, ax = plt.subplots(figsize=(4, 2.2))
-    if counts:
-        arr = np.array(counts)
-        max_val = int(arr.max())
-        bins = min(max_val + 1, 30)
-        ax.hist(arr, bins=bins, color="#E87C53", edgecolor="white", linewidth=0.5)
-    ax.set_xlabel("Hits per sequence", fontsize=9)
-    ax.set_ylabel("Sequences", fontsize=9)
-    ax.tick_params(labelsize=8)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    fig.tight_layout(pad=0.4)
-    return _fig_to_b64(fig)
+    """Histogram of per-sequence hit counts for a single motif (vector SVG)."""
+    arr = np.asarray(counts, dtype=np.float64) if counts else np.empty(0, dtype=np.float64)
+    n_bins = min(int(arr.max()) + 1, 30) if arr.size > 0 else 5
+    return _svg_hist_b64(
+        arr, n_bins=n_bins, color="#E87C53", xlabel="Hits per sequence", ylabel="Sequences"
+    )
 
 
 def _hit_density_hist_b64(total_hits_per_seq: list[int]) -> str:
@@ -546,93 +607,177 @@ def _metaplot_b64(
     signal_label: str = "Signal",
     thumbnail: bool = False,
 ) -> str:
-    """Render a hit-centered signal metaplot (stranded or unstranded) to base64 PNG."""
+    """Render a hit-centered signal metaplot (stranded or unstranded) to base64 SVG."""
     x = mp.positions
+    flank = max(1, int(mp.flank))
     half_m = 0.5 * mp.motif_length
 
     if thumbnail:
-        fig, ax = plt.subplots(figsize=(2.4, 0.9))
-        if mp.n_hits_used > 0:
-            if half_m > 0:
-                ax.axvspan(-half_m, half_m, color="#e9ecef", alpha=0.9, zorder=0)
-            ax.axvline(0.0, color="#adb5bd", linestyle=":", linewidth=0.6, zorder=1)
-            ax.plot(x, mp.sense, color="#1f77b4", linewidth=1.0, zorder=3)
-            ax.fill_between(x, 0.0, mp.sense, color="#1f77b4", alpha=0.22, zorder=2)
-            if mp.stranded and mp.antisense is not None:
-                neg_a = -mp.antisense
-                ax.plot(x, neg_a, color="#d62839", linewidth=1.0, zorder=3)
-                ax.fill_between(x, 0.0, neg_a, color="#d62839", alpha=0.22, zorder=2)
-                ax.axhline(0.0, color="#333", linewidth=0.5, zorder=2)
-        else:
-            ax.text(0.5, 0.5, "n=0", ha="center", va="center", transform=ax.transAxes, fontsize=7)
-        ax.set_xlim(-mp.flank, mp.flank)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        for spine in ax.spines.values():
-            spine.set_visible(False)
-        fig.tight_layout(pad=0.05)
-        return _fig_to_b64(fig, dpi=90)
-
-    fig, ax = plt.subplots(figsize=(5.4, 2.7))
-    if mp.n_hits_used > 0:
-        if half_m > 0:
-            ax.axvspan(-half_m, half_m, color="#e9ecef", alpha=0.85, zorder=0, label="Motif core")
-        ax.axvline(0.0, color="#868e96", linestyle=":", linewidth=0.8, zorder=1)
-        ax.plot(
-            x,
-            mp.sense,
-            color="#1f77b4",
-            linewidth=1.5,
-            label="Sense (+)" if mp.stranded else "Mean signal",
-            zorder=4,
-        )
-        ax.fill_between(x, 0.0, mp.sense, color="#1f77b4", alpha=0.16, zorder=2)
-        ax.fill_between(
-            x,
-            mp.sense - mp.sense_sem,
-            mp.sense + mp.sense_sem,
-            color="#1f77b4",
-            alpha=0.28,
-            linewidth=0,
-            zorder=3,
-        )
-        if mp.stranded and mp.antisense is not None and mp.antisense_sem is not None:
-            neg_a = -mp.antisense
-            ax.plot(x, neg_a, color="#d62839", linewidth=1.5, label="Antisense (−)", zorder=4)
-            ax.fill_between(x, 0.0, neg_a, color="#d62839", alpha=0.16, zorder=2)
-            ax.fill_between(
-                x,
-                neg_a - mp.antisense_sem,
-                neg_a + mp.antisense_sem,
-                color="#d62839",
-                alpha=0.28,
-                linewidth=0,
-                zorder=3,
-            )
-            ax.axhline(0.0, color="#222", linewidth=0.7, zorder=2)
-        ax.legend(fontsize=7.5, frameon=False, loc="upper right")
+        w, h = 190.0, 68.0
+        ml, mr, mt, mb = 3.0, 3.0, 4.0, 4.0
     else:
-        ax.text(
-            0.5,
-            0.5,
-            "No in-bounds hits for metaplot",
-            ha="center",
-            va="center",
-            transform=ax.transAxes,
-            fontsize=8.5,
-            color="#888",
+        w, h = 440.0, 225.0
+        ml, mr, mt, mb = 52.0, 14.0, 22.0, 36.0
+
+    pw = w - ml - mr
+    ph = h - mt - mb
+    elems: list[str] = []
+
+    if mp.n_hits_used > 0 and x.size > 0:
+        has_anti = bool(mp.stranded and mp.antisense is not None)
+        if has_anti:
+            assert mp.antisense is not None
+            neg_a = -mp.antisense
+            if not thumbnail and mp.antisense_sem is not None:
+                y_hi = max(0.0, float((mp.sense + mp.sense_sem).max()))
+                y_lo = min(0.0, float((neg_a - mp.antisense_sem).min()))
+            else:
+                y_hi = max(0.0, float(mp.sense.max()))
+                y_lo = min(0.0, float(neg_a.min()))
+        else:
+            neg_a = None
+            if not thumbnail:
+                y_hi = max(0.0, float((mp.sense + mp.sense_sem).max()))
+                y_lo = min(0.0, float((mp.sense - mp.sense_sem).min()))
+            else:
+                y_hi = max(0.0, float(mp.sense.max()))
+                y_lo = min(0.0, float(mp.sense.min()))
+
+        if y_hi <= y_lo:
+            y_hi = y_lo + 1.0
+        pad_v = 0.06 * (y_hi - y_lo)
+        y_hi += pad_v
+        if y_lo < 0.0:
+            y_lo -= pad_v
+        y_span = y_hi - y_lo
+
+        xs = ml + (x + flank) / (2.0 * flank) * pw
+        zero_y = mt + (y_hi - 0.0) / y_span * ph
+        center_x = ml + 0.5 * pw
+
+        if half_m > 0:
+            rx0 = ml + (max(-flank, -half_m) + flank) / (2.0 * flank) * pw
+            rx1 = ml + (min(flank, half_m) + flank) / (2.0 * flank) * pw
+            elems.append(
+                f'<rect x="{rx0:.1f}" y="{mt:.1f}" width="{max(1.0, rx1 - rx0):.1f}" '
+                f'height="{ph:.1f}" fill="#e9ecef" opacity="0.88"/>'
+            )
+
+        elems.append(
+            f'<line x1="{center_x:.1f}" y1="{mt:.1f}" x2="{center_x:.1f}" y2="{mt + ph:.1f}" '
+            'stroke="#868e96" stroke-width="0.8" stroke-dasharray="2,2"/>'
         )
 
-    ax.set_xlim(-mp.flank, mp.flank)
-    ax.set_xlabel("Distance from motif center (bp, 5' → 3')", fontsize=8.5)
-    ax.set_ylabel(signal_label, fontsize=8.5)
-    mode_tag = "stranded" if mp.stranded else "unstranded"
-    ax.set_title(f"Hit-centered metaplot ({mode_tag}, n = {mp.n_hits_used:,})", fontsize=9)
-    ax.tick_params(labelsize=8)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    fig.tight_layout(pad=0.45)
-    return _fig_to_b64(fig)
+        # Sense curve + fill + optional ±SEM band
+        ys_s = mt + (y_hi - mp.sense) / y_span * ph
+        pts_s = " ".join(f"{px:.1f},{py:.1f}" for px, py in zip(xs, ys_s))
+        fill_s = f"{xs[0]:.1f},{zero_y:.1f} {pts_s} {xs[-1]:.1f},{zero_y:.1f}"
+        elems.append(
+            f'<polygon points="{fill_s}" fill="#1f77b4" '
+            f'opacity="{"0.22" if thumbnail else "0.15"}"/>'
+        )
+        if not thumbnail:
+            ys_hi = mt + (y_hi - (mp.sense + mp.sense_sem)) / y_span * ph
+            ys_lo = mt + (y_hi - (mp.sense - mp.sense_sem)) / y_span * ph
+            band_s = (
+                " ".join(f"{px:.1f},{py:.1f}" for px, py in zip(xs, ys_hi))
+                + " "
+                + " ".join(f"{px:.1f},{py:.1f}" for px, py in zip(xs[::-1], ys_lo[::-1]))
+            )
+            elems.append(f'<polygon points="{band_s}" fill="#1f77b4" opacity="0.26"/>')
+        elems.append(
+            f'<polyline points="{pts_s}" fill="none" stroke="#1f77b4" '
+            f'stroke-width="{"1.1" if thumbnail else "1.5"}"/>'
+        )
+
+        if has_anti and neg_a is not None:
+            ys_a = mt + (y_hi - neg_a) / y_span * ph
+            pts_a = " ".join(f"{px:.1f},{py:.1f}" for px, py in zip(xs, ys_a))
+            fill_a = f"{xs[0]:.1f},{zero_y:.1f} {pts_a} {xs[-1]:.1f},{zero_y:.1f}"
+            elems.append(
+                f'<polygon points="{fill_a}" fill="#d62839" '
+                f'opacity="{"0.22" if thumbnail else "0.15"}"/>'
+            )
+            if not thumbnail and mp.antisense_sem is not None:
+                ya_hi = mt + (y_hi - (neg_a + mp.antisense_sem)) / y_span * ph
+                ya_lo = mt + (y_hi - (neg_a - mp.antisense_sem)) / y_span * ph
+                band_a = (
+                    " ".join(f"{px:.1f},{py:.1f}" for px, py in zip(xs, ya_hi))
+                    + " "
+                    + " ".join(f"{px:.1f},{py:.1f}" for px, py in zip(xs[::-1], ya_lo[::-1]))
+                )
+                elems.append(f'<polygon points="{band_a}" fill="#d62839" opacity="0.26"/>')
+            elems.append(
+                f'<polyline points="{pts_a}" fill="none" stroke="#d62839" '
+                f'stroke-width="{"1.1" if thumbnail else "1.5"}"/>'
+            )
+            elems.append(
+                f'<line x1="{ml:.1f}" y1="{zero_y:.1f}" x2="{ml + pw:.1f}" y2="{zero_y:.1f}" '
+                'stroke="#222" stroke-width="0.6"/>'
+            )
+
+        if not thumbnail:
+            elems.append(
+                f'<line x1="{ml:.1f}" y1="{mt:.1f}" x2="{ml:.1f}" y2="{mt + ph:.1f}" '
+                'stroke="#333" stroke-width="1"/>'
+                f'<line x1="{ml:.1f}" y1="{mt + ph:.1f}" x2="{ml + pw:.1f}" y2="{mt + ph:.1f}" '
+                'stroke="#333" stroke-width="1"/>'
+            )
+            for xv in (-flank, -flank // 2, 0, flank // 2, flank):
+                xp = ml + (xv + flank) / (2.0 * flank) * pw
+                elems.append(
+                    f'<line x1="{xp:.1f}" y1="{mt + ph:.1f}" x2="{xp:.1f}" '
+                    f'y2="{mt + ph + 3.5:.1f}" stroke="#333" stroke-width="0.8"/>'
+                    f'<text x="{xp:.1f}" y="{mt + ph + 14.0:.1f}" text-anchor="middle" '
+                    f'font-size="9" fill="#444">{xv}</text>'
+                )
+            y_ticks = (y_lo, 0.0, y_hi) if y_lo < 0.0 else (0.0, 0.5 * y_hi, y_hi)
+            for yv in y_ticks:
+                yp = mt + (y_hi - yv) / y_span * ph
+                elems.append(
+                    f'<line x1="{ml - 3.5:.1f}" y1="{yp:.1f}" x2="{ml:.1f}" y2="{yp:.1f}" '
+                    'stroke="#333" stroke-width="0.8"/>'
+                    f'<text x="{ml - 6.0:.1f}" y="{yp + 3.0:.1f}" text-anchor="end" '
+                    f'font-size="9" fill="#444">{_fmt_tick(yv)}</text>'
+                )
+            mode_tag = "stranded" if mp.stranded else "unstranded"
+            sl_esc = _html.escape(signal_label)
+            elems.append(
+                f'<text x="{ml:.1f}" y="13" font-size="9.5" fill="#444">'
+                f"Hit-centered metaplot ({mode_tag}, n = {mp.n_hits_used:,}, ±SEM)</text>"
+                f'<text x="{ml + pw * 0.5:.1f}" y="{h - 5.0:.1f}" text-anchor="middle" '
+                "font-size=\"10\" fill=\"#222\">Distance from motif center (bp, 5' → 3')</text>"
+                f'<text x="13" y="{mt + ph * 0.5:.1f}" text-anchor="middle" font-size="10" '
+                f'fill="#222" transform="rotate(-90 13 {mt + ph * 0.5:.1f})">{sl_esc}</text>'
+            )
+            lx = ml + pw - 92.0
+            elems.append(
+                f'<line x1="{lx:.1f}" y1="{mt + 8:.1f}" x2="{lx + 14:.1f}" y2="{mt + 8:.1f}" '
+                'stroke="#1f77b4" stroke-width="1.8"/>'
+                f'<text x="{lx + 18:.1f}" y="{mt + 11:.1f}" font-size="8.5" fill="#222">'
+                f'{"Sense (+)" if has_anti else "Mean signal"}</text>'
+            )
+            if has_anti:
+                elems.append(
+                    f'<line x1="{lx:.1f}" y1="{mt + 20:.1f}" x2="{lx + 14:.1f}" '
+                    f'y2="{mt + 20:.1f}" stroke="#d62839" stroke-width="1.8"/>'
+                    f'<text x="{lx + 18:.1f}" y="{mt + 23:.1f}" font-size="8.5" fill="#222">'
+                    "Antisense (−)</text>"
+                )
+    else:
+        msg = "n=0" if thumbnail else "No in-bounds hits for metaplot"
+        elems.append(
+            f'<text x="{w * 0.5:.1f}" y="{h * 0.5:.1f}" text-anchor="middle" '
+            f'font-size="{"8" if thumbnail else "10"}" fill="#888">{msg}</text>'
+        )
+
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w:.0f}" height="{h:.0f}" '
+        f'viewBox="0 0 {w:.0f} {h:.0f}" '
+        'font-family="-apple-system,BlinkMacSystemFont,sans-serif">'
+        f"{''.join(elems)}</svg>"
+    )
+    return base64.b64encode(svg.encode("utf-8")).decode("ascii")
 
 
 def _cooccurrence_b64(matrix: np.ndarray, names: list[str]) -> str:
@@ -984,7 +1129,7 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
     {% if row.metaplot_thumb_b64 %}
     <img
       class="mp-thumb"
-      src="data:image/png;base64,{{ row.metaplot_thumb_b64 }}"
+      src="data:image/svg+xml;base64,{{ row.metaplot_thumb_b64 }}"
       alt="{{ row.name }} metaplot"
     >
     {% else %}—{% endif %}
@@ -1091,7 +1236,7 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
       <h3>Hit-Centered Signal Metaplot</h3>
       <img
         class="metaplot"
-        src="data:image/png;base64,{{ motif.metaplot_b64 }}"
+        src="data:image/svg+xml;base64,{{ motif.metaplot_b64 }}"
         alt="{{ motif.name }} signal metaplot"
       >
     </div>
@@ -1100,7 +1245,7 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
       <h3>Alpha distribution</h3>
       <img
         class="hist"
-        src="data:image/png;base64,{{ motif.alpha_hist_b64 }}"
+        src="data:image/svg+xml;base64,{{ motif.alpha_hist_b64 }}"
         alt="alpha distribution"
       >
     </div>
@@ -1108,7 +1253,7 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
       <h3>Hits per sequence</h3>
       <img
         class="hist"
-        src="data:image/png;base64,{{ motif.hits_per_seq_hist_b64 }}"
+        src="data:image/svg+xml;base64,{{ motif.hits_per_seq_hist_b64 }}"
         alt="hits per sequence"
       >
     </div>
@@ -1405,37 +1550,23 @@ def write_report(
     total_seqlets = sum(seqlet_counts.values())
     overall_hits_per_seqlet = total_annotations / total_seqlets if total_seqlets else 0.0
 
-    # ── pre-render per-motif Matplotlib plots (parallelized across n_jobs) ───
-    plot_tasks = [
-        (
-            m.name,
-            np.array(alphas_by_motif.get(m.name, []), dtype=np.float64),
-            list(hits_per_seq_by_motif.get(m.name, {}).values()),
-            metaplots.get(m.name),
-            resolved_signal_label,
-        )
-        for m in motifs_raw
-    ]
+    # ── render per-motif SVG plots (fast inline vector SVGs, zero worker spawn)
     rendered_plots: dict[str, tuple[str, str, str, str]] = {}
-    if n_jobs > 1 and len(plot_tasks) >= 8:
-        try:
-            ctx = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(
-                max_workers=min(n_jobs, len(plot_tasks)), mp_context=ctx
-            ) as pool:
-                chunk_sz = max(1, len(plot_tasks) // (n_jobs * 2))
-                for name, mp_thumb, mp_full, alpha_h, hps_h in pool.map(
-                    _render_motif_plots_worker, plot_tasks, chunksize=chunk_sz
-                ):
-                    rendered_plots[name] = (mp_thumb, mp_full, alpha_h, hps_h)
-        except (NotImplementedError, PermissionError):
-            for task in plot_tasks:
-                name, mp_thumb, mp_full, alpha_h, hps_h = _render_motif_plots_worker(task)
-                rendered_plots[name] = (mp_thumb, mp_full, alpha_h, hps_h)
-    else:
-        for task in plot_tasks:
-            name, mp_thumb, mp_full, alpha_h, hps_h = _render_motif_plots_worker(task)
-            rendered_plots[name] = (mp_thumb, mp_full, alpha_h, hps_h)
+    for m in motifs_raw:
+        mp = metaplots.get(m.name)
+        mp_thumb = (
+            _metaplot_b64(mp, signal_label=resolved_signal_label, thumbnail=True)
+            if mp is not None
+            else ""
+        )
+        mp_full = (
+            _metaplot_b64(mp, signal_label=resolved_signal_label, thumbnail=False)
+            if mp is not None
+            else ""
+        )
+        alpha_h = _alpha_hist_b64(np.array(alphas_by_motif.get(m.name, []), dtype=np.float64))
+        hps_h = _hits_per_seq_hist_b64(list(hits_per_seq_by_motif.get(m.name, {}).values()))
+        rendered_plots[m.name] = (mp_thumb, mp_full, alpha_h, hps_h)
 
     # ── summary table rows ────────────────────────────────────────────────────
     per_motif_eval_map = (

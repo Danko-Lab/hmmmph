@@ -11,6 +11,7 @@ import gzip
 import sys
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable, TextIO
 
@@ -722,45 +723,76 @@ def load_attribution_batch(
                     a_row_bytes = row_elems * dtype_a.itemsize
                     o_row_bytes = row_elems * dtype_o.itemsize
                     step = max(1, int(chunk_rows))
-                    checked_proj = False
+                    first_attr_sample: list[np.ndarray] = []
+                    first_ohe_sample: list[np.ndarray] = []
 
-                    pos = 0
-                    while pos < n_out:
-                        take = min(step, n_out - pos)
-                        raw_a = _read_exact(fh_attr, take * a_row_bytes)
-                        raw_o = _read_exact(fh_ohe, take * o_row_bytes)
-                        chunk_a = np.frombuffer(raw_a, dtype=dtype_a).reshape(
-                            (take, 4, seq_len)
-                        )
-                        chunk_o = np.frombuffer(raw_o, dtype=dtype_o).reshape(
-                            (take, 4, seq_len)
-                        )
-                        chunk_a_crop = (
-                            chunk_a[:, :, offset : offset + out_len]
-                            if (offset != 0 or out_len != seq_len)
-                            else chunk_a
-                        )
-
-                        if warn_projected and not checked_proj:
-                            checked_proj = True
-                            chunk_o_crop = (
-                                chunk_o[:, :, offset : offset + out_len]
-                                if (offset != 0 or out_len != seq_len)
-                                else chunk_o
+                    def _stream_attr() -> None:
+                        pos_a = 0
+                        while pos_a < n_out:
+                            take = min(step, n_out - pos_a)
+                            raw_a = _read_exact(fh_attr, take * a_row_bytes)
+                            chunk_a = np.frombuffer(raw_a, dtype=dtype_a).reshape(
+                                (take, 4, seq_len)
                             )
-                            if is_projected_attribution_array(chunk_a_crop, chunk_o_crop):
-                                print(
-                                    f"Warning: attr file '{attr_path}' appears to contain "
-                                    "OHE-masked projected contribution scores (unobserved "
-                                    "channels are >99% zero). Use --attr-mode projected "
-                                    "(or supply dense hypothetical attributions for "
-                                    "hypothetical/hybrid modes).",
-                                    file=sys.stderr,
-                                )
+                            chunk_a_crop = (
+                                chunk_a[:, :, offset : offset + out_len]
+                                if (offset != 0 or out_len != seq_len)
+                                else chunk_a
+                            )
+                            if warn_projected and pos_a == 0:
+                                first_attr_sample.append(chunk_a_crop[:64].copy())
+                            out_attr[pos_a : pos_a + take] = chunk_a_crop
+                            pos_a += take
 
-                        out_attr[pos : pos + take] = chunk_a_crop
-                        _pack_ohe_chunk_2bit(chunk_o, offset, out_len, out_packed, pos)
-                        pos += take
+                    def _stream_ohe() -> None:
+                        pos_o = 0
+                        while pos_o < n_out:
+                            take = min(step, n_out - pos_o)
+                            raw_o = _read_exact(fh_ohe, take * o_row_bytes)
+                            chunk_o = np.frombuffer(raw_o, dtype=dtype_o).reshape(
+                                (take, 4, seq_len)
+                            )
+                            if warn_projected and pos_o == 0:
+                                chunk_o_crop = (
+                                    chunk_o[:, :, offset : offset + out_len]
+                                    if (offset != 0 or out_len != seq_len)
+                                    else chunk_o
+                                )
+                                first_ohe_sample.append(chunk_o_crop[:64].copy())
+                            _pack_ohe_chunk_2bit(chunk_o, offset, out_len, out_packed, pos_o)
+                            pos_o += take
+
+                    # Warm up Numba packer before concurrent streaming
+                    if n_out > 0:
+                        _pack_ohe_chunk_2bit(
+                            np.zeros((1, 4, seq_len), dtype=dtype_o),
+                            offset,
+                            out_len,
+                            out_packed[:1],
+                            0,
+                        )
+                    with ThreadPoolExecutor(max_workers=2) as io_pool:
+                        f_a = io_pool.submit(_stream_attr)
+                        f_o = io_pool.submit(_stream_ohe)
+                        f_a.result()
+                        f_o.result()
+
+                    if (
+                        warn_projected
+                        and first_attr_sample
+                        and first_ohe_sample
+                        and is_projected_attribution_array(
+                            first_attr_sample[0], first_ohe_sample[0]
+                        )
+                    ):
+                        print(
+                            f"Warning: attr file '{attr_path}' appears to contain "
+                            "OHE-masked projected contribution scores (unobserved "
+                            "channels are >99% zero). Use --attr-mode projected "
+                            "(or supply dense hypothetical attributions for "
+                            "hypothetical/hybrid modes).",
+                            file=sys.stderr,
+                        )
 
                     seq_ids = [str(i) for i in range(n_out)]
                     return AttributionBatch(
