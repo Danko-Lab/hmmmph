@@ -17,6 +17,9 @@ from __future__ import annotations
 import base64
 import csv
 import io
+import resource
+import sys
+import time
 from collections import defaultdict
 from datetime import date as _date
 from pathlib import Path
@@ -983,6 +986,14 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
 # ── Public API ────────────────────────────────────────────────────────────────
 
 
+def _peak_rss_mb() -> float:
+    """Return the current process peak RSS in MiB."""
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return rss / (1024.0 * 1024.0)
+    return rss / 1024.0
+
+
 def write_report(
     annotations_path: str | Path,
     motifs_path: str | Path,
@@ -1010,6 +1021,7 @@ def write_report(
     signal_label: str | None = None,
     tsv_dir: str | Path | None = None,
     n_jobs: int = 4,
+    verbose: bool = False,
 ) -> None:
     """Generate a self-contained Fi-NeMo-style HTML QC report from hmmmph annotations.
 
@@ -1058,6 +1070,8 @@ def write_report(
         Optional output directory for companion ``motif_report.tsv`` and
         ``motif_occurrences.tsv`` files.
     """
+    t_total = time.perf_counter()
+    t0 = time.perf_counter()
     # ── parse annotations TSV ─────────────────────────────────────────────────
     hits_by_seq = load_annotations(annotations_path)
 
@@ -1082,6 +1096,13 @@ def write_report(
             hits_per_seq_by_motif[ann.motif_name][seq_id] += 1
             if ann.motif_name not in decoded_len_by_motif:
                 decoded_len_by_motif[ann.motif_name] = ann.end - ann.start
+    if verbose:
+        n_hits = sum(len(v) for v in alphas_by_motif.values())
+        print(
+            f"  [report] parsed {n_hits} hits across {len(all_seq_ids)} seqs "
+            f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
 
     # ── optional full attribution & seqlet QC evaluation ──────────────────────
     eval_report: EvalReport | None = None
@@ -1089,9 +1110,16 @@ def write_report(
     eval_seq_ids: list[str] | None = None
     inferred_crop_offset = 0
 
+    t0 = time.perf_counter()
     motifs_raw = load_motifs(motifs_path, pattern_groups=pattern_groups)
     seqlet_counts = load_seqlet_counts(motifs_path, pattern_groups=pattern_groups)
     contrib_scores = load_contrib_scores(motifs_path, pattern_groups=pattern_groups)
+    if verbose:
+        print(
+            f"  [report] loaded {len(motifs_raw)} motifs from {motifs_path} "
+            f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
 
     if (attr_path is None) != (ohe_path is None):
         raise ValueError("Provide both --attr and --ohe together for attribution QC")
@@ -1099,6 +1127,7 @@ def write_report(
     trimmed_motifs = motifs_raw
     trim_spans: dict[str, tuple[int, int]] | None = None
     if attr_path is not None and ohe_path is not None:
+        t0 = time.perf_counter()
         if crop_width is not None:
             full_len = peek_npz_seq_len(attr_path)
             inferred_crop_offset = (full_len - crop_width) // 2
@@ -1110,6 +1139,12 @@ def write_report(
             crop_width=crop_width,
             warn_projected=False,
         )
+        if verbose:
+            print(
+                f"  [report] loaded {len(attr_maps)} attr maps "
+                f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+                flush=True,
+            )
         eval_seq_ids = [
             str(int(indices[i])) if indices is not None else str(i)
             for i in range(len(attr_maps))
@@ -1117,6 +1152,7 @@ def write_report(
         if n_seqs_total is None:
             n_seqs_total = len(attr_maps)
 
+        t0 = time.perf_counter()
         if decode_cwm_trim_threshold > 0.0:
             trimmed_motifs, trim_spans, _ = trim_motifs_by_contrib_scores(
                 motifs_path,
@@ -1148,8 +1184,15 @@ def write_report(
         empirical_hit_cwms = _compute_empirical_hit_cwms(
             hits_by_seq, attr_maps, trimmed_motifs, eval_seq_ids
         )
+        if verbose:
+            print(
+                f"  [report] evaluated QC & empirical Hit CWMs ({len(seqlets)} seqlets) "
+                f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+                flush=True,
+            )
 
     # ── optional hit-centered signal metaplots ────────────────────────────────
+    t0 = time.perf_counter()
     metaplots: dict[str, MotifMetaplot] = {}
     has_bw = signal_bw is not None or signal_plus_bw is not None or signal_minus_bw is not None
     if has_bw and signal_npz is not None:
@@ -1202,6 +1245,15 @@ def write_report(
             max_hits_per_motif=metaplot_max_hits,
             n_jobs=n_jobs,
         )
+    if verbose and (signal_npz is not None or has_bw):
+        total_mp_hits = sum(mp.n_hits_used for mp in metaplots.values())
+        print(
+            f"  [report] computed {len(metaplots)} metaplots ({total_mp_hits} sampled hits) "
+            f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
+
+    t_plots = time.perf_counter()
 
     has_metaplots = bool(metaplots)
     any_mp = next(iter(metaplots.values()), None)
@@ -1392,8 +1444,16 @@ def write_report(
             )
         )
 
+    if verbose:
+        print(
+            f"  [report] rendered {len(motif_details)} motif cards & global plots "
+            f"[{time.perf_counter() - t_plots:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
+
     # ── optional companion TSVs ───────────────────────────────────────────────
     if tsv_dir is not None:
+        t0 = time.perf_counter()
         ordered_seq_ids = (
             eval_seq_ids if eval_seq_ids is not None else sorted(all_seq_ids)
         )
@@ -1404,6 +1464,12 @@ def write_report(
             hits_per_seq_by_motif,
             ordered_seq_ids,
         )
+        if verbose:
+            print(
+                f"  [report] wrote companion TSVs to {tsv_dir} "
+                f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+                flush=True,
+            )
 
     # ── overview eval summary dict ────────────────────────────────────────────
     eval_summary = None
@@ -1453,3 +1519,9 @@ def write_report(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w") as fh:
         fh.write(html)
+    if verbose:
+        print(
+            f"  [report] total {time.perf_counter() - t_total:.2f}s, "
+            f"peak RSS {_peak_rss_mb():.1f} MiB",
+            flush=True,
+        )
