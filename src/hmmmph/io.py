@@ -653,6 +653,70 @@ def load_region_intervals(path: str | Path) -> dict[str, tuple[str, int]]:
         return {str(i): (chrom, int(st)) for i, (chrom, st) in enumerate(zip(chroms, starts))}
 
 
+def load_region_intervals_bed(
+    path: str | Path,
+    *,
+    region_width: int | None = None,
+) -> dict[str, tuple[str, int]]:
+    """Load per-region ``(chrom, start)`` genomic anchors from a BED or narrowPeak(.gz) file.
+
+    Lines are indexed ``"0"``, ``"1"``, ... in file order (ignoring blank lines
+    and ``#``/``track``/``browser`` headers). When *region_width* is provided,
+    each interval is centered on its summit (narrowPeak column 10 if present and
+    non-negative, otherwise midpoint ``(start + end) // 2``) and anchored at
+    ``center - region_width // 2``. When *region_width* is None, column 2
+    (BED start) is used directly.
+    """
+    out: dict[str, tuple[str, int]] = {}
+    idx = 0
+    with _open_text(path) as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith(("#", "track ", "browser ")):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                parts = line.split()
+            if len(parts) < 3:
+                continue
+            chrom = parts[0]
+            start = int(parts[1])
+            end = int(parts[2])
+            if region_width is not None:
+                if len(parts) >= 10:
+                    try:
+                        peak_offset = int(parts[9])
+                    except ValueError:
+                        peak_offset = -1
+                    center = start + peak_offset if peak_offset >= 0 else (start + end) // 2
+                else:
+                    center = (start + end) // 2
+                anchor = center - region_width // 2
+            else:
+                anchor = start
+            out[str(idx)] = (chrom, anchor)
+            idx += 1
+    return out
+
+
+def peek_npz_seq_len(path: str | Path) -> int:
+    """Return the sequence length (last axis) of the leading array in an npz without reading it."""
+    p = Path(path)
+    if zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p) as zf:
+            npy_names = [n for n in zf.namelist() if n.endswith(".npy")]
+            if not npy_names:
+                raise ValueError(f"NPZ file '{path}' contains no arrays")
+            member = "arr_0.npy" if "arr_0.npy" in npy_names else npy_names[0]
+            with zf.open(member) as fh:
+                version = np_format.read_magic(fh)
+                shape, _, _ = np_format._read_array_header(fh, version)
+                return int(shape[-1])
+    with np.load(path) as data:
+        key = "arr_0" if "arr_0" in data else list(data.keys())[0]
+        return int(data[key].shape[-1])
+
+
 def load_finemo_hits(
     path: str | Path,
     *,
