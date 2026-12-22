@@ -65,6 +65,9 @@ hmmmph annotate \
 #   --keep-negative-alpha            allow alpha <= 0 placements during decoding (disallowed by default)
 #   --min-alpha A                    enforce alpha >= A inside emission scoring (default: 0.0)
 #   --seq-weight W                   weight on motif/background sequence log-probs (default: 0.25)
+#   --seq-weight-cap-len BP          cap sequence LLR scaling for motifs longer than BP (default: 10.0, 0 disables)
+#   --length-neutral-transitions / --no-length-neutral-transitions
+#                                    compensate geometric bg stay cost across motif lengths (default: enabled)
 #   --pwm-pseudocount C              Dirichlet pseudocount for PWM smoothing (default: 1.0)
 #   --uniform-bg-freqs               use uniform 0.25 base freqs instead of empirical --ohe freqs
 #   --sigma2-floor-frac 1.0          floor per-motif sigma2 at FRAC * sigma2_bg (legacy gaussian mode)
@@ -73,7 +76,8 @@ hmmmph annotate \
 #   --sigma2-cwm-trim-threshold FRAC
 #                                    optional override for sigma2 calibration cropping only
 #   --min-snr 0.05                   drop motifs with ||F||²/(4·L·sigma2) below threshold (default: 0.05)
-#   --min-mean-ic X                  drop low-information PWMs by mean information content
+#   --min-mean-ic 0.4                drop low-IC diffuse patterns by mean PWM IC (default: 0.4, 0 disables)
+#   --min-seqlet-cosine 0.4          drop incoherent clusters by median seqlet cosine (default: 0.4, 0 disables)
 #   --min-informative-cols N         require at least N columns above --informative-ic-threshold
 #   --workers N                      parallel worker threads (GIL-free Numba/OpenBLAS, default: 1)
 #   --chunk-size N                   sequences per worker task when --workers > 1 (e.g. 250)
@@ -150,10 +154,10 @@ Sequence-to-function attribution maps are heteroscedastic: flanks are near-zero 
 
 By default, `hmmmph annotate` calibrates the redesigned model automatically:
 
-- **Shared-variance marginal likelihood (`--emission-model gaussian_bayes`):** motifs share the active-background variance scale with an empirical truncated-normal prior on $\alpha > 0$ fitted from TF-MoDISco seqlet windows (`fit_alpha_priors`), eliminating variance arbitrage and penalizing weak-amplitude calls.
+- **Shared-variance marginal likelihood (`--emission-model gaussian_bayes`):** motifs share the active-background variance scale with an empirical truncated-normal prior on $\alpha > 0$ fitted via robust IQR/MAD scaling from TF-MoDISco seqlet windows (`fit_alpha_priors`), eliminating variance arbitrage and penalizing weak-amplitude calls.
 - **Two-state background (`--background-model two_state`):** calibrates `bg_quiet` from the robust median background scale (`fit_student_t_scale`) and `bg_active` from the empirical upper quantile of background attribution variance (`fit_active_bg_scale`, default `--active-bg-quantile 80.0`; raise to call fewer, stronger hits).
-- **CWM-core trimming before filtering (`--decode-cwm-trim-threshold 0.3`):** trims padded TF-MoDISco flanks using `contrib_scores` before computing SNR/IC filters and fitting seqlet calibration parameters, preserving genuine short motifs (e.g. 4–5 bp Inr / TATA) without flank dilution.
-- **Sequence weight & seqlet priors (`--seq-weight 0.25 --prior-mode seqlet`):** prevents long low-complexity motifs from firing on sequence alone (`0.00/kb` zero-null FPR) while weighting entry priors by smoothed TF-MoDISco seqlet counts.
+- **CWM-core trimming & diffuse-pattern quality filters (`--decode-cwm-trim-threshold 0.3 --min-mean-ic 0.4 --min-seqlet-cosine 0.4 --min-snr 0.05`):** trims padded TF-MoDISco flanks using `contrib_scores` before applying SNR, mean-IC, and per-seqlet coherence (`fit_seqlet_coherence`) filters, preserving genuine short motifs (4–5 bp Inr / TATA) while removing diffuse unmatchable background-composition clusters. Raise `--min-snr` (e.g. `--min-snr 0.25`) if you also want to exclude weak, low-SNR repeat elements (such as flanking Alu copies) while retaining active core motifs and transcribed elements.
+- **Length-fair sequence & transition scoring (`--seq-weight 0.25 --seq-weight-cap-len 10.0 --length-neutral-transitions --prior-mode seqlet`):** bounds sequence LLR scaling on long repeats/composites (`L > 10` bp) and compensates geometric background self-transition costs across motif lengths so 40–50 bp patterns cannot outcompete crisp TF motifs on length or sequence alone.
 - **Legacy mode (`--emission-model gaussian`):** retains `apply_sigma2_floor` (`--sigma2-floor-frac 1.0`) for backwards compatibility.
 
 ## Short-motif behavior
@@ -174,8 +178,8 @@ On full-dataset K562 PRO-cap BPNet (**56,129 peaks × 1,000 bp**, 8 CPUs, `--wor
 | --- | ---: | ---: | --- |
 | `hmmmph annotate` — Count head (22 motifs / 44 states) | **39.5s** (2,729 seq/s decode) | **1.36 GiB** | 432,033 hits |
 | `hmmmph report` — Count head (full QC + `figwig` BigWig metaplots) | **22.3s** | **1.40 GiB** | 2.5 MB HTML + TSVs |
-| `hmmmph annotate` — Profile head (73 motifs / 146 states) | **65.0s** (1,204 seq/s decode) | **1.42 GiB** | 380,054 hits |
-| `hmmmph report` — Profile head (full QC + `figwig` BigWig metaplots) | **25.1s** | **1.38 GiB** | 11 MB HTML + TSVs |
+| `hmmmph annotate` — Profile head (38/82 filtered motifs / 76 states) | **31.5s** (2,679 seq/s decode) | **1.41 GiB** | 387,750 hits |
+| `hmmmph report` — Profile head (full QC + `figwig` BigWig metaplots) | **16.8s** | **1.38 GiB** | 11 MB HTML + TSVs |
 
 ## Status
 

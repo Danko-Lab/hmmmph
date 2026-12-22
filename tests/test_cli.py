@@ -17,11 +17,11 @@ from hmmmph.viterbi import annotate
 # ---------------------------------------------------------------------------
 
 
-def _make_motif(L: int = 6, seed: int = 0) -> Motif:
+def _make_motif(L: int = 6, seed: int = 0, name: str | None = None) -> Motif:
     rng = np.random.default_rng(seed)
-    pwm = rng.dirichlet(np.ones(4) * 2, size=L).T  # (4, L)
+    pwm = rng.dirichlet(np.ones(4) * 0.25, size=L).T  # (4, L), realistic ~1.3-bit IC
     mhc = rng.standard_normal((4, L))
-    return Motif(name=f"motif_{seed}", pwm=pwm, mean_hyp_contrib=mhc)
+    return Motif(name=name or f"motif_{seed}", pwm=pwm, mean_hyp_contrib=mhc)
 
 
 def _make_planted_attr_map(
@@ -354,11 +354,14 @@ class TestParser:
         assert args.prior_mode == "seqlet"
         assert args.active_bg_quantile == 80.0
         assert args.seq_weight == 0.25
+        assert args.seq_weight_cap_len == 10.0
+        assert args.length_neutral_transitions is True
         assert args.pwm_pseudocount == 1.0
         assert args.uniform_bg_freqs is False
         assert args.min_snr == 0.05
         assert args.min_alpha == 0.0
-        assert args.min_mean_ic == 0.0
+        assert args.min_mean_ic == 0.4
+        assert args.min_seqlet_cosine == 0.4
         assert args.min_informative_cols == 0
         assert args.informative_ic_threshold == 0.5
         assert args.sigma2_cwm_trim_threshold is None
@@ -1036,6 +1039,8 @@ class TestRunAnnotate:
                     "2",
                     "--crop-width",
                     "30",
+                    "--decode-cwm-trim-threshold",
+                    "0.0",
                 ]
             )
         )
@@ -1044,3 +1049,83 @@ class TestRunAnnotate:
         # Crop of width 30 from N=60 has offset 15, so planted=25 maps to start=10
         assert all(int(r[0]) in (0, 1) for r in rows)
         assert any(int(r[3]) == 10 for r in rows)
+
+    def test_diffuse_pattern_cli_flags_and_coherence_filter(self, tmp_path):
+        """Diffuse-pattern flags parse cleanly and --min-seqlet-cosine drops incoherent motifs."""
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--no-length-neutral-transitions",
+                "--seq-weight-cap-len",
+                "0",
+                "--min-seqlet-cosine",
+                "0.5",
+            ]
+        )
+        assert args.length_neutral_transitions is False
+        assert args.seq_weight_cap_len == 0.0
+        assert args.min_seqlet_cosine == 0.5
+
+        # Create one coherent motif and one incoherent motif (high IC, but random seqlet windows)
+        coherent = _make_motif(L=6, seed=31, name="pos_pattern_0")
+        incoherent = _make_motif(L=6, seed=32, name="pos_pattern_1")
+        h5_path = tmp_path / "motifs.h5"
+        rng = np.random.default_rng(123)
+        with h5py.File(h5_path, "w") as f:
+            grp = f.create_group("pos_patterns")
+            for idx, m in enumerate((coherent, incoherent)):
+                pg = grp.create_group(f"pattern_{idx}")
+                pg.create_dataset("sequence", data=m.pwm.T)
+                pg.create_dataset("hypothetical_contribs", data=m.mean_hyp_contrib.T)
+                pg.create_dataset("contrib_scores", data=m.cwm_contrib.T)
+                sg = pg.create_group("seqlets")
+                if idx == 0:
+                    wins = np.stack(
+                        [m.mean_hyp_contrib.T + rng.normal(0, 0.05, (6, 4)) for _ in range(20)]
+                    )
+                else:
+                    # Pure random noise windows -> median cosine ~0.0
+                    wins = rng.normal(0, 1.0, (20, 6, 4))
+                sg.create_dataset("hypothetical_contribs", data=wins)
+
+        attr_maps = [
+            _make_planted_attr_map(coherent, planted=8, N=40, true_alpha=3.0, seed=s)
+            for s in range(5)
+        ]
+        attr_path = tmp_path / "attr.npz"
+        ohe_path = tmp_path / "ohe.npz"
+        out_path = tmp_path / "out.tsv"
+        _write_synthetic_npz(attr_path, ohe_path, attr_maps)
+
+        _run_annotate(
+            parser.parse_args(
+                [
+                    "annotate",
+                    "--motifs",
+                    str(h5_path),
+                    "--attr",
+                    str(attr_path),
+                    "--ohe",
+                    str(ohe_path),
+                    "--output",
+                    str(out_path),
+                    "--min-seqlet-cosine",
+                    "0.4",
+                    "--min-snr",
+                    "0.0",
+                ]
+            )
+        )
+        rows = [line.split("\t") for line in out_path.read_text().splitlines()[1:]]
+        called = {r[1] for r in rows}
+        assert "pos_pattern_0" in called
+        assert "pos_pattern_1" not in called
