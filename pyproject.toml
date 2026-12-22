@@ -30,7 +30,7 @@ dev = [
 hmmmph = "hmmmph.cli:main"
 
 [project.urls]
-Repository = "https://github.com/adamyhe/hmmmph"
+Repository = "https://github.com/Danko-Lab/hmmmph"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hmmmph"]

@@ -58,7 +58,6 @@ from hmmmph.metaplot import (
     compute_metaplots_from_bigwigs,
     load_signal_npz,
 )
-from hmmmph.types import Annotation, AttributionMap, Motif
 
 # ── DNA alphabet ──────────────────────────────────────────────────────────────
 
@@ -173,51 +172,6 @@ def _pearson_corr(x: np.ndarray, y: np.ndarray) -> float:
     if sx == 0.0 or sy == 0.0:
         return float("nan")
     return float(np.corrcoef(x, y)[0, 1])
-
-
-def _compute_empirical_hit_cwms(
-    hits_by_seq: dict[str, list[Annotation]],
-    attr_maps: list[AttributionMap],
-    motifs: list[Motif],
-    sequence_ids: list[str],
-) -> dict[str, np.ndarray]:
-    """Compute empirical OHE-projected Hit CWM ``(4, L)`` per motif (oriented to ``+`` strand)."""
-    motif_map = {m.name: m for m in motifs if m.strand == "+"}
-    sums: dict[str, np.ndarray] = {}
-    counts: dict[str, int] = defaultdict(int)
-
-    for sid, am in zip(sequence_ids, attr_maps):
-        seq_hits = hits_by_seq.get(sid)
-        if not seq_hits:
-            continue
-        N = am.length
-        base_idx = am.base_indices()
-        proj = np.zeros_like(am.attributions, dtype=np.float64)
-        proj[base_idx, np.arange(N)] = am.attributions[base_idx, np.arange(N)]
-
-        for h in seq_hits:
-            motif = motif_map.get(h.motif_name)
-            if motif is None:
-                continue
-            L = motif.length
-            hit_len = h.end - h.start
-            if hit_len == L:
-                s, e = h.start, h.end
-            else:
-                center = (h.start + h.end) // 2
-                s = center - L // 2
-                e = s + L
-            if s < 0 or e > N:
-                continue
-            win = proj[:, s:e]
-            if h.strand == "-":
-                win = win[::-1, ::-1]
-            if h.motif_name not in sums:
-                sums[h.motif_name] = np.zeros((4, L), dtype=np.float64)
-            sums[h.motif_name] += win
-            counts[h.motif_name] += 1
-
-    return {name: sums[name] / cnt for name, cnt in counts.items() if cnt > 0}
 
 
 # ── Individual plot builders ──────────────────────────────────────────────────
