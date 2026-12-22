@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import resource
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import Iterable, TypeVar
@@ -221,6 +223,23 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="IDX",
         help="Subset of example indices to annotate (0-based). Annotates all if omitted.",
+    )
+    ann.add_argument(
+        "--max-sequences",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="Optional leading sequence cap when loading --attr/--ohe.",
+    )
+    ann.add_argument(
+        "--crop-width",
+        type=_positive_int,
+        default=None,
+        metavar="W",
+        help=(
+            "Optional central crop width (e.g. 1000 for 2114 bp regions) matching "
+            "the window used by TFModisco seqlets."
+        ),
     )
 
     ann.add_argument(
@@ -471,11 +490,21 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _peak_rss_mb() -> float:
+    """Return the current process peak RSS in MiB."""
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return rss / (1024.0 * 1024.0)
+    return rss / 1024.0
+
+
 def _run_annotate(args: argparse.Namespace) -> None:
     verbose = args.verbose
+    t_total = time.perf_counter()
     pattern_groups = tuple(args.pattern_groups)
     indices = np.array(args.indices) if args.indices is not None else None
 
+    t0 = time.perf_counter()
     if verbose:
         print(f"Loading motifs from {args.motifs} ...", flush=True)
     motifs = load_motifs(args.motifs, pattern_groups=pattern_groups)
@@ -483,25 +512,43 @@ def _run_annotate(args: argparse.Namespace) -> None:
         print("No motifs found — check --pattern-groups.", file=sys.stderr)
         sys.exit(1)
     if verbose:
-        print(f"  {len(motifs)} motifs loaded.", flush=True)
+        print(
+            f"  {len(motifs)} motifs loaded. "
+            f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
 
+    t0 = time.perf_counter()
     if verbose:
         print("Loading seqlet windows for sigma2 estimation ...", flush=True)
     windows = load_seqlet_windows(args.motifs, motifs=motifs, pattern_groups=pattern_groups)
     if verbose:
-        print(f"  {len(windows)} seqlet windows.", flush=True)
+        print(
+            f"  {len(windows)} seqlet windows. "
+            f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
 
+    t0 = time.perf_counter()
     if verbose:
         print(f"Loading attribution maps from {args.attr} / {args.ohe} ...", flush=True)
     attr_maps = load_attribution_maps(
         args.attr,
         args.ohe,
         indices=indices,
+        max_examples=args.max_sequences,
+        crop_width=args.crop_width,
         warn_projected=(args.attr_mode != "projected"),
     )
     if verbose:
-        print(f"  {len(attr_maps)} sequences.", flush=True)
+        seq_len = attr_maps[0].length if attr_maps else 0
+        print(
+            f"  {len(attr_maps)} sequences (len={seq_len}). "
+            f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
 
+    t_calib = time.perf_counter()
     if verbose:
         print("Trimming motifs and estimating parameters ...", flush=True)
     decode_motifs, decode_spans, decode_trim_sources = trim_motifs_by_contrib_scores(
@@ -707,7 +754,8 @@ def _run_annotate(args: argparse.Namespace) -> None:
             f"states={len(decode_motifs)} (revcomp={args.revcomp})  "
             f"sigma2 range [{sigma2.min():.4g}, {sigma2.max():.4g}]  "
             f"sigma2_bg={sigma2_bg:.4g}  "
-            f"bg_freqs=[{', '.join(f'{x:.3f}' for x in bg_freqs)}]",
+            f"bg_freqs=[{', '.join(f'{x:.3f}' for x in bg_freqs)}] "
+            f"[{time.perf_counter() - t_calib:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
             flush=True,
         )
 
@@ -746,6 +794,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
         for i, am in enumerate(attr_maps)
     ]
 
+    t_decode = time.perf_counter()
     pool = (
         ProcessPoolExecutor(
             max_workers=args.workers,
@@ -775,13 +824,26 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     if verbose:
         total_anns = sum(len(a) for _, a in results)
-        print(f"  {total_anns} annotations across {len(attr_maps)} sequences.", flush=True)
+        dt_decode = time.perf_counter() - t_decode
+        rate = len(attr_maps) / dt_decode if dt_decode > 0 else 0.0
+        print(
+            f"  {total_anns} annotations across {len(attr_maps)} sequences "
+            f"({rate:.1f} seq/s). "
+            f"[{dt_decode:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
 
+    t_write = time.perf_counter()
     if verbose:
         print(f"Writing {args.output} ...", flush=True)
     write_annotations(args.output, results)
     if verbose:
-        print("Done.", flush=True)
+        print(
+            f"Done. [write {time.perf_counter() - t_write:.2f}s, "
+            f"total {time.perf_counter() - t_total:.2f}s, "
+            f"parent peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )
 
 
 def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
@@ -1011,6 +1073,7 @@ def _run_report(args: argparse.Namespace) -> None:
         signal_label=args.signal_label,
         tsv_dir=args.tsv_dir,
         n_jobs=args.workers,
+        verbose=args.verbose,
     )
     if args.verbose:
         print(f"Report written to {args.output}", flush=True)

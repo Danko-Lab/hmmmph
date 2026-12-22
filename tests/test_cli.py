@@ -691,3 +691,33 @@ class TestRunAnnotate:
         )
         rows = [line.split("\t") for line in out_path.read_text().splitlines()[1:]]
         assert any(int(r[3]) == 10 and int(r[4]) == 13 for r in rows)
+
+    def test_crop_width_and_max_sequences(self, tmp_path):
+        """--crop-width and --max-sequences crop sequences and cap leading examples."""
+        motif = _make_motif(L=6, seed=21)
+        attr_maps = [
+            _make_planted_attr_map(motif, planted=25, N=60, true_alpha=3.0, seed=s)
+            for s in range(5)
+        ]
+        h5 = tmp_path / "motifs.h5"
+        attr = tmp_path / "attr.npz"
+        ohe = tmp_path / "ohe.npz"
+        out = tmp_path / "out.tsv"
+        _write_synthetic_h5(h5, [motif])
+        _write_synthetic_npz(attr, ohe, attr_maps)
+
+        parser = _build_parser()
+        _run_annotate(
+            parser.parse_args([
+                "annotate",
+                "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
+                "--output", str(out),
+                "--max-sequences", "2",
+                "--crop-width", "30",
+            ])
+        )
+        rows = [line.split("\t") for line in out.read_text().splitlines()[1:]]
+        assert rows
+        # Crop of width 30 from N=60 has offset 15, so planted=25 maps to start=10
+        assert all(int(r[0]) in (0, 1) for r in rows)
+        assert any(int(r[3]) == 10 for r in rows)
