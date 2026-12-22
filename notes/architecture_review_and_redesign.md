@@ -1,11 +1,14 @@
 # Architecture Review & Redesign Plan
 
-This document audits the mathematical formulation, calibration design, and implementation of HMMMPH as an alternative to [Fi-NeMo](https://github.com/kundajelab/Fi-NeMo) for motif instance calling on deep learning attribution maps, and lays out a phased redesign plan.
+> **Implementation status:** Phases 1–3 of this redesign have been implemented and benchmarked on K562 PRO-cap BPNet (`notes/k562_benchmark_results.md`). The production defaults are `--emission-model gaussian_bayes --attr-mode hybrid --background-model two_state --active-bg-quantile 80.0 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp` (with `--attr-mode projected` as the high-precision / low-FPR alternative). The audit below is retained as the mathematical rationale for those changes.
 
-It complements the earlier design and operational notes:
+This document audits the pre-redesign mathematical formulation, calibration design, and implementation of HMMMPH as an alternative to [Fi-NeMo](https://github.com/kundajelab/Fi-NeMo) for motif instance calling on deep learning attribution maps, and lays out the phased redesign plan.
+
+It complements the other design and operational notes:
+- `notes/k562_benchmark_results.md` — K562 PRO-cap accuracy, calibration, and full-dataset runtime/RSS benchmarks
+- `notes/implementation_plan.md` — current architecture, execution pipeline, and maintenance notes
 - `notes/idea_log.md` — original modeling brainstorm
-- `notes/implementation_plan.md` — current architecture and throughput notes
-- `notes/calibration_handoff.md` — real-data overcalling observations and prior fixes
+- `notes/calibration_handoff.md` — historical pre-redesign overcalling observations
 
 ---
 

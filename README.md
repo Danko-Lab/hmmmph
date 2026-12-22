@@ -131,7 +131,6 @@ When `--attr` and `--ohe` are provided, the report computes seqlet recall, stran
 ### Python API
 
 ```python
-import numpy as np
 from hmmmph import AttributionMap, Motif, annotate
 
 motif = Motif(name="CTCF", pwm=pwm_array, mean_hyp_contrib=mhc_array)
@@ -140,10 +139,10 @@ attr_map = AttributionMap(sequence="ACGT...", attributions=attr_array)
 # annotate returns a list of Annotation objects sorted by start position
 anns = annotate(attr_map, [motif], trans_motif=0.05, sigma2=0.5, sigma2_bg=1.0)
 for a in anns:
-    print(a.motif_name, a.start, a.end, a.alpha)
+    print(a.motif_name, a.strand, a.start, a.end, a.alpha)
 ```
 
-Parameters are auto-estimated by the CLI; for the API use `fit_sigma2`, `fit_sigma2_bg`, `apply_sigma2_floor`, and `make_trans_motif` from `hmmmph.params`.
+Parameters are auto-estimated by the CLI; for programmatic use see `ViterbiDecoder` and the calibration helpers (`fit_alpha_priors`, `fit_student_t_scale`, `fit_active_bg_scale`, `fit_sigma2`, `fit_sigma2_bg`, `apply_sigma2_floor`, `make_trans_motif`) exported from `hmmmph`.
 
 ## Calibration on real data
 

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+This file provides guidance for coding agents when working with code in this repository.
 
 ## Project Overview
 
@@ -8,16 +8,16 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Development Setup
 
+`dev` dependencies (`pytest`, `ruff`) are declared in `[dependency-groups]` (PEP 735) in `pyproject.toml`, so `uv sync` installs the editable package and dev tools into `.venv` automatically:
+
 ```bash
-uv venv .venv                    # create the repo-local virtual environment
-uv pip install -e ".[dev]"       # install package + dev deps into .venv
+uv sync                          # create/sync .venv with package + dev group
 ```
 
 If the sandbox cannot write to the default uv cache, keep the cache in the repo:
 
 ```bash
-UV_CACHE_DIR=.uv-cache uv venv .venv
-UV_CACHE_DIR=.uv-cache uv pip install -e ".[dev]"
+UV_CACHE_DIR=.uv-cache uv sync
 ```
 
 All testing, linting, and benchmarking commands must be run through the local uv
