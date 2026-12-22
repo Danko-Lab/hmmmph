@@ -75,8 +75,8 @@ def load_signal_npz(
         max_rows = int(max_examples)
     elif indices is not None:
         idx_arr = np.asarray(indices, dtype=np.int64)
-        if idx_arr.size > 0 and int(idx_arr.min()) >= 0:
-            max_rows = int(idx_arr.max()) + 1
+        if idx_arr.size > 0 and int(np.min(idx_arr)) >= 0:
+            max_rows = int(np.max(idx_arr)) + 1
 
     arr: np.ndarray | None = None
     if max_rows is not None and max_rows >= 0 and zipfile.is_zipfile(p):
