@@ -99,16 +99,37 @@ hmmmph annotate --motifs motifs.h5 --attr attr.npz --ohe ohe.npz --output hits_p
 
 Output is a TSV with columns: `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score`.
 
-Generate a self-contained HTML report from the annotations:
+Generate a self-contained Fi-NeMo-style HTML QC report from the annotations:
 
 ```bash
+# Minimal report (hit vs. seqlet counts, TF-MoDISco CWM logos, alpha & hit-density plots, co-occurrence)
 hmmmph report \
   --annotations annotations.tsv \
   --motifs motifs.h5 \
   --output report.html
+
+# Full QC report + stranded PRO-cap BigWig metaplots + companion TSVs (uses figwig)
+hmmmph report \
+  --annotations annotations.tsv \
+  --motifs motifs.h5 \
+  --attr attr.npz --ohe ohe.npz --crop-width 1000 \
+  --signal-plus sample_pl.bigWig --signal-minus sample_mn.bigWig \
+  --regions-npz regions.npz \
+  --signal-label "PRO-cap signal" --metaplot-flank 100 \
+  --tsv-dir report_tsvs/ \
+  --output report_procap.html
+
+# Full QC report + unstranded ATAC-seq/ChIP-seq BigWig metaplots (or --signal-npz tracks.npz)
+hmmmph report \
+  --annotations annotations.tsv \
+  --motifs motifs.h5 \
+  --attr attr.npz --ohe ohe.npz \
+  --signal sample_atac.bigWig --regions-bed peaks.narrowPeak.gz --region-width 2114 \
+  --signal-label "ATAC-seq signal" \
+  --output report_atac.html
 ```
 
-The report includes per-motif CWM logos, alpha distributions, and a normalised co-occurrence heatmap.
+When `--attr` and `--ohe` are provided, the report computes seqlet recall, strand recall, projected & hypothetical $R^2$, side-by-side Empirical Hit CWM (FC/RC) vs. TF-MoDISco CWM (FC/RC) logos, per-motif Hit–Seqlet CWM cosine similarity, genome-wide hit density, and optional companion `motif_report.tsv` and `motif_occurrences.tsv` tables. Hit-centered metaplots orient all hits 5'→3' in the motif's canonical direction (flipping minus-strand hits, and swapping sense/antisense channels for stranded assays).
 
 ### Python API
 
