@@ -599,8 +599,8 @@ def load_attribution_maps(
         max_rows = int(max_examples)
     elif indices is not None:
         idx_arr = np.asarray(indices, dtype=np.int64)
-        if idx_arr.size > 0 and int(idx_arr.min()) >= 0:
-            max_rows = int(idx_arr.max()) + 1
+        if idx_arr.size > 0 and int(np.min(idx_arr)) >= 0:
+            max_rows = int(np.max(idx_arr)) + 1
 
     attr_data = _load_npz_array(attr_path, "attr", max_rows=max_rows)  # (n, 4, N)
     ohe_data = _load_npz_array(ohe_path, "ohe", max_rows=max_rows)  # (n, 4, N)
@@ -808,8 +808,8 @@ def load_attribution_batch(
         max_rows = int(max_examples)
     elif indices is not None:
         idx_arr = np.asarray(indices, dtype=np.int64)
-        if idx_arr.size > 0 and int(idx_arr.min()) >= 0:
-            max_rows = int(idx_arr.max()) + 1
+        if idx_arr.size > 0 and int(np.min(idx_arr)) >= 0:
+            max_rows = int(np.max(idx_arr)) + 1
 
     attr_data = _load_npz_array(attr_path, "attr", max_rows=max_rows)
     ohe_data = _load_npz_array(ohe_path, "ohe", max_rows=max_rows)

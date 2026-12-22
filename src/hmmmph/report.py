@@ -252,8 +252,8 @@ def _logo_b64(cwm: np.ndarray, height_inches: float = 1.5, *, trim: bool = True)
     )
     bottoms = pos_cum + neg_cum - cwm_show
 
-    y_max = max(0.0, float(pos_cum.max()) if pos_cum.size else 0.0)
-    y_min = min(0.0, float(neg_cum.min()) if neg_cum.size else 0.0)
+    y_max = max(0.0, float(np.max(pos_cum)) if pos_cum.size else 0.0)
+    y_min = min(0.0, float(np.min(neg_cum)) if neg_cum.size else 0.0)
     span = y_max - y_min
 
     glyphs = _svg_glyph_paths()
@@ -352,7 +352,7 @@ def _svg_hist_b64(
         if vmax <= vmin:
             vmax = vmin + 1.0
         counts, edges = np.histogram(values, bins=max(1, n_bins), range=(vmin, vmax))
-        cmax = max(1, int(counts.max()))
+        cmax = max(1, int(np.max(counts)))
         x_span = edges[-1] - edges[0]
         for i, cnt in enumerate(counts):
             if cnt <= 0:
@@ -419,7 +419,7 @@ def _alpha_hist_b64(alphas: np.ndarray) -> str:
 def _hits_per_seq_hist_b64(counts: list[int]) -> str:
     """Histogram of per-sequence hit counts for a single motif (vector SVG)."""
     arr = np.asarray(counts, dtype=np.float64) if counts else np.empty(0, dtype=np.float64)
-    n_bins = min(int(arr.max()) + 1, 30) if arr.size > 0 else 5
+    n_bins = min(int(np.max(arr)) + 1, 30) if arr.size > 0 else 5
     return _svg_hist_b64(
         arr, n_bins=n_bins, color="#E87C53", xlabel="Hits per sequence", ylabel="Sequences"
     )
@@ -430,7 +430,7 @@ def _hit_density_hist_b64(total_hits_per_seq: list[int]) -> str:
     fig, ax = plt.subplots(figsize=(5.6, 3.6))
     if total_hits_per_seq:
         arr = np.asarray(total_hits_per_seq, dtype=np.int64)
-        cap = int(np.percentile(arr, 99.5)) if arr.size > 20 else int(arr.max())
+        cap = int(np.percentile(arr, 99.5)) if arr.size > 20 else int(np.max(arr))
         cap = max(cap, 1)
         clipped = np.clip(arr, 0, cap)
         bins: list[float] | int = (

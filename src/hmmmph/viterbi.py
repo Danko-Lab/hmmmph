@@ -394,7 +394,7 @@ def _viterbi_dp_np(
             best_mot_val = float(masked.max())
             if best_mot_val > best_val:
                 best_val = best_mot_val
-                best_prev = int(masked.argmax())
+                best_prev = int(np.argmax(masked))
 
         best[end] = best_val
         back[end] = best_prev

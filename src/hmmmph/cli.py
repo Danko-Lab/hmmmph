@@ -643,7 +643,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             f"  model={args.emission_model} attr_mode={args.attr_mode} "
             f"bg={args.background_model} prior={args.prior_mode} "
             f"states={len(decode_motifs)} (revcomp={args.revcomp})  "
-            f"sigma2 range [{sigma2.min():.4g}, {sigma2.max():.4g}]  "
+            f"sigma2 range [{float(np.min(sigma2)):.4g}, {float(np.max(sigma2)):.4g}]  "
             f"sigma2_bg={sigma2_bg:.4g}  "
             f"bg_freqs=[{', '.join(f'{x:.3f}' for x in bg_freqs)}] "
             f"[{time.perf_counter() - t_calib:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
