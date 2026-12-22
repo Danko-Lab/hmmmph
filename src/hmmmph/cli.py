@@ -295,7 +295,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Minimum signal-to-noise ratio ||F||²_F / (4 * L * sigma2) for a motif "
             "to be included. Motifs below this threshold have templates too weak to "
-            "discriminate signal from noise. Default: 0.05."
+            "discriminate signal from noise. Raise (e.g. --min-snr 0.25) to also "
+            "exclude low-SNR repeat elements such as Alu. Default: 0.05."
         ),
     )
     ann.add_argument(
