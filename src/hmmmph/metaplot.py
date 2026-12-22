@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from numpy.lib import format as np_format
 
+from hmmmph.io import _read_npy_header
 from hmmmph.types import Annotation
 
 
@@ -95,8 +95,7 @@ def load_signal_npz(
             else:
                 member = "arr_0.npy" if "arr_0.npy" in npy_names else npy_names[0]
             with zf.open(member) as fh:
-                version = np_format.read_magic(fh)
-                shape, fortran, dtype = np_format._read_array_header(fh, version)
+                shape, fortran, dtype = _read_npy_header(fh)
                 if not fortran and len(shape) >= 2 and max_rows < shape[0]:
                     row_elems = int(np.prod(shape[1:], dtype=np.int64))
                     raw = fh.read(int(max_rows) * row_elems * dtype.itemsize)
@@ -109,9 +108,7 @@ def load_signal_npz(
                 raise ValueError(f"Signal file '{path}' contains no arrays")
             if key is not None:
                 if key not in data:
-                    raise ValueError(
-                        f"Key '{key}' not found in '{path}'; available: {keys}"
-                    )
+                    raise ValueError(f"Key '{key}' not found in '{path}'; available: {keys}")
                 arr = np.asarray(data[key])
             elif "arr_0" in data:
                 arr = np.asarray(data["arr_0"])
@@ -241,9 +238,7 @@ def compute_metaplots_from_array(
     elif arr.ndim == 3 and arr.shape[1] == 2:
         is_stranded = True if stranded is None else stranded
     else:
-        raise ValueError(
-            f"signal must have shape (n, N), (n, 1, N), or (n, 2, N); got {arr.shape}"
-        )
+        raise ValueError(f"signal must have shape (n, N), (n, 1, N), or (n, 2, N); got {arr.shape}")
 
     n_seqs = arr.shape[0]
     seq_len = arr.shape[-1]

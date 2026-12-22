@@ -1,4 +1,5 @@
 """Tests for hmmmph.cli and the filter_negative_alpha addition to annotate()."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -67,7 +68,7 @@ def _write_synthetic_h5(path: Path, motifs: list[Motif], n_seqlets: int = 10) ->
         for i, m in enumerate(motifs):
             L = m.length
             pg = grp.create_group(f"pattern_{i}")
-            pg.create_dataset("sequence", data=m.pwm.T)                     # (L, 4)
+            pg.create_dataset("sequence", data=m.pwm.T)  # (L, 4)
             pg.create_dataset("hypothetical_contribs", data=m.mean_hyp_contrib.T)  # (L, 4)
             pg.create_dataset("contrib_scores", data=m.cwm_contrib.T)
             hyp = m.mean_hyp_contrib.T[None, :, :] + rng.standard_normal((n_seqlets, L, 4)) * 0.25
@@ -112,11 +113,19 @@ class TestFilterNegativeAlpha:
         attr[:, 5 : 5 + L] = -3.0 * motif.mean_hyp_contrib
         am = AttributionMap(sequence=seq, attributions=attr)
         anns_filtered = annotate(
-            am, [motif], trans_motif=0.1, sigma2=0.01, sigma2_bg=1.0,
+            am,
+            [motif],
+            trans_motif=0.1,
+            sigma2=0.01,
+            sigma2_bg=1.0,
             filter_negative_alpha=True,
         )
         anns_unfiltered = annotate(
-            am, [motif], trans_motif=0.1, sigma2=0.01, sigma2_bg=1.0,
+            am,
+            [motif],
+            trans_motif=0.1,
+            sigma2=0.01,
+            sigma2_bg=1.0,
             filter_negative_alpha=False,
         )
         assert all(a.alpha > 0 for a in anns_filtered)
@@ -129,10 +138,12 @@ class TestFilterNegativeAlpha:
         """filter_negative_alpha=True prevents negative hits from shadowing positive ones."""
         motif = _make_motif(L=5, seed=2)
         am = _make_planted_attr_map(motif, planted=4, N=25, true_alpha=3.0)
-        anns_on = annotate(am, [motif], trans_motif=0.1, sigma2=0.01, sigma2_bg=1.0,
-                           filter_negative_alpha=True)
-        anns_off = annotate(am, [motif], trans_motif=0.1, sigma2=0.01, sigma2_bg=1.0,
-                            filter_negative_alpha=False)
+        anns_on = annotate(
+            am, [motif], trans_motif=0.1, sigma2=0.01, sigma2_bg=1.0, filter_negative_alpha=True
+        )
+        anns_off = annotate(
+            am, [motif], trans_motif=0.1, sigma2=0.01, sigma2_bg=1.0, filter_negative_alpha=False
+        )
         assert all(a.alpha > 0 for a in anns_on)
         assert any(a.start == 4 and a.end == 9 for a in anns_on)
         # Unfiltered may include negative-alpha calls that were disallowed inside DP
@@ -175,13 +186,19 @@ class TestSampleBgWindows:
 class TestParser:
     def test_annotate_required_args(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5",
-            "--attr", "a.npz",
-            "--ohe", "o.npz",
-            "--output", "out.tsv",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+            ]
+        )
         assert args.motifs == "m.h5"
         assert args.attr == "a.npz"
         assert args.ohe == "o.npz"
@@ -195,15 +212,29 @@ class TestParser:
 
     def test_annotate_optional_flags(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--expected-gap", "50.0",
-            "--keep-negative-alpha",
-            "--verbose",
-            "--pattern-groups", "pos_patterns",
-            "--indices", "0", "1", "3",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--expected-gap",
+                "50.0",
+                "--keep-negative-alpha",
+                "--verbose",
+                "--pattern-groups",
+                "pos_patterns",
+                "--indices",
+                "0",
+                "1",
+                "3",
+            ]
+        )
         assert args.expected_gap == 50.0
         assert args.keep_negative_alpha
         assert args.pattern_groups == ["pos_patterns"]
@@ -212,54 +243,110 @@ class TestParser:
 
     def test_workers_default_is_one(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+            ]
+        )
         assert args.workers == 1
 
     def test_workers_flag(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--workers", "4",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--workers",
+                "4",
+            ]
+        )
         assert args.workers == 4
 
     def test_chunk_size_flag(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--chunk-size", "3",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--chunk-size",
+                "3",
+            ]
+        )
         assert args.chunk_size == 3
 
     def test_chunk_size_must_be_positive(self):
         parser = _build_parser()
         with pytest.raises(SystemExit):
-            parser.parse_args([
-                "annotate",
-                "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz",
-                "--output", "out.tsv",
-                "--chunk-size", "0",
-            ])
+            parser.parse_args(
+                [
+                    "annotate",
+                    "--motifs",
+                    "m.h5",
+                    "--attr",
+                    "a.npz",
+                    "--ohe",
+                    "o.npz",
+                    "--output",
+                    "out.tsv",
+                    "--chunk-size",
+                    "0",
+                ]
+            )
 
     def test_sigma2_floor_frac_default(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+            ]
+        )
         assert args.sigma2_floor_frac == 1.0
 
     def test_min_snr_default(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+            ]
+        )
         assert args.revcomp is True
         assert args.emission_model == "gaussian_bayes"
         assert args.attr_mode == "hybrid"
@@ -279,14 +366,25 @@ class TestParser:
 
     def test_phase1_cli_flags(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--no-revcomp",
-            "--seq-weight", "0.25",
-            "--pwm-pseudocount", "2.5",
-            "--uniform-bg-freqs",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--no-revcomp",
+                "--seq-weight",
+                "0.25",
+                "--pwm-pseudocount",
+                "2.5",
+                "--uniform-bg-freqs",
+            ]
+        )
         assert args.revcomp is False
         assert args.seq_weight == 0.25
         assert args.pwm_pseudocount == 2.5
@@ -294,58 +392,120 @@ class TestParser:
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--sigma2-floor-frac", "0.0",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--sigma2-floor-frac",
+                "0.0",
+            ]
+        )
         assert args.sigma2_floor_frac == 0.0
 
     def test_min_snr_flag(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--min-snr", "0.5",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--min-snr",
+                "0.5",
+            ]
+        )
         assert args.min_snr == 0.5
 
     def test_min_alpha_flag(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--min-alpha", "0.25",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--min-alpha",
+                "0.25",
+            ]
+        )
         assert args.min_alpha == 0.25
 
     def test_sigma2_cwm_trim_threshold_flag(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--sigma2-cwm-trim-threshold", "0.0",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--sigma2-cwm-trim-threshold",
+                "0.0",
+            ]
+        )
         assert args.sigma2_cwm_trim_threshold == 0.0
 
     def test_decode_cwm_trim_threshold_flag(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--decode-cwm-trim-threshold", "0.0",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--decode-cwm-trim-threshold",
+                "0.0",
+            ]
+        )
         assert args.decode_cwm_trim_threshold == 0.0
 
     def test_ic_filter_flags(self):
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
-            "--min-mean-ic", "0.3",
-            "--min-informative-cols", "4",
-            "--informative-ic-threshold", "0.75",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--min-mean-ic",
+                "0.3",
+                "--min-informative-cols",
+                "4",
+                "--informative-ic-threshold",
+                "0.75",
+            ]
+        )
         assert args.min_mean_ic == 0.3
         assert args.min_informative_cols == 4
         assert args.informative_ic_threshold == 0.75
@@ -379,22 +539,38 @@ class TestRunAnnotate:
     def test_produces_output_file(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+            ]
+        )
         _run_annotate(args)
         assert out.exists()
 
     def test_output_has_header(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+            ]
+        )
         _run_annotate(args)
         lines = out.read_text().splitlines()
         assert lines[0] == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
@@ -402,15 +578,24 @@ class TestRunAnnotate:
     def test_annotations_are_valid(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+            ]
+        )
         _run_annotate(args)
         lines = out.read_text().splitlines()[1:]  # skip header
         # Names come from the H5 file: pos_pattern_0, pos_pattern_1, ...
         from hmmmph.io import load_motifs
+
         expected_names = {m.name for m in load_motifs(h5)}
         for line in lines:
             parts = line.split("\t")
@@ -424,12 +609,23 @@ class TestRunAnnotate:
     def test_indices_subset(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path, n=10)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-            "--indices", "0", "2", "4",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+                "--indices",
+                "0",
+                "2",
+                "4",
+            ]
+        )
         _run_annotate(args)
         lines = out.read_text().splitlines()[1:]
         # sequence IDs should be "0", "2", "4" only
@@ -440,24 +636,41 @@ class TestRunAnnotate:
         """With --keep-negative-alpha, run completes without error."""
         h5, attr, ohe, out, _ = self._setup(tmp_path)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-            "--keep-negative-alpha",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+                "--keep-negative-alpha",
+            ]
+        )
         _run_annotate(args)
         assert out.exists()
 
     def test_min_alpha_filters_written_annotations(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-            "--min-alpha", "2.0",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+                "--min-alpha",
+                "2.0",
+            ]
+        )
         _run_annotate(args)
         lines = out.read_text().splitlines()[1:]
         assert all(float(line.split("\t")[5]) >= 2.0 for line in lines)
@@ -466,12 +679,21 @@ class TestRunAnnotate:
         """--pattern-groups pos_patterns should restrict motif loading."""
         h5, attr, ohe, out, _ = self._setup(tmp_path)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-            "--pattern-groups", "pos_patterns",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+                "--pattern-groups",
+                "pos_patterns",
+            ]
+        )
         _run_annotate(args)
         assert out.exists()
 
@@ -480,8 +702,10 @@ class TestRunAnnotate:
         strong = _make_motif(L=6, seed=0)
         degen = _make_degenerate_motif(L=6, seed=99)
         motifs = [strong, degen]
-        attr_maps = [_make_planted_attr_map(strong, planted=5, N=40, true_alpha=3.0, seed=s)
-                     for s in range(5)]
+        attr_maps = [
+            _make_planted_attr_map(strong, planted=5, N=40, true_alpha=3.0, seed=s)
+            for s in range(5)
+        ]
         h5_path = tmp_path / "motifs.h5"
         attr_path = tmp_path / "attr.npz"
         ohe_path = tmp_path / "ohe.npz"
@@ -490,12 +714,21 @@ class TestRunAnnotate:
         _write_synthetic_npz(attr_path, ohe_path, attr_maps)
 
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
-            "--output", str(out_path),
-            "--min-snr", "0.01",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5_path),
+                "--attr",
+                str(attr_path),
+                "--ohe",
+                str(ohe_path),
+                "--output",
+                str(out_path),
+                "--min-snr",
+                "0.01",
+            ]
+        )
         _run_annotate(args)
         lines = out_path.read_text().splitlines()[1:]
         motif_names = {line.split("\t")[1] for line in lines}
@@ -505,8 +738,10 @@ class TestRunAnnotate:
         strong = _make_motif(L=6, seed=0)
         low_ic = _make_low_ic_motif(L=6, seed=123)
         motifs = [strong, low_ic]
-        attr_maps = [_make_planted_attr_map(strong, planted=5, N=40, true_alpha=3.0, seed=s)
-                     for s in range(5)]
+        attr_maps = [
+            _make_planted_attr_map(strong, planted=5, N=40, true_alpha=3.0, seed=s)
+            for s in range(5)
+        ]
         h5_path = tmp_path / "motifs.h5"
         attr_path = tmp_path / "attr.npz"
         ohe_path = tmp_path / "ohe.npz"
@@ -515,12 +750,21 @@ class TestRunAnnotate:
         _write_synthetic_npz(attr_path, ohe_path, attr_maps)
 
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
-            "--output", str(out_path),
-            "--min-mean-ic", "0.1",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5_path),
+                "--attr",
+                str(attr_path),
+                "--ohe",
+                str(ohe_path),
+                "--output",
+                str(out_path),
+                "--min-mean-ic",
+                "0.1",
+            ]
+        )
         _run_annotate(args)
         lines = out_path.read_text().splitlines()[1:]
         motif_names = {line.split("\t")[1] for line in lines}
@@ -530,24 +774,41 @@ class TestRunAnnotate:
         """--sigma2-floor-frac 0.0 disables per-motif flooring; run must complete."""
         h5, attr, ohe, out, _ = self._setup(tmp_path)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-            "--sigma2-floor-frac", "0.0",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+                "--sigma2-floor-frac",
+                "0.0",
+            ]
+        )
         _run_annotate(args)
         assert out.exists()
 
     def test_verbose_reports_decoder_length_distribution(self, tmp_path, capsys):
         h5, attr, ohe, out, _ = self._setup(tmp_path)
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-            "--verbose",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+                "--verbose",
+            ]
+        )
         _run_annotate(args)
         captured = capsys.readouterr()
         assert "decoder motif spans:" in captured.out
@@ -560,11 +821,19 @@ class TestRunAnnotate:
             del f["pos_patterns/pattern_0/contrib_scores"]
 
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out),
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+            ]
+        )
         _run_annotate(args)
         captured = capsys.readouterr()
         assert "fell back to hypothetical_contribs" in captured.err
@@ -575,18 +844,36 @@ class TestRunAnnotate:
         out2 = tmp_path / "out2.tsv"
 
         parser = _build_parser()
-        args1 = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out1),
-        ])
-        args2 = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-            "--output", str(out2),
-            "--workers", "2",
-            "--chunk-size", "2",
-        ])
+        args1 = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out1),
+            ]
+        )
+        args2 = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out2),
+                "--workers",
+                "2",
+                "--chunk-size",
+                "2",
+            ]
+        )
         _run_annotate(args1)
         try:
             _run_annotate(args2)
@@ -614,19 +901,35 @@ class TestRunAnnotate:
 
         parser = _build_parser()
         _run_annotate(
-            parser.parse_args([
-                "annotate",
-                "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
-                "--output", str(out_rc),
-            ])
+            parser.parse_args(
+                [
+                    "annotate",
+                    "--motifs",
+                    str(h5_path),
+                    "--attr",
+                    str(attr_path),
+                    "--ohe",
+                    str(ohe_path),
+                    "--output",
+                    str(out_rc),
+                ]
+            )
         )
         _run_annotate(
-            parser.parse_args([
-                "annotate",
-                "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
-                "--output", str(out_fwd),
-                "--no-revcomp",
-            ])
+            parser.parse_args(
+                [
+                    "annotate",
+                    "--motifs",
+                    str(h5_path),
+                    "--attr",
+                    str(attr_path),
+                    "--ohe",
+                    str(ohe_path),
+                    "--output",
+                    str(out_fwd),
+                    "--no-revcomp",
+                ]
+            )
         )
         rc_rows = [line.split("\t") for line in out_rc.read_text().splitlines()[1:]]
         fwd_rows = [line.split("\t") for line in out_fwd.read_text().splitlines()[1:]]
@@ -681,13 +984,23 @@ class TestRunAnnotate:
         # Requiring min-mean-ic=1.0 only passes when filtering runs AFTER trimming.
         parser = _build_parser()
         _run_annotate(
-            parser.parse_args([
-                "annotate",
-                "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
-                "--output", str(out_path),
-                "--min-mean-ic", "1.0",
-                "--min-snr", "0.2",
-            ])
+            parser.parse_args(
+                [
+                    "annotate",
+                    "--motifs",
+                    str(h5_path),
+                    "--attr",
+                    str(attr_path),
+                    "--ohe",
+                    str(ohe_path),
+                    "--output",
+                    str(out_path),
+                    "--min-mean-ic",
+                    "1.0",
+                    "--min-snr",
+                    "0.2",
+                ]
+            )
         )
         rows = [line.split("\t") for line in out_path.read_text().splitlines()[1:]]
         assert any(int(r[3]) == 10 and int(r[4]) == 13 for r in rows)
@@ -708,13 +1021,23 @@ class TestRunAnnotate:
 
         parser = _build_parser()
         _run_annotate(
-            parser.parse_args([
-                "annotate",
-                "--motifs", str(h5), "--attr", str(attr), "--ohe", str(ohe),
-                "--output", str(out),
-                "--max-sequences", "2",
-                "--crop-width", "30",
-            ])
+            parser.parse_args(
+                [
+                    "annotate",
+                    "--motifs",
+                    str(h5),
+                    "--attr",
+                    str(attr),
+                    "--ohe",
+                    str(ohe),
+                    "--output",
+                    str(out),
+                    "--max-sequences",
+                    "2",
+                    "--crop-width",
+                    "30",
+                ]
+            )
         )
         rows = [line.split("\t") for line in out.read_text().splitlines()[1:]]
         assert rows

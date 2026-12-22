@@ -525,9 +525,7 @@ def fit_active_bg_scale(
             chi2_ratio = _CHI2_MEDIAN_PER_DOF.get(int(round(dof)), 1.0 - 2.0 / (9.0 * dof))
             scale = float(np.percentile(nz, quantile)) / chi2_ratio
 
-    base = fit_student_t_scale(
-        bg_windows, sigma2_seqlets, dof=dof, floor_frac=floor_frac
-    )
+    base = fit_student_t_scale(bg_windows, sigma2_seqlets, dof=dof, floor_frac=floor_frac)
     return max(scale, base)
 
 

@@ -18,12 +18,10 @@ import argparse
 import csv
 import multiprocessing as mp
 import time
-import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
-from numpy.lib import format as np_format
 
 from hmmmph.calibration import make_sigma2_calibration_inputs
 from hmmmph.emission import VALID_ATTR_MODES, VALID_EMISSION_MODELS, information_content
@@ -37,6 +35,7 @@ from hmmmph.io import (
     load_region_starts,
     load_seqlet_intervals,
     load_seqlet_windows,
+    peek_npz_seq_len,
     trim_motifs_by_contrib_scores,
     write_annotations,
 )
@@ -74,9 +73,7 @@ def _parse_model_spec(spec: str) -> tuple[str, str, str]:
     elif len(parts) == 3:
         em, am, bg = parts
     else:
-        raise ValueError(
-            f"Invalid --models entry {spec!r}; expected emission[:attr[:background]]"
-        )
+        raise ValueError(f"Invalid --models entry {spec!r}; expected emission[:attr[:background]]")
     if em not in VALID_EMISSION_MODELS:
         raise ValueError(f"Unknown emission_model {em!r} in {spec!r}")
     if am not in VALID_ATTR_MODES:
@@ -113,10 +110,7 @@ def _decode_maps(
     rem = len(attr_maps) - 1
     n_workers = min(workers, rem)
     chunk_size = max(1, (rem + n_workers * 4 - 1) // (n_workers * 4))
-    slices = [
-        (1 + i, min(len(attr_maps), 1 + i + chunk_size))
-        for i in range(0, rem, chunk_size)
-    ]
+    slices = [(1 + i, min(len(attr_maps), 1 + i + chunk_size)) for i in range(0, rem, chunk_size)]
 
     global _WORKER_DECODER, _WORKER_KWARGS, _WORKER_MAPS
     _WORKER_DECODER = decoder
@@ -319,17 +313,7 @@ def _summary_row(
 
 def _peek_npz_seq_len(path: Path) -> int:
     """Return the sequence length (axis 2) of the leading array in an npz without reading data."""
-    if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as zf:
-            npy_names = [n for n in zf.namelist() if n.endswith(".npy")]
-            member = "arr_0.npy" if "arr_0.npy" in npy_names else npy_names[0]
-            with zf.open(member) as fh:
-                version = np_format.read_magic(fh)
-                shape, _, _ = np_format._read_array_header(fh, version)
-                return int(shape[2])
-    with np.load(path) as data:
-        key = "arr_0" if "arr_0" in data else list(data.keys())[0]
-        return int(data[key].shape[2])
+    return peek_npz_seq_len(path)
 
 
 def _write_tsv(path: Path, rows: list[dict[str, object]]) -> None:
@@ -446,9 +430,7 @@ def main() -> None:
     indices = np.array(args.indices) if args.indices is not None else None
 
     full_seq_len = _peek_npz_seq_len(args.attr)
-    crop_offset = (
-        (full_seq_len - args.crop_width) // 2 if args.crop_width is not None else 0
-    )
+    crop_offset = (full_seq_len - args.crop_width) // 2 if args.crop_width is not None else 0
 
     motifs_all = load_motifs(args.motifs, pattern_groups=pattern_groups)
     windows_all = load_seqlet_windows(args.motifs, motifs=motifs_all, pattern_groups=pattern_groups)

@@ -301,9 +301,7 @@ class AttributionBatch:
         packed_bases: np.ndarray | None = None,
     ) -> None:
         if attributions.ndim != 3 or attributions.shape[1] != 4:
-            raise ValueError(
-                f"attributions must have shape (n, 4, N), got {attributions.shape}"
-            )
+            raise ValueError(f"attributions must have shape (n, 4, N), got {attributions.shape}")
         self.attributions = attributions
         n, _, seq_len = attributions.shape
         expected_bytes = (seq_len + 3) >> 2
@@ -318,9 +316,7 @@ class AttributionBatch:
         elif base_indices is not None:
             bi = np.asarray(base_indices, dtype=np.uint8)
             if bi.shape != (n, seq_len):
-                raise ValueError(
-                    f"base_indices shape {bi.shape} must match ({n}, {seq_len})"
-                )
+                raise ValueError(f"base_indices shape {bi.shape} must match ({n}, {seq_len})")
             self.packed_bases = pack_bases_2bit(bi)
         else:
             raise ValueError("Provide either packed_bases or base_indices")
@@ -330,9 +326,7 @@ class AttributionBatch:
         if sequence_ids is None:
             self.sequence_ids: list[str] = [str(i) for i in range(n)]
         elif len(sequence_ids) != n:
-            raise ValueError(
-                f"sequence_ids length {len(sequence_ids)} must match n={n}"
-            )
+            raise ValueError(f"sequence_ids length {len(sequence_ids)} must match n={n}")
         else:
             self.sequence_ids = sequence_ids
 

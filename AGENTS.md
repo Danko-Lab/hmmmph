@@ -8,7 +8,7 @@ This file provides guidance for coding agents when working with code in this rep
 
 ## Development Setup
 
-`dev` dependencies (`pytest`, `ruff`) are declared in `[dependency-groups]` (PEP 735) in `pyproject.toml`, so `uv sync` installs the editable package and dev tools into `.venv` automatically:
+`dev` dependencies (`pytest`, `ruff`, `ty`) are declared in `[dependency-groups]` (PEP 735) in `pyproject.toml`, so `uv sync` installs the editable package and dev tools into `.venv` automatically:
 
 ```bash
 uv sync                          # create/sync .venv with package + dev group
@@ -27,7 +27,8 @@ environment via `uv run`:
 uv run pytest                    # run all tests
 uv run pytest tests/test_foo.py  # run a single test file
 uv run ruff check src/ scripts/ tests/
-uv run ruff format src/ scripts/ tests/
+uv run ruff format --check src/ scripts/ tests/
+uv run ty check src/
 uv run python scripts/benchmark_decode_throughput.py --help
 ```
 

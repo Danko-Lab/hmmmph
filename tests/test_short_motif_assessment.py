@@ -171,10 +171,26 @@ class TestShortMotifFalsePositiveRate:
         long_fps = 0
         for seed in range(100):
             am = _noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=seed)
-            ta_fps += len(annotate(am, [ta], trans_motif=pi_equal, sigma2=sigma2,
-                                   sigma2_bg=sigma2_bg, filter_negative_alpha=False))
-            long_fps += len(annotate(am, [long_], trans_motif=pi_equal, sigma2=sigma2,
-                                     sigma2_bg=sigma2_bg, filter_negative_alpha=False))
+            ta_fps += len(
+                annotate(
+                    am,
+                    [ta],
+                    trans_motif=pi_equal,
+                    sigma2=sigma2,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=False,
+                )
+            )
+            long_fps += len(
+                annotate(
+                    am,
+                    [long_],
+                    trans_motif=pi_equal,
+                    sigma2=sigma2,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=False,
+                )
+            )
 
         assert ta_fps > long_fps, (
             f"L=2 (ta_fps={ta_fps}) should exceed L=8 (long_fps={long_fps}) with equal pi"
@@ -196,18 +212,32 @@ class TestShortMotifFalsePositiveRate:
         N = 300
         sigma2_bg = 1.0
         long_motif = _long_random_motif(L=8, seed=0)
-        pi = 0.05   # fixed scalar to isolate sigma2 effect
+        pi = 0.05  # fixed scalar to isolate sigma2 effect
 
         fps_uncalibrated = sum(
-            len(annotate(_noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=s),
-                         [long_motif], trans_motif=pi, sigma2=sigma2_bg, sigma2_bg=sigma2_bg,
-                         filter_negative_alpha=False))
+            len(
+                annotate(
+                    _noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=s),
+                    [long_motif],
+                    trans_motif=pi,
+                    sigma2=sigma2_bg,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=False,
+                )
+            )
             for s in range(100)
         )
         fps_calibrated = sum(
-            len(annotate(_noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=s),
-                         [long_motif], trans_motif=pi, sigma2=0.1 * sigma2_bg,
-                         sigma2_bg=sigma2_bg, filter_negative_alpha=False))
+            len(
+                annotate(
+                    _noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=s),
+                    [long_motif],
+                    trans_motif=pi,
+                    sigma2=0.1 * sigma2_bg,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=False,
+                )
+            )
             for s in range(100)
         )
 
@@ -468,8 +498,9 @@ class TestTransitionCostStructure:
         N = 40
         planted = 5
 
-        am = _planted_attr_map(tata, planted=planted, N=N, alpha=alpha,
-                               sigma2_bg=sigma2_bg, seed=99)
+        am = _planted_attr_map(
+            tata, planted=planted, N=N, alpha=alpha, sigma2_bg=sigma2_bg, seed=99
+        )
 
         sigma2_arr = np.array([sigma2, sigma2])
         scores, alphas = score_matrix(am, motifs, sigma2=sigma2_arr, sigma2_bg=sigma2_bg)

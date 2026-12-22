@@ -440,8 +440,7 @@ def evaluate_seqlet_recall(
     }
     per_motif_any = {m: pm_any[m] / cnt if cnt else float("nan") for m, cnt in pm_total.items()}
     per_motif_offset = {
-        m: float(np.median(pm_offsets[m])) if pm_offsets[m] else float("nan")
-        for m in pm_total
+        m: float(np.median(pm_offsets[m])) if pm_offsets[m] else float("nan") for m in pm_total
     }
 
     return SeqletRecallSummary(
@@ -932,8 +931,7 @@ def _evaluate_recon_and_cwms(
         if not is_sorted:
             placed_sorted = sorted(placed, key=lambda x: (x[0], x[1]))
             has_overlap = any(
-                placed_sorted[k][0] < placed_sorted[k - 1][1]
-                for k in range(1, len(placed_sorted))
+                placed_sorted[k][0] < placed_sorted[k - 1][1] for k in range(1, len(placed_sorted))
             )
         else:
             has_overlap = False
@@ -1005,9 +1003,7 @@ def _evaluate_recon_and_cwms(
             else 0.0
         )
         corr_h = (
-            dot_hyp / np.sqrt(sst_hyp * nrm_hat_hyp)
-            if sst_hyp > 0.0 and nrm_hat_hyp > 0.0
-            else 0.0
+            dot_hyp / np.sqrt(sst_hyp * nrm_hat_hyp) if sst_hyp > 0.0 and nrm_hat_hyp > 0.0 else 0.0
         )
         recon_summary = ReconstructionSummary(
             global_r2_proj=float(r2_p),

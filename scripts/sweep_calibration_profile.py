@@ -189,9 +189,7 @@ class AlphaSummary:
     pos_alpha_sum: float = 0.0
     neg_alpha_sum: float = 0.0
     per_motif: Counter[str] = field(default_factory=Counter)
-    per_motif_alpha_sum: defaultdict[str, float] = field(
-        default_factory=lambda: defaultdict(float)
-    )
+    per_motif_alpha_sum: defaultdict[str, float] = field(default_factory=lambda: defaultdict(float))
 
     def update(self, anns: Iterable[Annotation], min_alpha: float) -> None:
         for ann in anns:
@@ -262,11 +260,7 @@ def _make_filter_mask(
     min_informative_cols: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     snr = np.array([m.cwm_sq_norm / (4.0 * m.length * s) for m, s in zip(motifs, sigma2)])
-    keep = (
-        (snr >= min_snr)
-        & (mean_ic >= min_mean_ic)
-        & (informative_cols >= min_informative_cols)
-    )
+    keep = (snr >= min_snr) & (mean_ic >= min_mean_ic) & (informative_cols >= min_informative_cols)
     return keep, snr
 
 
@@ -550,8 +544,7 @@ def main() -> None:
     if args.max_sequences is not None:
         attr_maps = attr_maps[: args.max_sequences]
     sequence_ids = [
-        str(int(indices[i])) if indices is not None else str(i)
-        for i in range(len(attr_maps))
+        str(int(indices[i])) if indices is not None else str(i) for i in range(len(attr_maps))
     ]
     total_bp = sum(am.length for am in attr_maps)
     map_load_seconds = time.perf_counter() - map_start
@@ -585,11 +578,7 @@ def main() -> None:
             )
         )
         n_decode_contrib_all = int(
-            sum(
-                1
-                for source in decode_trim_sources_all.values()
-                if source == "contrib_scores"
-            )
+            sum(1 for source in decode_trim_sources_all.values() if source == "contrib_scores")
         )
         n_decode_fallback_all = len(decode_motifs_all) - n_decode_contrib_all
         if decode_trim_threshold > 0.0 and n_decode_fallback_all:
@@ -675,9 +664,7 @@ def main() -> None:
 
                     motifs_orig_kept = [m for m, keep in zip(motifs_all, keep_mask) if keep]
                     calib_motifs_kept = [m for m, keep in zip(calib_motifs, keep_mask) if keep]
-                    decode_motifs_fwd = [
-                        m for m, keep in zip(decode_motifs_all, keep_mask) if keep
-                    ]
+                    decode_motifs_fwd = [m for m, keep in zip(decode_motifs_all, keep_mask) if keep]
                     sigma2_raw_kept = sigma2_raw[keep_mask]
                     sigma2_fwd = sigma2_floored[keep_mask]
                     mean_ic = mean_ic_all[keep_mask]
@@ -749,9 +736,7 @@ def main() -> None:
                                     qh = fit_student_t_scale(bg_windows, dof=3.0)
                                     qp = fit_student_t_scale(bg_proj_windows, dof=1.0)
                                     run_sigma2_bg = max(run_sigma2_bg, float(np.median(s2_dof3)))
-                                    s2_bg_proj = max(
-                                        s2_bg_proj, float(np.median(sigma2_raw_kept))
-                                    )
+                                    s2_bg_proj = max(s2_bg_proj, float(np.median(sigma2_raw_kept)))
                                     s2_bg_quiet = max(min(qh, run_sigma2_bg), 1e-12)
                                     s2_bg_quiet_proj = max(min(qp, s2_bg_proj), 1e-12)
                             else:
@@ -882,9 +867,7 @@ def main() -> None:
                                 ),
                                 "decode_len_max": int(decode_lengths.max()),
                                 "decode_unique_lengths": int(np.unique(decode_lengths).size),
-                                "decode_length_distribution": _length_distribution(
-                                    decode_lengths
-                                ),
+                                "decode_length_distribution": _length_distribution(decode_lengths),
                                 "decode_trim_contrib_scores": n_decode_contrib,
                                 "decode_trim_hyp_fallback": n_decode_fallback,
                                 "sigma2_floor_frac": floor_frac,

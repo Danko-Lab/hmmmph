@@ -102,10 +102,26 @@ class TestPhase2KernelExactness:
         a_nb = np.zeros((len(motifs), N))
 
         args_common = (
-            attr, obs_attr, hyp_sq, obs_sq, base_idx, params.lengths,
-            params.templates, params.contrib_templates, params.log_pwms,
-            params.f_sq_norms, params.c_sq_norms, alpha_mu, alpha_sigma,
-            0.8, 0.6, w_proj, w_hyp, 1.0, False, 0.0,
+            attr,
+            obs_attr,
+            hyp_sq,
+            obs_sq,
+            base_idx,
+            params.lengths,
+            params.templates,
+            params.contrib_templates,
+            params.log_pwms,
+            params.f_sq_norms,
+            params.c_sq_norms,
+            alpha_mu,
+            alpha_sigma,
+            0.8,
+            0.6,
+            w_proj,
+            w_hyp,
+            1.0,
+            False,
+            0.0,
         )
         _score_matrix_gaussian_bayes_scalar(*args_common, s_sc, a_sc)
         _score_matrix_gaussian_bayes_numba(*args_common, s_nb, a_nb)
@@ -139,11 +155,29 @@ class TestPhase2KernelExactness:
         a_nb = np.zeros((len(motifs), N))
 
         args_common = (
-            attr, obs_attr, hyp_sq, obs_sq, base_idx, params.lengths,
-            params.templates, params.contrib_templates, params.col_hyp_sq,
-            params.col_proj_sq, params.log_pwms, params.f_sq_norms,
-            params.c_sq_norms, alpha_mu, alpha_sigma,
-            0.5, 0.4, 4.0, w_proj, w_hyp, 1.0, False, 0.0,
+            attr,
+            obs_attr,
+            hyp_sq,
+            obs_sq,
+            base_idx,
+            params.lengths,
+            params.templates,
+            params.contrib_templates,
+            params.col_hyp_sq,
+            params.col_proj_sq,
+            params.log_pwms,
+            params.f_sq_norms,
+            params.c_sq_norms,
+            alpha_mu,
+            alpha_sigma,
+            0.5,
+            0.4,
+            4.0,
+            w_proj,
+            w_hyp,
+            1.0,
+            False,
+            0.0,
         )
         _score_matrix_student_t_scalar(*args_common, s_sc, a_sc)
         _score_matrix_student_t_numba(*args_common, s_nb, a_nb)
@@ -303,8 +337,8 @@ class TestPhase2MathematicalProperties:
         gata = _make_gata_motif(scale=1.0)
         # Construct an unrelated template with small positive overlap (cos ~ 0.15)
         bad_signal = np.zeros((4, 4))
-        bad_signal[1, :] = 1.0   # C channel huge
-        bad_signal[2, 0] = 0.2   # tiny positive dot with GATA
+        bad_signal[1, :] = 1.0  # C channel huge
+        bad_signal[2, 0] = 0.2  # tiny positive dot with GATA
         bad_signal -= bad_signal.mean(axis=0, keepdims=True)
 
         N = 40
@@ -504,17 +538,27 @@ class TestPhase2CLI:
         h5, attr, ohe = self._make_dataset(tmp_path)
         out = tmp_path / f"out_{emission_model}_{attr_mode}_{bg_model}.tsv"
         parser = _build_parser()
-        args = parser.parse_args([
-            "annotate",
-            "--motifs", str(h5),
-            "--attr", str(attr),
-            "--ohe", str(ohe),
-            "--output", str(out),
-            "--emission-model", emission_model,
-            "--attr-mode", attr_mode,
-            "--background-model", bg_model,
-            "--prior-mode", "seqlet",
-        ])
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+                "--emission-model",
+                emission_model,
+                "--attr-mode",
+                attr_mode,
+                "--background-model",
+                bg_model,
+                "--prior-mode",
+                "seqlet",
+            ]
+        )
         _run_annotate(args)
         rows = [line.split("\t") for line in out.read_text().splitlines()[1:]]
         assert any(int(r[3]) == 12 and int(r[4]) == 16 and r[2] == "+" for r in rows)

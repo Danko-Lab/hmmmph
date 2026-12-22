@@ -59,9 +59,7 @@ def make_sigma2_calibration_inputs(
         start, end = span
         resolved_spans[motif.name] = span
         cropped_contrib = (
-            motif.contrib_scores[:, start:end].copy()
-            if motif.contrib_scores is not None
-            else None
+            motif.contrib_scores[:, start:end].copy() if motif.contrib_scores is not None else None
         )
         cropped_motifs.append(
             Motif(

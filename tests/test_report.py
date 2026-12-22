@@ -1,4 +1,5 @@
 """Tests for hmmmph.report."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -38,7 +39,7 @@ def _make_motif_h5(path: Path, n_motifs: int = 2, L: int = 8, n_seqlets: int = 5
         grp = f.create_group("pos_patterns")
         for i in range(n_motifs):
             pg = grp.create_group(f"pattern_{i}")
-            pwm = rng.dirichlet(np.ones(4), size=L)          # (L, 4)
+            pwm = rng.dirichlet(np.ones(4), size=L)  # (L, 4)
             mhc = rng.standard_normal((L, 4))
             hyp = rng.standard_normal((n_seqlets, L, 4))
             pg.create_dataset("sequence", data=pwm)
@@ -592,18 +593,29 @@ class TestMetaplotAndFinemoReport:
         out_html = tmp_path / "report.html"
         tsv_dir = tmp_path / "report_tsvs"
         parser = _build_parser()
-        args = parser.parse_args([
-            "report",
-            "--annotations", str(tsv_path),
-            "--motifs", str(h5_path),
-            "--output", str(out_html),
-            "--attr", str(attr_path),
-            "--ohe", str(ohe_path),
-            "--signal-npz", str(sig_path),
-            "--metaplot-flank", "20",
-            "--tsv-dir", str(tsv_dir),
-            "--signal-label", "PRO-cap signal",
-        ])
+        args = parser.parse_args(
+            [
+                "report",
+                "--annotations",
+                str(tsv_path),
+                "--motifs",
+                str(h5_path),
+                "--output",
+                str(out_html),
+                "--attr",
+                str(attr_path),
+                "--ohe",
+                str(ohe_path),
+                "--signal-npz",
+                str(sig_path),
+                "--metaplot-flank",
+                "20",
+                "--tsv-dir",
+                str(tsv_dir),
+                "--signal-label",
+                "PRO-cap signal",
+            ]
+        )
         _run_report(args)
 
         html = out_html.read_text()

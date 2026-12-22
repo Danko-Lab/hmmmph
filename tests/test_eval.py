@@ -155,10 +155,7 @@ class TestEvalMetrics:
 
     def test_make_null_attr_maps_zero_and_shuffled(self):
         rng = np.random.default_rng(0)
-        maps = [
-            AttributionMap("ACGT" * 5, rng.standard_normal((4, 20)))
-            for _ in range(3)
-        ]
+        maps = [AttributionMap("ACGT" * 5, rng.standard_normal((4, 20))) for _ in range(3)]
         z_maps = make_null_attr_maps(maps, mode="zero", noise_frac=1e-4, seed=0)
         assert len(z_maps) == 3
         assert all(z.sequence == m.sequence for z, m in zip(z_maps, maps))
@@ -278,12 +275,19 @@ class TestPhase3IOAndBenchmarkScript:
             [
                 sys.executable,
                 str(script),
-                "--motifs", str(h5_path),
-                "--attr", str(attr_path),
-                "--ohe", str(ohe_path),
-                "--output-dir", str(out_dir),
-                "--models", "student_t:hybrid:single", "gaussian_bayes:hybrid:two_state",
-                "--finemo-hits", str(finemo_tsv),
+                "--motifs",
+                str(h5_path),
+                "--attr",
+                str(attr_path),
+                "--ohe",
+                str(ohe_path),
+                "--output-dir",
+                str(out_dir),
+                "--models",
+                "student_t:hybrid:single",
+                "gaussian_bayes:hybrid:two_state",
+                "--finemo-hits",
+                str(finemo_tsv),
                 "--run-null-fpr",
             ],
             capture_output=True,

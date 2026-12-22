@@ -95,8 +95,8 @@ def main() -> None:
             seqlets = int(report_row["num_seqlets"])
             row["hits_total"] = hits
             row["seqlets_report"] = seqlets
-            row["hits_per_seqlet"] = float("inf") if seqlets == 0 and hits > 0 else (
-                hits / seqlets if seqlets else 0.0
+            row["hits_per_seqlet"] = (
+                float("inf") if seqlets == 0 and hits > 0 else (hits / seqlets if seqlets else 0.0)
             )
             row["seqlet_recall"] = float(report_row["seqlet_recall"])
             row["cwm_similarity"] = float(report_row["cwm_similarity"])
@@ -112,21 +112,25 @@ def main() -> None:
             rows = rows[: args.top_n]
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(rows[0].keys()) if rows else [
-        "motif_name",
-        "length",
-        "seqlets_h5",
-        "sigma2_calib_start",
-        "sigma2_calib_end",
-        "sigma2_calib_len",
-        "sigma2_calib_frac",
-        "mean_ic",
-        "max_ic",
-        "informative_cols",
-        "cwm_sq_norm",
-        "cwm_abs_mean",
-        "cwm_abs_max",
-    ]
+    fieldnames = (
+        list(rows[0].keys())
+        if rows
+        else [
+            "motif_name",
+            "length",
+            "seqlets_h5",
+            "sigma2_calib_start",
+            "sigma2_calib_end",
+            "sigma2_calib_len",
+            "sigma2_calib_frac",
+            "mean_ic",
+            "max_ic",
+            "informative_cols",
+            "cwm_sq_norm",
+            "cwm_abs_mean",
+            "cwm_abs_max",
+        ]
+    )
     with args.output.open("w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames, delimiter="\t")
         writer.writeheader()

@@ -1,4 +1,5 @@
 """Tests for hmmmph.io — uses synthetic HDF5 and npz fixtures built in memory."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -34,8 +35,8 @@ def _make_h5(path: Path, patterns: dict) -> None:
             grp = f.create_group(group_name)
             for i, (pwm, mhc, seqlets) in enumerate(pattern_list):
                 pg = grp.create_group(f"pattern_{i}")
-                pg.create_dataset("sequence", data=pwm)              # (L, 4)
-                pg.create_dataset("hypothetical_contribs", data=mhc) # (L, 4)
+                pg.create_dataset("sequence", data=pwm)  # (L, 4)
+                pg.create_dataset("hypothetical_contribs", data=mhc)  # (L, 4)
                 sq = pg.create_group("seqlets")
                 sq.create_dataset("hypothetical_contribs", data=seqlets)  # (n, L, 4)
 
@@ -485,17 +486,13 @@ class TestLoadAttributionMaps:
         attr, _, _ = self._make_pair(tmp_path, n=n, N=N)
         maps = load_attribution_maps(tmp_path / "attr.npz", tmp_path / "ohe.npz")
         for ex in range(n):
-            np.testing.assert_array_almost_equal(
-                maps[ex].attributions, attr[ex].astype(np.float64)
-            )
+            np.testing.assert_array_almost_equal(maps[ex].attributions, attr[ex].astype(np.float64))
 
     def test_indices_subset(self, tmp_path):
         n, N = 10, 15
         attr, ohe, bases = self._make_pair(tmp_path, n=n, N=N)
         indices = np.array([0, 3, 7])
-        maps = load_attribution_maps(
-            tmp_path / "attr.npz", tmp_path / "ohe.npz", indices=indices
-        )
+        maps = load_attribution_maps(tmp_path / "attr.npz", tmp_path / "ohe.npz", indices=indices)
         assert len(maps) == 3
         base_chars = "ACGT"
         for k, ex in enumerate(indices):
@@ -534,7 +531,7 @@ class TestLoadAttributionMaps:
         """npz file containing no arrays raises ValueError."""
         attr_path = tmp_path / "attr.npz"
         ohe_path = tmp_path / "ohe.npz"
-        np.savez(attr_path)   # no arrays
+        np.savez(attr_path)  # no arrays
         np.savez(ohe_path, np.zeros((3, 4, 10), dtype=np.int8))
         with pytest.raises(ValueError, match="contains no arrays"):
             load_attribution_maps(attr_path, ohe_path)
@@ -542,7 +539,7 @@ class TestLoadAttributionMaps:
     def test_attr_not_3d_raises(self, tmp_path):
         attr_path = tmp_path / "attr.npz"
         ohe_path = tmp_path / "ohe.npz"
-        np.savez(attr_path, np.zeros((4, 10)))        # 2-D, not 3-D
+        np.savez(attr_path, np.zeros((4, 10)))  # 2-D, not 3-D
         np.savez(ohe_path, np.zeros((3, 4, 10)))
         with pytest.raises(ValueError, match="3-D"):
             load_attribution_maps(attr_path, ohe_path)
@@ -551,7 +548,7 @@ class TestLoadAttributionMaps:
         attr_path = tmp_path / "attr.npz"
         ohe_path = tmp_path / "ohe.npz"
         np.savez(attr_path, np.zeros((3, 4, 10)))
-        np.savez(ohe_path, np.zeros((4, 10)))          # 2-D, not 3-D
+        np.savez(ohe_path, np.zeros((4, 10)))  # 2-D, not 3-D
         with pytest.raises(ValueError, match="3-D"):
             load_attribution_maps(attr_path, ohe_path)
 

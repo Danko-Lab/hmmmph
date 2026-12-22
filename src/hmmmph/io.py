@@ -8,12 +8,13 @@ from __future__ import annotations
 import bisect
 import csv
 import gzip
+import importlib
 import sys
 import zipfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Iterable, TextIO
+from typing import IO, Iterable, TextIO
 
 import h5py
 import numpy as np
@@ -122,6 +123,20 @@ def _open_text(path: str | Path) -> TextIO:
     return p.open(newline="")
 
 
+def _read_npy_header(fh: IO[bytes]) -> tuple[tuple[int, ...], bool, np.dtype]:
+    """Read ``(shape, fortran_order, dtype)`` from an open ``.npy`` stream."""
+    version = np_format.read_magic(fh)
+    if version == (1, 0):
+        return np_format.read_array_header_1_0(fh)
+    if version == (2, 0):
+        return np_format.read_array_header_2_0(fh)
+    read_header = getattr(np_format, "_read_array_header", None)
+    if read_header is None:
+        format_impl = importlib.import_module("numpy.lib._format_impl")
+        read_header = getattr(format_impl, "_read_array_header")
+    return read_header(fh, version)
+
+
 def _load_npz_array(
     path: str | Path,
     label: str,
@@ -151,8 +166,7 @@ def _load_npz_array(
                     file=sys.stderr,
                 )
             with zf.open(member) as fh:
-                version = np_format.read_magic(fh)
-                shape, fortran, dtype = np_format._read_array_header(fh, version)
+                shape, fortran, dtype = _read_npy_header(fh)
                 if not fortran and len(shape) >= 1 and max_rows < shape[0]:
                     row_elems = int(np.prod(shape[1:], dtype=np.int64))
                     n_bytes = int(max_rows) * row_elems * dtype.itemsize
@@ -335,9 +349,7 @@ def trim_motifs_by_contrib_scores(
         start, end = contribution_support_span(track, threshold)
         spans[motif.name] = (start, end)
         cropped_contrib = (
-            motif.contrib_scores[:, start:end].copy()
-            if motif.contrib_scores is not None
-            else None
+            motif.contrib_scores[:, start:end].copy() if motif.contrib_scores is not None else None
         )
         trimmed.append(
             Motif(
@@ -617,9 +629,7 @@ def load_attribution_maps(
     if crop_width is not None:
         seq_len = attr_data.shape[2]
         if crop_width <= 0 or crop_width > seq_len:
-            raise ValueError(
-                f"crop_width must be in [1, {seq_len}]; got {crop_width}"
-            )
+            raise ValueError(f"crop_width must be in [1, {seq_len}]; got {crop_width}")
         offset = (seq_len - crop_width) // 2
         attr_data = attr_data[:, :, offset : offset + crop_width]
         ohe_data = ohe_data[:, :, offset : offset + crop_width]
@@ -671,19 +681,13 @@ def load_attribution_batch(
             m_attr = _select_npz_member(zf_attr, attr_path, "attr")
             m_ohe = _select_npz_member(zf_ohe, ohe_path, "ohe")
             with zf_attr.open(m_attr) as fh_attr, zf_ohe.open(m_ohe) as fh_ohe:
-                v_a = np_format.read_magic(fh_attr)
-                shape_a, fortran_a, dtype_a = np_format._read_array_header(fh_attr, v_a)
-                v_o = np_format.read_magic(fh_ohe)
-                shape_o, fortran_o, dtype_o = np_format._read_array_header(fh_ohe, v_o)
+                shape_a, fortran_a, dtype_a = _read_npy_header(fh_attr)
+                shape_o, fortran_o, dtype_o = _read_npy_header(fh_ohe)
 
                 if len(shape_a) != 3:
-                    raise ValueError(
-                        f"attr array must be 3-D (n, 4, N); got shape {shape_a}"
-                    )
+                    raise ValueError(f"attr array must be 3-D (n, 4, N); got shape {shape_a}")
                 if len(shape_o) != 3:
-                    raise ValueError(
-                        f"ohe array must be 3-D (n, 4, N); got shape {shape_o}"
-                    )
+                    raise ValueError(f"ohe array must be 3-D (n, 4, N); got shape {shape_o}")
                 if shape_a[1] != 4:
                     raise ValueError(
                         f"attr array must have 4 channels (axis 1); got shape {shape_a}"
@@ -694,16 +698,13 @@ def load_attribution_batch(
                     )
                 if shape_a != shape_o:
                     raise ValueError(
-                        f"attr and ohe arrays must have the same shape; "
-                        f"got {shape_a} and {shape_o}"
+                        f"attr and ohe arrays must have the same shape; got {shape_a} and {shape_o}"
                     )
 
                 if not fortran_a and not fortran_o:
                     n_total, _, seq_len = shape_a
                     n_out = (
-                        n_total
-                        if max_examples is None
-                        else min(n_total, max(0, int(max_examples)))
+                        n_total if max_examples is None else min(n_total, max(0, int(max_examples)))
                     )
                     if crop_width is not None:
                         if crop_width <= 0 or crop_width > seq_len:
@@ -818,13 +819,9 @@ def load_attribution_batch(
     if ohe_data.ndim != 3:
         raise ValueError(f"ohe array must be 3-D (n, 4, N); got shape {ohe_data.shape}")
     if attr_data.shape[1] != 4:
-        raise ValueError(
-            f"attr array must have 4 channels (axis 1); got shape {attr_data.shape}"
-        )
+        raise ValueError(f"attr array must have 4 channels (axis 1); got shape {attr_data.shape}")
     if ohe_data.shape[1] != 4:
-        raise ValueError(
-            f"ohe array must have 4 channels (axis 1); got shape {ohe_data.shape}"
-        )
+        raise ValueError(f"ohe array must have 4 channels (axis 1); got shape {ohe_data.shape}")
     if attr_data.shape != ohe_data.shape:
         raise ValueError(
             f"attr and ohe arrays must have the same shape; "
@@ -968,8 +965,7 @@ def load_region_intervals(path: str | Path) -> dict[str, tuple[str, int]]:
         if "peak_id" in data:
             peak_ids = np.asarray(data["peak_id"], dtype=np.int64)
             return {
-                str(int(pid)): (chrom, int(st))
-                for pid, chrom, st in zip(peak_ids, chroms, starts)
+                str(int(pid)): (chrom, int(st)) for pid, chrom, st in zip(peak_ids, chroms, starts)
             }
         return {str(i): (chrom, int(st)) for i, (chrom, st) in enumerate(zip(chroms, starts))}
 
@@ -1030,8 +1026,7 @@ def peek_npz_seq_len(path: str | Path) -> int:
                 raise ValueError(f"NPZ file '{path}' contains no arrays")
             member = "arr_0.npy" if "arr_0.npy" in npy_names else npy_names[0]
             with zf.open(member) as fh:
-                version = np_format.read_magic(fh)
-                shape, _, _ = np_format._read_array_header(fh, version)
+                shape, _, _ = _read_npy_header(fh)
                 return int(shape[-1])
     with np.load(path) as data:
         key = "arr_0" if "arr_0" in data else list(data.keys())[0]

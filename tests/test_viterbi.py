@@ -373,12 +373,8 @@ class TestKernelEquivalence:
             params.log_stay,
         )
         s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp_scalar(*args_scalar)
-        g_starts, g_ends, g_idx, g_alphas, g_scores, g_n = _viterbi_dp_grouped_scalar(
-            *args_grouped
-        )
-        c_starts, c_ends, c_idx, c_alphas, c_scores, c_n = _viterbi_dp_grouped(
-            *args_grouped
-        )
+        g_starts, g_ends, g_idx, g_alphas, g_scores, g_n = _viterbi_dp_grouped_scalar(*args_grouped)
+        c_starts, c_ends, c_idx, c_alphas, c_scores, c_n = _viterbi_dp_grouped(*args_grouped)
 
         assert s_n == g_n == c_n
         np.testing.assert_array_equal(s_starts[:s_n], g_starts[:g_n])
@@ -457,10 +453,7 @@ class TestKernelEquivalence:
         from hmmmph.types import AttributionBatch, expand_revcomp_motifs
 
         motifs = expand_revcomp_motifs([make_motif(L=5, seed=0), make_motif(L=8, seed=1)])
-        maps = [
-            make_planted_attr_map(motifs[0], planted=12, N=60, seed=s)
-            for s in range(6)
-        ]
+        maps = [make_planted_attr_map(motifs[0], planted=12, N=60, seed=s) for s in range(6)]
         attr_arr = np.stack([m.attributions for m in maps]).astype(np.float32)
         base_arr = np.stack([m.base_indices() for m in maps]).astype(np.uint8)
         batch = AttributionBatch(attributions=attr_arr, base_indices=base_arr)
