@@ -1,4 +1,5 @@
 """Tests for apply_sigma2_floor in hmmmph.params."""
+
 from __future__ import annotations
 
 import numpy as np

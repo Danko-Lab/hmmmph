@@ -4,11 +4,13 @@ import pytest
 from hmmmph.params import (
     HMMParams,
     _residual_sq_norm,
+    estimate_bg_freqs,
     fit_sigma2,
     fit_sigma2_bg,
     make_trans_motif,
+    sample_bg_windows,
 )
-from hmmmph.types import Motif
+from hmmmph.types import AttributionMap, Motif
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -51,11 +53,11 @@ class TestResidualSqNorm:
 
     def test_orthogonal_window_gives_full_sq_norm(self):
         F = np.zeros((4, 4))
-        F[0, :] = 1.0              # template lives in channel 0
+        F[0, :] = 1.0  # template lives in channel 0
         window = np.zeros((4, 4))
-        window[1, :] = 1.0         # window lives in channel 1 (orthogonal)
+        window[1, :] = 1.0  # window lives in channel 1 (orthogonal)
         np.testing.assert_allclose(
-            _residual_sq_norm(window, F), float((window ** 2).sum()), rtol=1e-10
+            _residual_sq_norm(window, F), float((window**2).sum()), rtol=1e-10
         )
 
     def test_always_nonnegative(self):
@@ -105,10 +107,9 @@ class TestFitSigma2:
         """Two motifs with different sigma2 should produce ordered estimates."""
         motif0 = make_motif(L=6, seed=0)
         motif1 = make_motif(L=6, seed=1)
-        windows = (
-            make_planted_windows(motif0, 200, true_alpha=2.0, sigma2=0.1, seed=0)
-            + make_planted_windows(motif1, 200, true_alpha=2.0, sigma2=5.0, seed=1)
-        )
+        windows = make_planted_windows(
+            motif0, 200, true_alpha=2.0, sigma2=0.1, seed=0
+        ) + make_planted_windows(motif1, 200, true_alpha=2.0, sigma2=5.0, seed=1)
         result = fit_sigma2([motif0, motif1], windows)
         assert result.shape == (2,)
         assert result[0] < result[1]
@@ -314,3 +315,22 @@ class TestHMMParams:
             trans_motif=make_trans_motif(motifs, expected_gap=20.0),
         )
         p.validate(K=len(motifs))
+
+
+class TestEstimateBgFreqsAndSampling:
+    def test_estimate_bg_freqs_gc_rich(self):
+        am = AttributionMap(sequence="GGGGCCCCAT", attributions=np.zeros((4, 10)))
+        freqs = estimate_bg_freqs([am], pseudocount=0.0)
+        np.testing.assert_allclose(freqs, [0.1, 0.4, 0.4, 0.1])
+
+    def test_estimate_bg_freqs_empty_returns_uniform(self):
+        np.testing.assert_allclose(estimate_bg_freqs([]), [0.25, 0.25, 0.25, 0.25])
+
+    def test_sample_bg_windows_variable_lengths_and_cap(self):
+        am1 = AttributionMap(sequence="ACGT", attributions=np.ones((4, 4)))
+        am2 = AttributionMap(sequence="ACGTACGT", attributions=np.full((4, 8), 2.0))
+        all_w = sample_bg_windows([am1, am2], max_windows=100)
+        assert len(all_w) == 12
+        capped = sample_bg_windows([am1, am2], max_windows=5, seed=7)
+        assert len(capped) == 5
+        assert all(w.shape == (4,) for w in capped)

@@ -171,10 +171,26 @@ class TestShortMotifFalsePositiveRate:
         long_fps = 0
         for seed in range(100):
             am = _noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=seed)
-            ta_fps += len(annotate(am, [ta], trans_motif=pi_equal, sigma2=sigma2,
-                                   sigma2_bg=sigma2_bg, filter_negative_alpha=False))
-            long_fps += len(annotate(am, [long_], trans_motif=pi_equal, sigma2=sigma2,
-                                     sigma2_bg=sigma2_bg, filter_negative_alpha=False))
+            ta_fps += len(
+                annotate(
+                    am,
+                    [ta],
+                    trans_motif=pi_equal,
+                    sigma2=sigma2,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=False,
+                )
+            )
+            long_fps += len(
+                annotate(
+                    am,
+                    [long_],
+                    trans_motif=pi_equal,
+                    sigma2=sigma2,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=False,
+                )
+            )
 
         assert ta_fps > long_fps, (
             f"L=2 (ta_fps={ta_fps}) should exceed L=8 (long_fps={long_fps}) with equal pi"
@@ -196,18 +212,32 @@ class TestShortMotifFalsePositiveRate:
         N = 300
         sigma2_bg = 1.0
         long_motif = _long_random_motif(L=8, seed=0)
-        pi = 0.05   # fixed scalar to isolate sigma2 effect
+        pi = 0.05  # fixed scalar to isolate sigma2 effect
 
         fps_uncalibrated = sum(
-            len(annotate(_noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=s),
-                         [long_motif], trans_motif=pi, sigma2=sigma2_bg, sigma2_bg=sigma2_bg,
-                         filter_negative_alpha=False))
+            len(
+                annotate(
+                    _noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=s),
+                    [long_motif],
+                    trans_motif=pi,
+                    sigma2=sigma2_bg,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=False,
+                )
+            )
             for s in range(100)
         )
         fps_calibrated = sum(
-            len(annotate(_noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=s),
-                         [long_motif], trans_motif=pi, sigma2=0.1 * sigma2_bg,
-                         sigma2_bg=sigma2_bg, filter_negative_alpha=False))
+            len(
+                annotate(
+                    _noise_attr_map(N=N, sigma2_bg=sigma2_bg, seed=s),
+                    [long_motif],
+                    trans_motif=pi,
+                    sigma2=0.1 * sigma2_bg,
+                    sigma2_bg=sigma2_bg,
+                    filter_negative_alpha=False,
+                )
+            )
             for s in range(100)
         )
 
@@ -468,8 +498,9 @@ class TestTransitionCostStructure:
         N = 40
         planted = 5
 
-        am = _planted_attr_map(tata, planted=planted, N=N, alpha=alpha,
-                               sigma2_bg=sigma2_bg, seed=99)
+        am = _planted_attr_map(
+            tata, planted=planted, N=N, alpha=alpha, sigma2_bg=sigma2_bg, seed=99
+        )
 
         sigma2_arr = np.array([sigma2, sigma2])
         scores, alphas = score_matrix(am, motifs, sigma2=sigma2_arr, sigma2_bg=sigma2_bg)
@@ -593,3 +624,73 @@ class TestCAInitiator:
         assert ratio < 2.5, (
             f"TA and CA FP rates should be similar; ta={ta_fps}, ca={ca_fps}, ratio={ratio:.2f}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Realistic peak-vs-quiet heteroscedastic regime (Phase 2/3 benchmarks)
+# ---------------------------------------------------------------------------
+
+
+def _centered_motif(name: str, bases: list[int], amp: float = 1.0) -> Motif:
+    L = len(bases)
+    pwm = np.full((4, L), 0.05)
+    mhc = np.full((4, L), -amp / 3.0)
+    contrib = np.zeros((4, L))
+    for j, b in enumerate(bases):
+        pwm[b, j] = 0.85
+        mhc[b, j] = amp
+        contrib[b, j] = amp
+    return Motif(name=name, pwm=pwm, mean_hyp_contrib=mhc, contrib_scores=contrib)
+
+
+class TestRealisticHeteroscedasticShortMotifs:
+    """Realistic regime: quiet flanks (100x lower variance than peak) + revcomp + short motifs."""
+
+    def test_student_t_hybrid_handles_heteroscedastic_peak_with_tata_and_ca(self):
+        from hmmmph.types import expand_revcomp_motifs
+
+        tata = _centered_motif("TATA", [3, 0, 3, 0, 0, 0, 0], amp=1.0)
+        ta = _centered_motif("TA_inr", [3, 0], amp=1.0)
+        ca = _centered_motif("CA_inr", [1, 0], amp=1.0)
+        motifs = expand_revcomp_motifs([tata, ta, ca])
+
+        N = 160
+        rng = np.random.default_rng(123)
+        seq = list("GGGG" * 40)
+        # Unbound consensus TATA & CA in quiet flanks (must NOT be called!)
+        seq[10:17] = list("TATAAAA")
+        seq[140:142] = list("CA")
+        # Active peak region [50, 110): real TATA at 60..67, real CA at 95..97, RC TATA at 78..85
+        seq[60:67] = list("TATAAAA")
+        seq[78:85] = list("TTTTATA")  # reverse complement of TATAAAA
+        seq[95:97] = list("CA")
+
+        # Quiet flanks: sigma_quiet = 0.01 (sigma^2 = 1e-4); peak: sigma_peak = 0.1 (100x var)
+        attr = rng.standard_normal((4, N)) * 0.01
+        attr[:, 50:110] = rng.standard_normal((4, 60)) * 0.1
+        attr -= attr.mean(axis=0, keepdims=True)
+        attr[:, 60:67] = 1.2 * tata.mean_hyp_contrib
+        attr[:, 78:85] = 1.1 * tata.reverse_complement().mean_hyp_contrib
+        attr[:, 95:97] = 1.3 * ca.mean_hyp_contrib
+
+        am = AttributionMap(sequence="".join(seq), attributions=attr)
+        trans = make_trans_motif(motifs, expected_gap=50.0)
+        anns = annotate(
+            am,
+            motifs,
+            trans_motif=trans,
+            sigma2=0.01,
+            sigma2_bg=0.01,
+            emission_model="student_t",
+            attr_mode="hybrid",
+        )
+
+        # True peak hits recovered with exact motif & strand
+        assert any(a.motif_name == "TATA" and a.strand == "+" and a.start == 60 for a in anns)
+        assert any(a.motif_name == "TATA" and a.strand == "-" and a.start == 78 for a in anns)
+        assert any(a.motif_name == "CA_inr" and a.strand == "+" and a.start == 95 for a in anns)
+        # No TATA fragmentation into TA inside [60, 67)
+        assert not any(a.motif_name == "TA_inr" and 60 <= a.start < 67 for a in anns)
+        # Unbound consensus matches in quiet flanks rejected!
+        assert not any(a.start == 10 for a in anns)
+        assert not any(a.start == 140 for a in anns)

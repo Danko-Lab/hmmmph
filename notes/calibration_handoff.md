@@ -1,7 +1,9 @@
-# Calibration Handoff
+# Calibration Handoff (Historical — Pre-Redesign)
 
-This note is the current calibration handoff for the real-data overcalling work. It
-supersedes the older pre-fix scratch baseline notes.
+> **Historical note:** This document records the pre-redesign (`--emission-model gaussian`, single-state background, uniform priors) overcalling investigation and early fixes. It has been **superseded** by the redesigned emission/calibration architecture in `notes/architecture_review_and_redesign.md`, the current system overview in `notes/implementation_plan.md`, and the K562 PRO-cap benchmarks in `notes/k562_benchmark_results.md`. Kept for historical context.
+
+This note was the earlier calibration handoff for the real-data overcalling work. It
+superseded the older pre-fix scratch baseline notes.
 
 ## Current implementation status
 
