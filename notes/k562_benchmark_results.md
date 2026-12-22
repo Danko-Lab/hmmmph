@@ -7,6 +7,17 @@
 
 ---
 
+## Recommended Configurations
+
+Two configurations emerge as the strongest overall picks across both K562 PRO-cap heads (both using `--emission-model gaussian_bayes --background-model two_state --active-bg-quantile 80.0 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp`):
+
+1. **Balanced general-purpose default — `gaussian_bayes:hybrid:two_state`** (`hmmmph annotate` defaults):
+   - Strongest all-around balance across **both** count and profile heads and **both** projected and hypothetical attribution spaces (**95.8% / 74.5%** seqlet recall, **98.9% / 89.7%** short-motif recall, **$R^2_\text{proj} = 0.646 / 0.469$**, **$R^2_\text{hyp} = 0.557 / 0.460$**, **0% overlap**, **0.00/kb** zero-null FPR, **1.3s / 4.0s** per 2,000 peaks on 8 CPUs).
+2. **High-precision / low-FPR pick — `gaussian_bayes:projected:two_state`** (add `--attr-mode projected`):
+   - Virtually identical seqlet recall (**95.6% / 74.4%**) and **100.0%** count short-motif recall, **highest profile $R^2_\text{proj}$ (`0.493`)**, **highest CWM cosine** (`0.9984` / `0.9872`), **4.3–5.7× lower shuffled-null FPR (`0.95–0.96/kb`)**, and ~30% faster (`1.0s / 2.7s`). Ideal when maximum precision is prioritized or when inputs are projected-only attributions.
+
+---
+
 ## 1. Benchmark Fairness & Alignment Notes
 
 1. **Attribution format verified:** Both `ENCSR220XSM_count.npz` and `ENCSR220XSM_profile.npz` contain dense 4-channel hypothetical contributions (`97–99%` non-zero on unobserved channels). Fi-NeMo's `regions.npz['contributions']` matches them in `float16` (`max |diff| < 1.2e-4`).

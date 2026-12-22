@@ -14,7 +14,7 @@ Given:
 
 The model treats each position as a joint observation of a DNA base (scored by PWM) and a 4-channel hypothetical attribution vector (scored by a Gaussian centered on a scaled version of the motif's mean contribution profile). Motif amplitude is analytically optimized out at each candidate window, yielding a precomputed score matrix that feeds directly into the Viterbi decoder.
 
-See `notes/idea_log.md` for the full mathematical derivation, `notes/implementation_plan.md` for current architecture notes, and `notes/calibration_handoff.md` for real-data calibration guidance.
+See `notes/idea_log.md` for the full mathematical derivation, `notes/architecture_review_and_redesign.md` for the redesigned emission/calibration architecture, and `notes/k562_benchmark_results.md` for real K562 PRO-cap benchmarks against Fi-NeMo.
 
 ## Installation
 
@@ -54,31 +54,47 @@ hmmmph annotate \
   --verbose                  # progress bar + timing
 
 # options
-#   --emission-model student_t   student_t (default), gaussian_bayes, or gaussian
-#   --attr-mode hybrid           hybrid (default), projected, or hypothetical
-#   --background-model single    single (default) or two_state (quiet + active peak bg)
-#   --student-t-df 4.0           degrees of freedom for student_t emission
-#   --hybrid-proj-weight 0.5     projected-channel weight for --attr-mode hybrid
-#   --prior-mode uniform         uniform (default) or seqlet-weighted motif priors
-#   --revcomp / --no-revcomp     include reverse-complement motif states (default: --revcomp)
-#   --expected-gap 20.0          expected bp between motif instances (default: 20)
+#   --emission-model gaussian_bayes  gaussian_bayes (default), student_t, or gaussian
+#   --attr-mode hybrid               hybrid (default), projected, or hypothetical
+#   --background-model two_state     two_state (default: quiet + active peak bg) or single
+#   --active-bg-quantile 80.0        background quantile for active-region noise scale (default: 80.0)
+#   --student-t-df 4.0               degrees of freedom for --emission-model student_t
+#   --hybrid-proj-weight 0.5         projected-channel weight for --attr-mode hybrid
+#   --prior-mode seqlet              seqlet (default: smoothed TFModisco counts) or uniform
+#   --revcomp / --no-revcomp         include reverse-complement motif states (default: --revcomp)
+#   --expected-gap 20.0              expected bp between motif instances (default: 20)
 #   --pattern-groups pos_patterns neg_patterns
-#   --indices 0 1 2              annotate a subset of sequences
-#   --keep-negative-alpha        allow alpha <= 0 placements during decoding (disallowed by default)
-#   --min-alpha A                enforce alpha >= A inside emission scoring (default: 0.0)
-#   --seq-weight W               weight on motif/background sequence log-probs (default: 1.0)
-#   --pwm-pseudocount C          Dirichlet pseudocount for PWM smoothing (default: 1.0)
-#   --uniform-bg-freqs           use uniform 0.25 base freqs instead of empirical --ohe freqs
-#   --sigma2-floor-frac 1.0      floor per-motif sigma2 at FRAC * sigma2_bg (default: 1.0)
+#   --indices 0 1 2                  annotate a subset of sequences
+#   --keep-negative-alpha            allow alpha <= 0 placements during decoding (disallowed by default)
+#   --min-alpha A                    enforce alpha >= A inside emission scoring (default: 0.0)
+#   --seq-weight W                   weight on motif/background sequence log-probs (default: 0.25)
+#   --pwm-pseudocount C              Dirichlet pseudocount for PWM smoothing (default: 1.0)
+#   --uniform-bg-freqs               use uniform 0.25 base freqs instead of empirical --ohe freqs
+#   --sigma2-floor-frac 1.0          floor per-motif sigma2 at FRAC * sigma2_bg (default: 1.0)
 #   --decode-cwm-trim-threshold 0.3
-#                                crop motifs to CWM/contrib support for decoding & calibration
+#                                    crop motifs to CWM/contrib support for decoding & calibration
 #   --sigma2-cwm-trim-threshold FRAC
-#                                optional override for sigma2 calibration cropping only
-#   --min-snr 0.05               drop motifs with ||F||²/(4·L·sigma2) below threshold (default: 0.05)
-#   --min-mean-ic X              drop low-information PWMs by mean information content
-#   --min-informative-cols N     require at least N columns above --informative-ic-threshold
-#   --workers N                  parallel worker processes (default: 1)
-#   --chunk-size N               sequences per worker task when --workers > 1 (default: 1)
+#                                    optional override for sigma2 calibration cropping only
+#   --min-snr 0.05                   drop motifs with ||F||²/(4·L·sigma2) below threshold (default: 0.05)
+#   --min-mean-ic X                  drop low-information PWMs by mean information content
+#   --min-informative-cols N         require at least N columns above --informative-ic-threshold
+#   --workers N                      parallel worker processes (default: 1)
+#   --chunk-size N                   sequences per worker task when --workers > 1 (default: 1)
+```
+
+#### Recommended configurations
+
+Based on K562 PRO-cap BPNet benchmarks (`notes/k562_benchmark_results.md`), two configurations are recommended as the primary picks:
+
+1. **Balanced general-purpose default (`gaussian_bayes` + `hybrid` + `two_state`)** — no extra flags needed beyond the CLI defaults (`--active-bg-quantile 80.0 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp`). Best overall balance across both count and profile heads and both projected and hypothetical attribution reconstruction, with 0% overlapping hits, 0.00/kb zero-null FPR, and ~6–7× faster CPU decoding than `student_t`.
+2. **High-precision / low-FPR pick (`gaussian_bayes` + `projected` + `two_state`)** — add `--attr-mode projected`. Achieves virtually identical seqlet recall, the highest projected $R^2$ on profile heads and highest CWM cosine similarity, and **4–6× lower shuffled-null FPR (<1 hit/kb)** with ~30% faster decoding (also works directly on OHE-masked projected attributions).
+
+```bash
+# 1. Default balanced pick (dense hypothetical attributions)
+hmmmph annotate --motifs motifs.h5 --attr attr.npz --ohe ohe.npz --output hits_hybrid.tsv --workers 8
+
+# 2. High-precision / low-FPR pick (also suitable for projected-only attributions)
+hmmmph annotate --motifs motifs.h5 --attr attr.npz --ohe ohe.npz --output hits_projected.tsv --attr-mode projected --workers 8
 ```
 
 Output is a TSV with columns: `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score`.
