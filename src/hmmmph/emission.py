@@ -48,16 +48,65 @@ class EmissionParams:
     templates: np.ndarray
     log_pwms: np.ndarray
     f_sq_norms: np.ndarray
+    bg_freqs: np.ndarray
+    pwm_pseudocount: float
 
 
-def make_emission_params(motifs: list[Motif]) -> EmissionParams:
-    """Pack motif templates, log-PWMs, lengths, and length groups.
+def smooth_pwm(
+    pwm: np.ndarray,
+    bg_freqs: np.ndarray | None = None,
+    n_seqlets: int | None = None,
+    pseudocount: float = 1.0,
+    default_n_seqlets: float = 20.0,
+) -> np.ndarray:
+    """Apply Dirichlet pseudocount smoothing to a motif PWM.
+
+    Raw TFModisco ``sequence`` arrays are empirical base frequencies across
+    seqlets; unobserved bases have exact probability 0, which causes a severe
+    ``log(1e-9) ≈ -20.7`` nat cliff under hard clipping. Smoothing shrinks
+    towards *bg_freqs* proportionally to ``pseudocount / (n_eff + pseudocount)``.
+
+    Passing ``pseudocount=0.0`` disables smoothing and falls back to clipping at
+    ``1e-9``.
+    """
+    if pseudocount < 0.0:
+        raise ValueError(f"pseudocount must be non-negative; got {pseudocount}")
+
+    pwm_arr = np.asarray(pwm, dtype=np.float64)
+    if pseudocount == 0.0:
+        return np.clip(pwm_arr, 1e-9, 1.0)
+
+    if bg_freqs is None:
+        bg = np.full(4, 0.25, dtype=np.float64)
+    else:
+        bg = np.asarray(bg_freqs, dtype=np.float64)
+        bg = bg / bg.sum()
+
+    eff_n = float(n_seqlets) if (n_seqlets is not None and n_seqlets > 0) else default_n_seqlets
+    smoothed = (eff_n * np.clip(pwm_arr, 0.0, 1.0) + pseudocount * bg[:, np.newaxis]) / (
+        eff_n + pseudocount
+    )
+    return np.clip(smoothed, 1e-9, 1.0)
+
+
+def make_emission_params(
+    motifs: list[Motif],
+    bg_freqs: np.ndarray | None = None,
+    pwm_pseudocount: float = 1.0,
+) -> EmissionParams:
+    """Pack motif templates, smoothed log-PWMs, lengths, and length groups.
 
     Numba kernels cannot operate on Python ``Motif`` objects, so this converts
     a motif list into dense numeric arrays. Motifs with shorter lengths occupy
     only the leading ``:L`` columns of the packed arrays; padded columns are
     never read because each motif carries its own length.
     """
+    if bg_freqs is None:
+        bg = np.full(4, 0.25, dtype=np.float64)
+    else:
+        bg = np.asarray(bg_freqs, dtype=np.float64)
+        bg = bg / bg.sum()
+
     K = len(motifs)
     max_len = max((m.length for m in motifs), default=0)
     lengths = np.array([m.length for m in motifs], dtype=np.int64)
@@ -69,7 +118,13 @@ def make_emission_params(motifs: list[Motif]) -> EmissionParams:
     for m, motif in enumerate(motifs):
         L = motif.length
         templates[m, :, :L] = np.asarray(motif.mean_hyp_contrib, dtype=np.float64)
-        log_pwms[m, :, :L] = np.log(np.clip(np.asarray(motif.pwm, dtype=np.float64), 1e-9, 1.0))
+        pwm_smooth = smooth_pwm(
+            motif.pwm,
+            bg_freqs=bg,
+            n_seqlets=motif.n_seqlets,
+            pseudocount=pwm_pseudocount,
+        )
+        log_pwms[m, :, :L] = np.log(pwm_smooth)
         f_sq_norms[m] = float((templates[m, :, :L] ** 2).sum())
 
     return EmissionParams(
@@ -79,6 +134,8 @@ def make_emission_params(motifs: list[Motif]) -> EmissionParams:
         templates=templates,
         log_pwms=log_pwms,
         f_sq_norms=f_sq_norms,
+        bg_freqs=bg,
+        pwm_pseudocount=float(pwm_pseudocount),
     )
 
 
@@ -246,10 +303,23 @@ def _sliding_log_pwm(pwm: np.ndarray, base_indices: np.ndarray) -> np.ndarray:
     return log_pwm[windows, np.arange(L)].sum(axis=1)
 
 
-def _sliding_log_pwm_from_windows(pwm: np.ndarray, windows: np.ndarray) -> np.ndarray:
+def _sliding_log_pwm_from_windows(
+    pwm: np.ndarray,
+    windows: np.ndarray,
+    *,
+    bg_freqs: np.ndarray | None = None,
+    n_seqlets: int | None = None,
+    pwm_pseudocount: float = 0.0,
+) -> np.ndarray:
     """Sliding sum of log-PWM scores using precomputed base-index windows."""
     L = pwm.shape[1]
-    log_pwm = np.log(np.clip(pwm, 1e-9, 1.0))  # (4, L)
+    pwm_smooth = smooth_pwm(
+        pwm,
+        bg_freqs=bg_freqs,
+        n_seqlets=n_seqlets,
+        pseudocount=pwm_pseudocount,
+    )
+    log_pwm = np.log(pwm_smooth)  # (4, L)
     return log_pwm[windows, np.arange(L)].sum(axis=1)
 
 
@@ -259,12 +329,21 @@ def _motif_score_track_cached(
     sq_sum: np.ndarray,
     motif: Motif,
     sigma2: float,
+    *,
+    bg_freqs: np.ndarray | None = None,
+    pwm_pseudocount: float = 1.0,
+    seq_weight: float = 1.0,
+    allow_negative_alpha: bool = False,
+    min_alpha: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Motif score track using per-length sequence caches."""
     F = motif.mean_hyp_contrib  # (4, L)
     L = F.shape[1]
+    n_valid = attr.shape[1] - L + 1
 
     F_sq_norm = float((F**2).sum())  # ||F||_F^2
+    if F_sq_norm <= 0.0:
+        return np.full(n_valid, -np.inf, dtype=np.float64), np.zeros(n_valid, dtype=np.float64)
 
     # <A_i, F>_F for every valid start position
     inner = _sliding_inner(attr, F)  # (N-L+1,)
@@ -277,9 +356,26 @@ def _motif_score_track_cached(
     log_attr = -2.0 * L * (_LOG2PI + np.log(sigma2)) - (sq_sum - explained) / (2.0 * sigma2)
 
     # Log-PWM sequence score
-    log_seq = _sliding_log_pwm_from_windows(motif.pwm, base_windows)  # (N-L+1,)
+    if seq_weight != 0.0:
+        log_seq = _sliding_log_pwm_from_windows(
+            motif.pwm,
+            base_windows,
+            bg_freqs=bg_freqs,
+            n_seqlets=motif.n_seqlets,
+            pwm_pseudocount=pwm_pseudocount,
+        )  # (N-L+1,)
+        scores = seq_weight * log_seq + log_attr
+    else:
+        scores = log_attr
 
-    return log_seq + log_attr, alphas
+    # Enforce amplitude constraints inside the emission matrix so invalid
+    # (negative or sub-threshold) placements cannot shadow valid motifs in DP.
+    if not allow_negative_alpha:
+        scores = np.where(alphas > 0.0, scores, -np.inf)
+    if min_alpha > 0.0:
+        scores = np.where(alphas >= min_alpha, scores, -np.inf)
+
+    return scores, alphas
 
 
 def _score_matrix_numba_kernel_scalar(
@@ -295,6 +391,9 @@ def _score_matrix_numba_kernel_scalar(
     scores: np.ndarray,
     alphas: np.ndarray,
     log2pi: float,
+    seq_weight: float,
+    allow_negative_alpha: bool,
+    min_alpha: float,
 ) -> None:
     """Fill motif rows using explicit scalar loops for numba compilation.
 
@@ -302,7 +401,9 @@ def _score_matrix_numba_kernel_scalar(
 
     1. compute ``<A_i, F_m>`` for each motif/start;
     2. accumulate the motif PWM log-score for the observed sequence;
-    3. combine those with the precomputed sequence-only ``||A_i||^2`` table.
+    3. combine those with the precomputed sequence-only ``||A_i||^2`` table;
+    4. enforce amplitude constraints (positive alpha and optional min_alpha)
+       directly in the score matrix before Viterbi DP.
 
     ``sq_sums_by_length[group_idx_by_motif[m], start]`` supplies
     ``||A_i||^2`` for the motif's length, avoiding redundant square/add work
@@ -317,6 +418,9 @@ def _score_matrix_numba_kernel_scalar(
             continue
 
         f_sq_norm = f_sq_norms[m]
+        if f_sq_norm <= 0.0:
+            continue
+
         sigma2_m = sigma2_arr[m]
         norm = -2.0 * L * (log2pi + np.log(sigma2_m))
         n_valid = N - L + 1
@@ -334,10 +438,18 @@ def _score_matrix_numba_kernel_scalar(
                     inner += attr_val * templates[m, ch, pos]
 
             alpha = inner / f_sq_norm
+            alphas[m, start] = alpha
+
+            if (not allow_negative_alpha and alpha <= 0.0) or (
+                min_alpha > 0.0 and alpha < min_alpha
+            ):
+                continue
+
             explained = inner * inner / f_sq_norm
             sq_sum = sq_sums_by_length[group_idx_by_motif[m], start]
-            scores[m, start] = log_seq + norm - (sq_sum - explained) / (2.0 * sigma2_m)
-            alphas[m, start] = alpha
+            scores[m, start] = (
+                seq_weight * log_seq + norm - (sq_sum - explained) / (2.0 * sigma2_m)
+            )
 
 
 _score_matrix_numba_kernel = _njit(_score_matrix_numba_kernel_scalar)
@@ -350,6 +462,12 @@ def _score_motif_rows_numpy(
     sigma2_arr: np.ndarray,
     scores: np.ndarray,
     alphas: np.ndarray,
+    *,
+    bg_freqs: np.ndarray | None = None,
+    pwm_pseudocount: float = 1.0,
+    seq_weight: float = 1.0,
+    allow_negative_alpha: bool = False,
+    min_alpha: float = 0.0,
 ) -> None:
     """Fill motif rows with the grouped NumPy implementation."""
     N = attr.shape[1]
@@ -370,6 +488,11 @@ def _score_motif_rows_numpy(
                 sq_sum,
                 motifs[m],
                 float(sigma2_arr[m]),
+                bg_freqs=bg_freqs,
+                pwm_pseudocount=pwm_pseudocount,
+                seq_weight=seq_weight,
+                allow_negative_alpha=allow_negative_alpha,
+                min_alpha=min_alpha,
             )
             scores[m, :n_valid] = s
             alphas[m, :n_valid] = a
@@ -385,22 +508,28 @@ def motif_score_track(
     base_indices: np.ndarray,
     motif: Motif,
     sigma2: float,
+    *,
+    bg_freqs: np.ndarray | None = None,
+    pwm_pseudocount: float = 1.0,
+    seq_weight: float = 1.0,
+    allow_negative_alpha: bool = False,
+    min_alpha: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Gaussian log-emission scores and MLE amplitudes for all valid starting positions.
 
     Uses vector (hypothetical attribution) mode: all 4 channels contribute to
-    the emission. The Gaussian log-likelihood marginalises over the amplitude
-    by substituting the closed-form MLE alpha_hat:
+    the emission. The Gaussian log-likelihood plugs in the closed-form MLE
+    ``alpha_hat``:
 
         alpha_hat_i = <A_i, F>_F / ||F||_F^2
 
         log p(A_i | motif, sigma2) = -2L * log(2*pi*sigma2)
                                       - (||A_i||^2 - <A_i,F>^2/||F||^2) / (2*sigma2)
 
-    This preserves the L-proportional residual penalty that is essential for
-    correct calibration: for noise windows under a tight sigma2, the penalty
-    -(sq_sum - explained)/(2*sigma2) is large and negative, so smaller sigma2
-    reliably suppresses spurious annotations rather than inflating them.
+    By default ``allow_negative_alpha=False`` masks positions with
+    ``alpha_hat <= 0`` (and any position with ``alpha_hat < min_alpha`` when
+    ``min_alpha > 0``) to ``-inf`` so anti-correlated or sub-threshold
+    placements cannot shadow valid motifs during Viterbi decoding.
 
     Parameters
     ----------
@@ -413,19 +542,45 @@ def motif_score_track(
         Motif whose ``mean_hyp_contrib`` is used as template F.
     sigma2:
         Gaussian noise variance for this motif.
+    bg_freqs:
+        Optional shape (4,) background base frequencies used for PWM
+        pseudocount smoothing. Defaults to uniform (0.25).
+    pwm_pseudocount:
+        Dirichlet pseudocount added to motif PWMs before taking logs.
+        Default 1.0; set to 0.0 for legacy ``1e-9`` clipping.
+    seq_weight:
+        Multiplier on the sequence log-PWM term. Default 1.0; set to 0.0 for
+        attribution-only scoring.
+    allow_negative_alpha:
+        If False (default), positions with ``alpha <= 0`` receive ``-inf``.
+    min_alpha:
+        If > 0, positions with ``alpha < min_alpha`` receive ``-inf``.
 
     Returns
     -------
     scores:
-        Shape (N - L + 1,). Gaussian log-emission + PWM log-score at MLE
-        alpha for each start position.
+        Shape (N - L + 1,). Gaussian log-emission + weighted PWM log-score
+        at MLE alpha for each start position.
     alphas:
         Shape (N - L + 1,). MLE amplitude estimate for each start position.
     """
+    if seq_weight < 0.0:
+        raise ValueError(f"seq_weight must be non-negative; got {seq_weight}")
     L = motif.mean_hyp_contrib.shape[1]
     base_windows = np.lib.stride_tricks.sliding_window_view(base_indices, L)
     sq_sum = _sliding_sq_sum(attr, L)
-    return _motif_score_track_cached(attr, base_windows, sq_sum, motif, sigma2)
+    return _motif_score_track_cached(
+        attr,
+        base_windows,
+        sq_sum,
+        motif,
+        sigma2,
+        bg_freqs=bg_freqs,
+        pwm_pseudocount=pwm_pseudocount,
+        seq_weight=seq_weight,
+        allow_negative_alpha=allow_negative_alpha,
+        min_alpha=min_alpha,
+    )
 
 
 def background_score_track(
@@ -433,10 +588,11 @@ def background_score_track(
     base_indices: np.ndarray,
     bg_log_freqs: np.ndarray,
     sigma2_bg: float,
+    seq_weight: float = 1.0,
 ) -> np.ndarray:
     """Background log-emission at every position.
 
-    Emission: log p_bg(b_i) + sum_b log N(attr[b, i] | 0, sigma2_bg)
+    Emission: seq_weight * log p_bg(b_i) + sum_b log N(attr[b, i] | 0, sigma2_bg)
 
     Parameters
     ----------
@@ -448,18 +604,25 @@ def background_score_track(
         Shape (4,) log background base frequencies.
     sigma2_bg:
         Background Gaussian noise variance.
+    seq_weight:
+        Multiplier on the background sequence log-probability. Must match the
+        ``seq_weight`` used for motif rows.
 
     Returns
     -------
     np.ndarray
         Shape (N,).
     """
-    log_seq = bg_log_freqs[base_indices]  # (N,)
+    if seq_weight < 0.0:
+        raise ValueError(f"seq_weight must be non-negative; got {seq_weight}")
     # Prefactor: 4 channels × (-1/2) per Gaussian = -2.0 (one position at a time).
     log_attr = -2.0 * (_LOG2PI + np.log(sigma2_bg)) - (attr**2).sum(axis=0) / (
         2.0 * sigma2_bg
     )  # (N,)
-    return log_seq + log_attr
+    if seq_weight == 0.0:
+        return log_attr
+    log_seq = bg_log_freqs[base_indices]  # (N,)
+    return seq_weight * log_seq + log_attr
 
 
 def score_matrix(
@@ -469,6 +632,11 @@ def score_matrix(
     sigma2_bg: float,
     bg_freqs: np.ndarray | None = None,
     emission_params: EmissionParams | None = None,
+    *,
+    pwm_pseudocount: float = 1.0,
+    seq_weight: float = 1.0,
+    allow_negative_alpha: bool = False,
+    min_alpha: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Precompute emission scores for all motifs and background.
 
@@ -488,26 +656,43 @@ def score_matrix(
     emission_params:
         Optional packed motif arrays for the numba emission kernel. Supplying
         this avoids repacking motifs for every sequence.
+    pwm_pseudocount:
+        Dirichlet pseudocount added to motif PWMs before taking logs.
+        Default 1.0; set to 0.0 for legacy ``1e-9`` clipping.
+    seq_weight:
+        Multiplier applied consistently to both motif and background sequence
+        log-probabilities. Default 1.0; 0.0 gives attribution-only scoring.
+    allow_negative_alpha:
+        If False (default), starts with ``alpha <= 0`` receive ``-inf`` so
+        anti-correlated hits cannot win Viterbi paths.
+    min_alpha:
+        If > 0, starts with ``alpha < min_alpha`` receive ``-inf`` inside
+        the score matrix.
 
     Returns
     -------
     scores:
         Shape (K + 1, N). ``scores[m, i]`` is the log-emission for motif m
-        **starting** at position i; invalid positions (motif would exceed the
-        sequence) are ``-inf``. ``scores[K, i]`` is the background
-        log-emission at position i.
+        **starting** at position i; invalid or amplitude-masked positions are
+        ``-inf``. ``scores[K, i]`` is the background log-emission at position i.
     alphas:
         Shape (K, N). ``alphas[m, i]`` is the MLE amplitude for motif m
-        starting at position i (0.0 at invalid positions).
+        starting at position i (0.0 at invalid or zero-norm positions).
     """
+    if seq_weight < 0.0:
+        raise ValueError(f"seq_weight must be non-negative; got {seq_weight}")
+
     K = len(motifs)
     N = attr_map.length
     attr = np.asarray(attr_map.attributions, dtype=np.float64)
     base_idx = attr_map.base_indices()
 
     if bg_freqs is None:
-        bg_freqs = np.full(4, 0.25)
-    bg_log_freqs = np.log(bg_freqs)
+        bg_arr = np.full(4, 0.25, dtype=np.float64)
+    else:
+        bg_arr = np.asarray(bg_freqs, dtype=np.float64)
+        bg_arr = bg_arr / bg_arr.sum()
+    bg_log_freqs = np.log(np.clip(bg_arr, 1e-9, 1.0))
 
     # broadcast_to expands a scalar (or length-1 array) to shape (K,) without
     # allocating; if sigma2 is already a (K,) array it passes through unchanged.
@@ -517,10 +702,27 @@ def score_matrix(
     alphas = np.zeros((K, N))
 
     # Background row
-    scores[K] = background_score_track(attr, base_idx, bg_log_freqs, sigma2_bg)
+    scores[K] = background_score_track(
+        attr,
+        base_idx,
+        bg_log_freqs,
+        sigma2_bg,
+        seq_weight=seq_weight,
+    )
 
     if _USE_NUMBA and K > 0:
-        params = emission_params if emission_params is not None else make_emission_params(motifs)
+        if (
+            emission_params is not None
+            and emission_params.pwm_pseudocount == float(pwm_pseudocount)
+            and np.allclose(emission_params.bg_freqs, bg_arr)
+        ):
+            params = emission_params
+        else:
+            params = make_emission_params(
+                motifs,
+                bg_freqs=bg_arr,
+                pwm_pseudocount=pwm_pseudocount,
+            )
         sq_sums_by_length = _sliding_sq_sums_by_length(attr, params.unique_lengths)
         _score_matrix_numba_kernel(
             attr,
@@ -535,8 +737,23 @@ def score_matrix(
             scores,
             alphas,
             float(_LOG2PI),
+            float(seq_weight),
+            bool(allow_negative_alpha),
+            float(min_alpha),
         )
     else:
-        _score_motif_rows_numpy(attr, base_idx, motifs, sigma2_arr, scores, alphas)
+        _score_motif_rows_numpy(
+            attr,
+            base_idx,
+            motifs,
+            sigma2_arr,
+            scores,
+            alphas,
+            bg_freqs=bg_arr,
+            pwm_pseudocount=pwm_pseudocount,
+            seq_weight=seq_weight,
+            allow_negative_alpha=allow_negative_alpha,
+            min_alpha=min_alpha,
+        )
 
     return scores, alphas

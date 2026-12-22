@@ -2,6 +2,7 @@ import numpy as np
 import pytest  # noqa
 
 from hmmmph.emission import (
+    _score_motif_rows_numpy,
     _sliding_inner,
     _sliding_log_pwm,
     _sliding_sq_sum,
@@ -11,6 +12,7 @@ from hmmmph.emission import (
     make_emission_params,
     motif_score_track,
     score_matrix,
+    smooth_pwm,
     template_from_pwm,
 )
 from hmmmph.types import AttributionMap, Motif
@@ -48,6 +50,11 @@ def score_matrix_reference(
     sigma2: float | np.ndarray,
     sigma2_bg: float,
     bg_freqs: np.ndarray | None = None,
+    *,
+    pwm_pseudocount: float = 1.0,
+    seq_weight: float = 1.0,
+    allow_negative_alpha: bool = False,
+    min_alpha: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Pre-grouping reference implementation for exactness tests."""
     K = len(motifs)
@@ -56,13 +63,18 @@ def score_matrix_reference(
     base_idx = attr_map.base_indices()
 
     if bg_freqs is None:
-        bg_freqs = np.full(4, 0.25)
-    bg_log_freqs = np.log(bg_freqs)
+        bg_arr = np.full(4, 0.25)
+    else:
+        bg_arr = np.asarray(bg_freqs, dtype=float)
+        bg_arr = bg_arr / bg_arr.sum()
+    bg_log_freqs = np.log(np.clip(bg_arr, 1e-9, 1.0))
     sigma2_arr = np.broadcast_to(np.asarray(sigma2, dtype=float), (K,))
 
     scores = np.full((K + 1, N), -np.inf)
     alphas = np.zeros((K, N))
-    scores[K] = background_score_track(attr, base_idx, bg_log_freqs, sigma2_bg)
+    scores[K] = background_score_track(
+        attr, base_idx, bg_log_freqs, sigma2_bg, seq_weight=seq_weight
+    )
 
     for m, motif in enumerate(motifs):
         L = motif.length
@@ -71,6 +83,8 @@ def score_matrix_reference(
 
         F = motif.mean_hyp_contrib
         F_sq_norm = float((F**2).sum())
+        if F_sq_norm <= 0.0:
+            continue
         inner = _sliding_inner(attr, F)
         motif_alphas = inner / F_sq_norm
         sq_sum = _sliding_sq_sum(attr, L)
@@ -78,10 +92,21 @@ def score_matrix_reference(
         log_attr = -2.0 * L * (np.log(2.0 * np.pi) + np.log(sigma2_arr[m])) - (
             sq_sum - explained
         ) / (2.0 * sigma2_arr[m])
-        log_seq = _sliding_log_pwm(motif.pwm, base_idx)
+        pwm_s = smooth_pwm(
+            motif.pwm,
+            bg_freqs=bg_arr,
+            n_seqlets=motif.n_seqlets,
+            pseudocount=pwm_pseudocount,
+        )
+        log_seq = _sliding_log_pwm(pwm_s, base_idx)
+        row_scores = seq_weight * log_seq + log_attr
+        if not allow_negative_alpha:
+            row_scores = np.where(motif_alphas > 0.0, row_scores, -np.inf)
+        if min_alpha > 0.0:
+            row_scores = np.where(motif_alphas >= min_alpha, row_scores, -np.inf)
 
         n_valid = N - L + 1
-        scores[m, :n_valid] = log_seq + log_attr
+        scores[m, :n_valid] = row_scores
         alphas[m, :n_valid] = motif_alphas
 
     return scores, alphas
@@ -370,9 +395,114 @@ class TestScoreMatrix:
     def test_invalid_positions_are_neg_inf(self):
         attr_map = make_attr_map("ACGTACGT")  # N=8
         motif = make_motif(L=5)  # L=5, valid starts: 0..3
-        scores, _ = score_matrix(attr_map, [motif], sigma2=1.0, sigma2_bg=1.0)
+        scores, _ = score_matrix(
+            attr_map,
+            [motif],
+            sigma2=1.0,
+            sigma2_bg=1.0,
+            allow_negative_alpha=True,
+        )
         assert np.all(np.isfinite(scores[0, :4]))
         assert np.all(scores[0, 4:] == -np.inf)
+
+    def test_negative_and_min_alpha_masked_inside_score_matrix(self):
+        motif = make_motif(L=4, seed=7)
+        attr = np.zeros((4, 16))
+        attr[:, 0:4] = -2.0 * motif.mean_hyp_contrib
+        attr[:, 6:10] = 0.2 * motif.mean_hyp_contrib
+        attr[:, 12:16] = 1.5 * motif.mean_hyp_contrib
+        attr_map = AttributionMap(sequence="ACGT" * 4, attributions=attr)
+
+        scores, alphas = score_matrix(
+            attr_map,
+            [motif],
+            sigma2=1.0,
+            sigma2_bg=1.0,
+            allow_negative_alpha=False,
+            min_alpha=0.5,
+        )
+        assert alphas[0, 0] < 0
+        assert scores[0, 0] == -np.inf
+        assert 0.0 < alphas[0, 6] < 0.5
+        assert scores[0, 6] == -np.inf
+        assert alphas[0, 12] > 1.0
+        assert np.isfinite(scores[0, 12])
+
+    def test_zero_norm_template_produces_neg_inf_not_nan(self):
+        zero_motif = Motif(
+            name="zero",
+            pwm=np.full((4, 4), 0.25),
+            mean_hyp_contrib=np.zeros((4, 4)),
+        )
+        attr_map = make_attr_map("ACGTACGT", seed=5)
+        scores, alphas = score_matrix(attr_map, [zero_motif], sigma2=1.0, sigma2_bg=1.0)
+        assert np.all(scores[0] == -np.inf)
+        assert not np.any(np.isnan(scores))
+        assert np.all(alphas[0] == 0.0)
+
+    def test_smooth_pwm_eliminates_hard_zero_cliff(self):
+        pwm = conserved_pwm(4, base=0)  # A=1, C/G/T=0
+        smoothed = smooth_pwm(pwm, bg_freqs=np.full(4, 0.25), n_seqlets=20, pseudocount=1.0)
+        raw = smooth_pwm(pwm, pseudocount=0.0)
+        assert np.log(smoothed[1, 0]) > -5.0
+        assert np.log(raw[1, 0]) < -20.0
+        np.testing.assert_allclose(smoothed.sum(axis=0), 1.0)
+
+    def test_seq_weight_zero_is_sequence_invariant(self):
+        motif = make_motif(L=4, seed=11)
+        rng = np.random.default_rng(11)
+        attr = rng.standard_normal((4, 12))
+        am1 = AttributionMap(sequence="AAAAAAAAAAAA", attributions=attr)
+        am2 = AttributionMap(sequence="CCCCCCCCCCCC", attributions=attr)
+        s1, a1 = score_matrix(am1, [motif], sigma2=1.0, sigma2_bg=1.0, seq_weight=0.0)
+        s2, a2 = score_matrix(am2, [motif], sigma2=1.0, sigma2_bg=1.0, seq_weight=0.0)
+        np.testing.assert_allclose(s1, s2, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(a1, a2, rtol=1e-12, atol=1e-12)
+
+    def test_numba_matches_numpy_for_all_phase1_knobs(self):
+        attr_map = make_attr_map("ACGTACGTACGT", seed=99)
+        motifs = [make_motif(L=L, seed=400 + i) for i, L in enumerate([4, 6, 4])]
+        sigma2 = np.array([0.5, 1.0, 1.5])
+        bg = np.array([0.15, 0.35, 0.35, 0.15])
+
+        for seq_weight in (0.0, 0.5, 1.0):
+            for allow_neg in (False, True):
+                for min_alpha in (0.0, 0.25):
+                    scores_auto, alphas_auto = score_matrix(
+                        attr_map,
+                        motifs,
+                        sigma2=sigma2,
+                        sigma2_bg=1.2,
+                        bg_freqs=bg,
+                        pwm_pseudocount=2.0,
+                        seq_weight=seq_weight,
+                        allow_negative_alpha=allow_neg,
+                        min_alpha=min_alpha,
+                    )
+                    scores_np = np.full_like(scores_auto, -np.inf)
+                    alphas_np = np.zeros_like(alphas_auto)
+                    scores_np[-1] = background_score_track(
+                        attr_map.attributions,
+                        attr_map.base_indices(),
+                        np.log(bg),
+                        1.2,
+                        seq_weight=seq_weight,
+                    )
+                    _score_motif_rows_numpy(
+                        attr_map.attributions,
+                        attr_map.base_indices(),
+                        motifs,
+                        sigma2,
+                        scores_np,
+                        alphas_np,
+                        bg_freqs=bg,
+                        pwm_pseudocount=2.0,
+                        seq_weight=seq_weight,
+                        allow_negative_alpha=allow_neg,
+                        min_alpha=min_alpha,
+                    )
+                    np.testing.assert_allclose(scores_auto, scores_np, rtol=1e-12, atol=1e-12)
+                    np.testing.assert_allclose(alphas_auto, alphas_np, rtol=1e-12, atol=1e-12)
 
     def test_motif_longer_than_sequence(self):
         attr_map = make_attr_map("ACGT")  # N=4

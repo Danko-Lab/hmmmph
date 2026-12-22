@@ -358,12 +358,23 @@ def _viterbi_dp_np(
 class ViterbiDecoder:
     """Reusable Viterbi decoder for a fixed motif set and transition model."""
 
-    def __init__(self, motifs: list[Motif], trans_motif: float | np.ndarray):
+    def __init__(
+        self,
+        motifs: list[Motif],
+        trans_motif: float | np.ndarray,
+        *,
+        bg_freqs: np.ndarray | None = None,
+        pwm_pseudocount: float = 1.0,
+    ):
         self.motifs = motifs
         self.params = make_decoder_params(motifs, trans_motif)
         from hmmmph.emission import make_emission_params
 
-        self.emission_params = make_emission_params(motifs)
+        self.emission_params = make_emission_params(
+            motifs,
+            bg_freqs=bg_freqs,
+            pwm_pseudocount=pwm_pseudocount,
+        )
 
     def decode(self, scores: np.ndarray, alphas: np.ndarray) -> list[Annotation]:
         """Decode one precomputed score matrix into motif annotations."""
@@ -404,6 +415,7 @@ class ViterbiDecoder:
                 end=int(ends[order[k]]),
                 alpha=float(ann_alphas[order[k]]),
                 log_score=float(ann_scores[order[k]]),
+                strand=self.motifs[mot_idx[order[k]]].strand,
             )
             for k in range(n)
         ]
@@ -416,6 +428,9 @@ class ViterbiDecoder:
         bg_freqs: np.ndarray | None = None,
         filter_negative_alpha: bool = True,
         min_alpha: float = 0.0,
+        *,
+        seq_weight: float = 1.0,
+        pwm_pseudocount: float = 1.0,
     ) -> list[Annotation]:
         """Score and decode one attribution map using the cached decoder params."""
         from hmmmph.emission import score_matrix
@@ -427,6 +442,10 @@ class ViterbiDecoder:
             sigma2_bg,
             bg_freqs,
             emission_params=self.emission_params,
+            pwm_pseudocount=pwm_pseudocount,
+            seq_weight=seq_weight,
+            allow_negative_alpha=not filter_negative_alpha,
+            min_alpha=min_alpha,
         )
         anns = self.decode(scores, alphas)
         if filter_negative_alpha:
@@ -506,6 +525,9 @@ def annotate(
     bg_freqs: np.ndarray | None = None,
     filter_negative_alpha: bool = True,
     min_alpha: float = 0.0,
+    *,
+    seq_weight: float = 1.0,
+    pwm_pseudocount: float = 1.0,
 ) -> list[Annotation]:
     """Score and decode an attribution map in one call.
 
@@ -527,21 +549,32 @@ def annotate(
     bg_freqs:
         Shape (4,) background base frequencies. Defaults to uniform (0.25).
     filter_negative_alpha:
-        If True (default), drop annotations whose alpha <= 0. These are
-        anti-pattern matches (attribution anti-correlated with template)
-        and are biologically meaningless.
+        If True (default), disallow ``alpha <= 0`` placements directly inside
+        emission scoring so anti-pattern matches cannot win Viterbi paths or
+        shadow genuine positive-alpha motifs.
     min_alpha:
-        Minimum alpha threshold applied after decoding. Annotations with
-        ``alpha < min_alpha`` are dropped. Default 0.0 keeps all positive-alpha
-        annotations after the anti-pattern filter.
+        Minimum alpha threshold enforced inside emission scoring. Starts with
+        ``alpha < min_alpha`` are masked to ``-inf`` before Viterbi decoding.
+        Default 0.0 keeps all positive-alpha placements when
+        ``filter_negative_alpha`` is True.
+    seq_weight:
+        Multiplier on both motif and background sequence log-probabilities.
+        Default 1.0; set to 0.0 for attribution-only scoring.
+    pwm_pseudocount:
+        Dirichlet pseudocount added to motif PWMs before taking logs.
+        Default 1.0; set to 0.0 for legacy ``1e-9`` clipping.
 
     Returns
     -------
     list[Annotation]
-        Motif annotations sorted by start position, with anti-pattern hits
-        removed when ``filter_negative_alpha`` is True.
+        Motif annotations sorted by start position.
     """
-    decoder = ViterbiDecoder(motifs, trans_motif)
+    decoder = ViterbiDecoder(
+        motifs,
+        trans_motif,
+        bg_freqs=bg_freqs,
+        pwm_pseudocount=pwm_pseudocount,
+    )
     return decoder.annotate(
         attr_map,
         sigma2=sigma2,
@@ -549,4 +582,6 @@ def annotate(
         bg_freqs=bg_freqs,
         filter_negative_alpha=filter_negative_alpha,
         min_alpha=min_alpha,
+        seq_weight=seq_weight,
+        pwm_pseudocount=pwm_pseudocount,
     )

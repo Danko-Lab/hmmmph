@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from hmmmph.types import Motif
+from hmmmph.types import AttributionMap, Motif
 
 
 @dataclass
@@ -22,9 +22,10 @@ class HMMParams:
         Per-motif Gaussian noise variance. A scalar is shared across all K
         motifs; a (K,) array allows per-motif tuning. Units: squared
         attribution per channel. Note: when estimated from residuals with the
-        4-channel Gaussian model, this value is ~4/3 larger than the true
-        noise variance due to the zero-sum constraint on mean-normalized
-        hypothetical attributions (see implementation plan, Phase 5 note).
+        4-channel Gaussian model, dividing by 4*L underestimates the true
+        per-DOF noise variance by ~3/4 due to the zero-sum constraint on
+        mean-normalized hypothetical attributions (3 independent DOF per
+        position rather than 4).
     sigma2_bg : float
         Background Gaussian noise variance. One scalar; the background state
         emits a single 4-vector per position centered at zero.
@@ -271,10 +272,10 @@ def make_trans_motif(
     position, and the Viterbi threshold for calling a motif over background
     for L positions is approximately:
 
-        L / expected_gap + log(K * expected_gap)  nats
+        log(K * expected_gap) - L / expected_gap  nats
 
-    For expected_gap=20 and K=150 this is ~9.5 nats — only genuine attribution
-    signal can overcome that cost.
+    For expected_gap=20, K=150, and L=10 this is ~7.5 nats — longer motifs
+    avoid L background stay steps while still paying the motif entry cost.
 
     With the old formula ``pi_m = L_m / (K * expected_gap)`` the sum was
     ``mean(L) / expected_gap``.  For K=150 motifs of L=30 and expected_gap=20
@@ -316,3 +317,66 @@ def make_trans_motif(
         pi = pi * (0.99 / total)
 
     return pi
+
+
+def estimate_bg_freqs(
+    attr_maps: list[AttributionMap],
+    pseudocount: float = 1e-6,
+) -> np.ndarray:
+    """Estimate empirical A/C/G/T background frequencies from attribution maps.
+
+    Parameters
+    ----------
+    attr_maps : list[AttributionMap]
+        Sequences from which to count base frequencies.
+    pseudocount : float
+        Small additive pseudocount per nucleotide to prevent zero probabilities.
+
+    Returns
+    -------
+    np.ndarray, shape (4,)
+        Normalized base frequencies in A/C/G/T order. Returns uniform
+        ``[0.25, 0.25, 0.25, 0.25]`` if *attr_maps* is empty or all sequences
+        have length 0.
+    """
+    counts = np.zeros(4, dtype=np.float64)
+    for am in attr_maps:
+        if am.length == 0:
+            continue
+        counts += np.bincount(am.base_indices(), minlength=4)
+    if counts.sum() == 0.0:
+        return np.full(4, 0.25, dtype=np.float64)
+    counts += pseudocount
+    return counts / counts.sum()
+
+
+def sample_bg_windows(
+    attr_maps: list[AttributionMap],
+    max_windows: int = 20_000,
+    seed: int = 0,
+) -> list[np.ndarray]:
+    """Sample per-position attribution columns for ``sigma2_bg`` estimation.
+
+    Draws at most ``max_windows`` columns uniformly at random without
+    replacement across all positions in *attr_maps* in ``O(n_maps + max_windows)``
+    memory (never materializing an ``O(n_maps * N)`` position list).
+    """
+    if not attr_maps:
+        return []
+
+    lengths = np.array([am.length for am in attr_maps], dtype=np.int64)
+    total = int(lengths.sum())
+    if total == 0:
+        return []
+
+    offsets = np.cumsum(lengths)
+    if total <= max_windows:
+        chosen = np.arange(total, dtype=np.int64)
+    else:
+        rng = np.random.default_rng(seed)
+        chosen = rng.choice(total, size=max_windows, replace=False)
+
+    map_idx = np.searchsorted(offsets, chosen, side="right")
+    starts = np.concatenate([[0], offsets[:-1]])
+    cols = chosen - starts[map_idx]
+    return [attr_maps[int(m)].attributions[:, int(c)] for m, c in zip(map_idx, cols)]

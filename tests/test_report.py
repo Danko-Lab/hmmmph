@@ -356,3 +356,21 @@ class TestLoadContribScores:
         h5, tsv, out = TestWriteReport()._setup(tmp_path)
         write_report(tsv, h5, out)
         assert out.exists()
+
+    def test_report_supports_7col_strand_tsv_and_n_seqs_total(self, tmp_path):
+        h5_path = tmp_path / "motifs.h5"
+        tsv_path = tmp_path / "annotations_7col.tsv"
+        out_path = tmp_path / "report.html"
+        _make_motif_h5(h5_path, n_motifs=1, L=10)
+        with open(tsv_path, "w") as fh:
+            fh.write("sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n")
+            fh.write("0\tpos_pattern_0\t+\t4\t9\t1.5\t-2.0\n")
+            fh.write("1\tpos_pattern_0\t-\t10\t15\t2.0\t-1.0\n")
+
+        write_report(tsv_path, h5_path, out_path, n_seqs_total=10)
+        html = out_path.read_text()
+        assert "10 sequences" in html
+        # 2 hits / 10 sequences = 0.20 annotations/seq
+        assert "0.20" in html
+        # Decoded span length is 5 (trimmed from 10)
+        assert '<td class="num">5</td>' in html

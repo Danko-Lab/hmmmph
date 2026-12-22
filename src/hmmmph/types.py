@@ -28,11 +28,19 @@ class Motif:
         Entry [b, j] is the mean attribution that would be observed at motif
         position j if base b were present, averaged across all seqlets assigned
         to this pattern. Used directly as the emission template F_m.
+    strand:
+        Motif orientation, either ``"+"`` (forward, default) or ``"-"``
+        (reverse complement).
+    n_seqlets:
+        Optional number of TFModisco seqlets supporting this motif. Used when
+        applying Dirichlet pseudocount smoothing to the PWM.
     """
 
     name: str
     pwm: np.ndarray  # (4, L)
     mean_hyp_contrib: np.ndarray  # (4, L)
+    strand: str = "+"
+    n_seqlets: int | None = None
 
     def __post_init__(self) -> None:
         if self.pwm.ndim != 2 or self.pwm.shape[0] != 4:
@@ -42,6 +50,10 @@ class Motif:
                 f"mean_hyp_contrib shape {self.mean_hyp_contrib.shape} "
                 f"must match pwm shape {self.pwm.shape}"
             )
+        if self.strand not in ("+", "-"):
+            raise ValueError(f"strand must be '+' or '-', got {self.strand!r}")
+        if self.n_seqlets is not None and self.n_seqlets < 0:
+            raise ValueError(f"n_seqlets must be non-negative, got {self.n_seqlets}")
 
     @property
     def length(self) -> int:
@@ -51,6 +63,41 @@ class Motif:
     def cwm_sq_norm(self) -> float:
         """Frobenius squared norm of the CWM template: ||mean_hyp_contrib||²_F."""
         return float((self.mean_hyp_contrib**2).sum())
+
+    def reverse_complement(self) -> Motif:
+        """Return the reverse-complement copy of this motif.
+
+        Because ``BASE_INDEX`` orders rows as A=0, C=1, G=2, T=3, reversing
+        both axes (``[::-1, ::-1]``) swaps A↔T and C↔G while reversing motif
+        columns.
+        """
+        flipped_strand = "-" if self.strand == "+" else "+"
+        return Motif(
+            name=self.name,
+            pwm=self.pwm[::-1, ::-1].copy(),
+            mean_hyp_contrib=self.mean_hyp_contrib[::-1, ::-1].copy(),
+            strand=flipped_strand,
+            n_seqlets=self.n_seqlets,
+        )
+
+
+def reverse_complement_motif(motif: Motif) -> Motif:
+    """Return the reverse-complement copy of *motif*."""
+    return motif.reverse_complement()
+
+
+def expand_revcomp_motifs(motifs: list[Motif]) -> list[Motif]:
+    """Expand a motif list by interleaving each motif with its reverse complement.
+
+    For each motif ``m`` in *motifs*, emits ``[m, m.reverse_complement()]``.
+    Because each parent motif expands into two adjacent entries, any per-motif
+    array ``arr`` of shape ``(K,)`` aligns via ``np.repeat(arr, 2)``.
+    """
+    expanded: list[Motif] = []
+    for motif in motifs:
+        expanded.append(motif)
+        expanded.append(motif.reverse_complement())
+    return expanded
 
 
 @dataclass
@@ -122,6 +169,8 @@ class Annotation:
     log_score:
         Log emission score at the MLE alpha, summed over all positions in
         the window.
+    strand:
+        Matched motif orientation, ``"+"`` or ``"-"``.
     """
 
     motif_name: str
@@ -129,7 +178,10 @@ class Annotation:
     end: int
     alpha: float
     log_score: float
+    strand: str = "+"
 
     def __post_init__(self) -> None:
         if self.end <= self.start:
             raise ValueError(f"end ({self.end}) must be greater than start ({self.start})")
+        if self.strand not in ("+", "-"):
+            raise ValueError(f"strand must be '+' or '-', got {self.strand!r}")

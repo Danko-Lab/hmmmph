@@ -2,7 +2,7 @@ import numpy as np
 import pytest  # noqa
 
 from hmmmph.emission import score_matrix
-from hmmmph.types import AttributionMap, Motif
+from hmmmph.types import AttributionMap, Motif, expand_revcomp_motifs
 from hmmmph.viterbi import (
     ViterbiDecoder,
     _length_grouping_is_worthwhile,
@@ -247,6 +247,51 @@ class TestAnnotate:
     def test_no_motifs(self):
         attr_map = AttributionMap(sequence="ACGTACGT", attributions=np.zeros((4, 8)))
         assert annotate(attr_map, [], trans_motif=0.1) == []
+
+    def test_revcomp_motif_recovered_with_minus_strand(self):
+        motif = make_motif(L=6, seed=21)
+        rc = motif.reverse_complement()
+        planted = 10
+        am = make_planted_attr_map(rc, planted=planted, N=35, true_alpha=3.0, seed=21)
+        expanded = expand_revcomp_motifs([motif])
+        anns = annotate(am, expanded, trans_motif=0.05, sigma2=0.01, sigma2_bg=1.0)
+        hits = [a for a in anns if a.start == planted]
+        assert len(hits) == 1
+        assert hits[0].motif_name == motif.name
+        assert hits[0].strand == "-"
+
+    def test_negative_alpha_does_not_shadow_overlapping_positive_motif(self):
+        """A stronger anti-correlated motif must not block an overlapping positive motif."""
+        rng = np.random.default_rng(77)
+        m_pos = make_motif(L=6, seed=31)
+        m_anti = Motif(
+            name="anti_blocker",
+            pwm=m_pos.pwm.copy(),
+            mean_hyp_contrib=-m_pos.mean_hyp_contrib.copy(),
+        )
+        # Make anti_blocker overlap by shifting 1 bp and having huge negative correlation
+        N = 30
+        planted = 10
+        seq_arr = rng.choice(list("ACGT"), size=N)
+        for j in range(m_pos.length):
+            seq_arr[planted + j] = "ACGT"[m_pos.pwm.argmax(axis=0)[j]]
+        attr = np.zeros((4, N))
+        attr[:, planted : planted + m_pos.length] = 2.0 * m_pos.mean_hyp_contrib
+        am = AttributionMap(sequence="".join(seq_arr), attributions=attr)
+
+        # Put m_anti FIRST so ties or stronger anti-match would win if negative alpha were allowed
+        anns = annotate(
+            am,
+            [m_anti, m_pos],
+            trans_motif=0.05,
+            sigma2=np.array([0.005, 0.05]),  # m_anti even has tighter sigma2!
+            sigma2_bg=1.0,
+            filter_negative_alpha=True,
+        )
+        hits = [a for a in anns if a.start == planted]
+        assert len(hits) == 1
+        assert hits[0].motif_name == m_pos.name
+        assert hits[0].alpha > 0.0
 
 
 # ---------------------------------------------------------------------------
