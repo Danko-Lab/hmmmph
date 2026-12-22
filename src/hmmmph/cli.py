@@ -502,9 +502,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
     )
     ic_tracks = [information_content(m.pwm) for m in decode_motifs]
     mean_ic = np.array([ic.mean() for ic in ic_tracks])
-    informative_cols = np.array(
-        [(ic >= args.informative_ic_threshold).sum() for ic in ic_tracks]
-    )
+    informative_cols = np.array([(ic >= args.informative_ic_threshold).sum() for ic in ic_tracks])
     keep_mask = (
         (snr >= args.min_snr)
         & (mean_ic >= args.min_mean_ic)

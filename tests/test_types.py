@@ -122,9 +122,7 @@ class TestAnnotation:
     def test_strand_default_and_validation(self):
         ann = Annotation(motif_name="m", start=2, end=8, alpha=1.5, log_score=-3.2)
         assert ann.strand == "+"
-        ann_rc = Annotation(
-            motif_name="m", start=2, end=8, alpha=1.5, log_score=-3.2, strand="-"
-        )
+        ann_rc = Annotation(motif_name="m", start=2, end=8, alpha=1.5, log_score=-3.2, strand="-")
         assert ann_rc.strand == "-"
         with pytest.raises(ValueError, match="strand"):
             Annotation(motif_name="m", start=2, end=8, alpha=1.5, log_score=-3.2, strand="?")

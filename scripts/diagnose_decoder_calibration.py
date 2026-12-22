@@ -240,10 +240,7 @@ def _print_biggest_deltas(
         c = current.per_motif[name]
         f = fixed.per_motif[name]
         seqlets = seqlet_counts.get(name, 0)
-        print(
-            f"  {name:20s} current={c:8d} fixed={f:8d} "
-            f"delta={c - f:8d} seqlets={seqlets:6d}"
-        )
+        print(f"  {name:20s} current={c:8d} fixed={f:8d} delta={c - f:8d} seqlets={seqlets:6d}")
 
 
 def _run_reports_for_threshold(

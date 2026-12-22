@@ -26,6 +26,8 @@ Run tests, linting, and benchmarks through the local environment via `uv run`:
 ```bash
 uv run pytest
 uv run ruff check src/ scripts/ tests/
+uv run ruff format --check src/ scripts/ tests/
+uv run ty check src/
 uv run python scripts/benchmark_decode_throughput.py --help
 ```
 

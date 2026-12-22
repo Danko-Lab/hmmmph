@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import importlib
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -29,9 +30,8 @@ from hmmmph.types import (
 def _single_thread_blas():
     """Pin OpenBLAS / MKL thread pools to 1 while outer worker threads run SGEMM."""
     try:
-        from threadpoolctl import threadpool_limits  # type: ignore[import-not-found]
-
-        with threadpool_limits(limits=1):
+        threadpoolctl = importlib.import_module("threadpoolctl")
+        with threadpoolctl.threadpool_limits(limits=1):
             yield
         return
     except ImportError:
@@ -82,6 +82,7 @@ def _single_thread_blas():
                 setter(prev)
             except Exception:
                 pass
+
 
 try:
     import numba
@@ -172,9 +173,7 @@ def _precompute_group_best_motif(
 ) -> np.ndarray:
     """Return best motif index for each length group and start position."""
     kernel = (
-        _precompute_group_best_motif_numba
-        if _USE_NUMBA
-        else _precompute_group_best_motif_scalar
+        _precompute_group_best_motif_numba if _USE_NUMBA else _precompute_group_best_motif_scalar
     )
     return kernel(
         scores,
@@ -717,16 +716,10 @@ def _prep_minibatch_gb_scalar(
             cs_p[i + 1] = cs_p[i] + o_sq
 
             seq_bg = seq_weight * bg_log_freqs[b] if use_seq else 0.0
-            bg_a[i] = (
-                seq_bg
-                + bg_const_active
-                - 0.5 * (w_hyp_inv_s2 * h_sq + w_proj_inv_s2 * o_sq)
-            )
+            bg_a[i] = seq_bg + bg_const_active - 0.5 * (w_hyp_inv_s2 * h_sq + w_proj_inv_s2 * o_sq)
             if two_state_bg:
                 bg_q[i] = (
-                    seq_bg
-                    + bg_const_quiet
-                    - 0.5 * (w_hyp_inv_s2_q * h_sq + w_proj_inv_s2_q * o_sq)
+                    seq_bg + bg_const_quiet - 0.5 * (w_hyp_inv_s2_q * h_sq + w_proj_inv_s2_q * o_sq)
                 )
 
         col_off = bi * N
@@ -926,9 +919,7 @@ def _viterbi_minibatch_gb_scalar(
                         m = group_best_motif[g, start_g]
                         if m >= 0:
                             c = best_a[start_g] + group_best_val[g, start_g]
-                            if c > best_val or (
-                                best_prev >= 0 and c == best_val and m < best_prev
-                            ):
+                            if c > best_val or (best_prev >= 0 and c == best_val and m < best_prev):
                                 best_val = c
                                 best_prev = m
 
@@ -980,9 +971,7 @@ def _viterbi_minibatch_gb_scalar(
                         m = group_best_motif[g, start_g]
                         if m >= 0:
                             c = best_a[start_g] + group_best_val[g, start_g]
-                            if c > best_val or (
-                                best_prev >= 0 and c == best_val and m < best_prev
-                            ):
+                            if c > best_val or (best_prev >= 0 and c == best_val and m < best_prev):
                                 best_val = c
                                 best_prev = m
 
@@ -1160,26 +1149,22 @@ class ViterbiDecoder:
                     self.params.group_idx_by_motif,
                     self.params.unique_lengths.shape[0],
                 )
-                starts, ends, mot_idx, ann_alphas, ann_scores, n = (
-                    _viterbi_dp_two_state_grouped(
-                        scores_arr,
-                        alphas_arr,
-                        self.params.lengths,
-                        self.params.unique_lengths,
-                        group_best_motif,
-                        log_trans_active,
-                        log_qq,
-                        log_qa,
-                        log_aq,
-                        log_aa,
-                        log_init_q,
-                        log_init_a,
-                    )
+                starts, ends, mot_idx, ann_alphas, ann_scores, n = _viterbi_dp_two_state_grouped(
+                    scores_arr,
+                    alphas_arr,
+                    self.params.lengths,
+                    self.params.unique_lengths,
+                    group_best_motif,
+                    log_trans_active,
+                    log_qq,
+                    log_qa,
+                    log_aq,
+                    log_aa,
+                    log_init_q,
+                    log_init_a,
                 )
             else:
-                _two_kernel = (
-                    _viterbi_dp_two_state if _USE_NUMBA else _viterbi_dp_two_state_scalar
-                )
+                _two_kernel = _viterbi_dp_two_state if _USE_NUMBA else _viterbi_dp_two_state_scalar
                 starts, ends, mot_idx, ann_alphas, ann_scores, n = _two_kernel(
                     scores_arr,
                     alphas_arr,
@@ -1287,9 +1272,8 @@ class ViterbiDecoder:
                 bg_arr = bg_arr / bg_arr.sum()
             bg_log_freqs = np.log(np.clip(bg_arr, 1e-9, 1.0))
 
-            if (
-                self.emission_params.pwm_pseudocount == float(pwm_pseudocount)
-                and np.allclose(self.emission_params.bg_freqs, bg_arr)
+            if self.emission_params.pwm_pseudocount == float(pwm_pseudocount) and np.allclose(
+                self.emission_params.bg_freqs, bg_arr
             ):
                 ep = self.emission_params
             else:
@@ -1346,15 +1330,13 @@ class ViterbiDecoder:
 
             w_hyp_inv_s2 = w_hyp / s2_hyp
             w_proj_inv_s2 = w_proj / s2_proj
-            bg_const_active = (
-                w_hyp * (-1.5 * (_LOG2PI + math.log(s2_hyp)))
-                + w_proj * (-0.5 * (_LOG2PI + math.log(s2_proj)))
+            bg_const_active = w_hyp * (-1.5 * (_LOG2PI + math.log(s2_hyp))) + w_proj * (
+                -0.5 * (_LOG2PI + math.log(s2_proj))
             )
             w_hyp_inv_s2_q = w_hyp / s2_quiet_hyp
             w_proj_inv_s2_q = w_proj / s2_quiet_proj
-            bg_const_quiet = (
-                w_hyp * (-1.5 * (_LOG2PI + math.log(s2_quiet_hyp)))
-                + w_proj * (-0.5 * (_LOG2PI + math.log(s2_quiet_proj)))
+            bg_const_quiet = w_hyp * (-1.5 * (_LOG2PI + math.log(s2_quiet_hyp))) + w_proj * (
+                -0.5 * (_LOG2PI + math.log(s2_quiet_proj))
             )
 
             # Precompute per-motif Bayes constants ONCE across the entire batch
@@ -1451,9 +1433,7 @@ class ViterbiDecoder:
 
             dummy_2d = np.empty((1, 1), dtype=np.float32)
 
-            def _decode_chunk_fused(
-                start_i: int, end_i: int
-            ) -> list[tuple[str, list[Annotation]]]:
+            def _decode_chunk_fused(start_i: int, end_i: int) -> list[tuple[str, list[Annotation]]]:
                 (
                     base_mb,
                     cs_hyp_mb,
@@ -1604,9 +1584,7 @@ class ViterbiDecoder:
                         )
                     pos += B
 
-                return [
-                    (seq_ids[start_i + rel], anns) for rel, anns in enumerate(chunk_lists)
-                ]
+                return [(seq_ids[start_i + rel], anns) for rel, anns in enumerate(chunk_lists)]
 
             with _single_thread_blas():
                 first_res = _decode_chunk_fused(0, 1)

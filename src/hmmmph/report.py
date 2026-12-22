@@ -25,6 +25,7 @@ from collections import defaultdict
 from datetime import date as _date
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import matplotlib
 
@@ -89,27 +90,34 @@ class _LogoGlyph(AbstractPathEffect):
         self.path = stretch.transform_path(path_orig)
         self._gc = kwargs
 
-    def draw_path(self, renderer, gc, tpath, affine, rgbFace):
+    def draw_path(self, renderer, gc, tpath, affine, rgbFace=None):
         return renderer.draw_path(gc, self.path, affine, rgbFace)
 
 
 def _render_logo(ax, heights: np.ndarray) -> None:
     """Draw a (4, L) CWM as a stacked sequence logo on *ax*."""
-    pos = np.clip(heights, 0, None)
-    neg = np.clip(heights, None, 0)
+    heights_f = np.asarray(heights, dtype=np.float64)
+    pos = np.maximum(heights_f, 0.0)
+    neg = np.minimum(heights_f, 0.0)
     pos_ord = np.argsort(pos, axis=0)
     neg_ord = np.argsort(neg, axis=0)[::-1, :]
-    pos_cum = np.take_along_axis(
-        np.cumsum(np.take_along_axis(pos, pos_ord, axis=0), axis=0),
-        np.argsort(pos_ord, axis=0),
-        axis=0,
+    pos_cum = np.asarray(
+        np.take_along_axis(
+            np.cumsum(np.take_along_axis(pos, pos_ord, axis=0), axis=0),
+            np.argsort(pos_ord, axis=0),
+            axis=0,
+        ),
+        dtype=np.float64,
     )
-    neg_cum = np.take_along_axis(
-        np.cumsum(np.take_along_axis(neg, neg_ord, axis=0), axis=0),
-        np.argsort(neg_ord, axis=0),
-        axis=0,
+    neg_cum = np.asarray(
+        np.take_along_axis(
+            np.cumsum(np.take_along_axis(neg, neg_ord, axis=0), axis=0),
+            np.argsort(neg_ord, axis=0),
+            axis=0,
+        ),
+        dtype=np.float64,
     )
-    bottoms = pos_cum + neg_cum - heights
+    bottoms = pos_cum + neg_cum - heights_f
     x = np.arange(heights.shape[1])
     for glyph, height, bottom in zip(_ALPHABET, heights, bottoms):
         ax.bar(
@@ -204,8 +212,7 @@ def _mpl_path_to_svg_d(path: MplPath) -> str:
 def _svg_glyph_paths() -> dict[str, str]:
     """Build and cache normalized SVG path strings for A, C, G, T once per process."""
     return {
-        glyph: _mpl_path_to_svg_d(_LogoGlyph(glyph, font_props=_FONT).path)
-        for glyph in _ALPHABET
+        glyph: _mpl_path_to_svg_d(_LogoGlyph(glyph, font_props=_FONT).path) for glyph in _ALPHABET
     }
 
 
@@ -223,19 +230,25 @@ def _logo_b64(cwm: np.ndarray, height_inches: float = 1.5, *, trim: bool = True)
     svg_w = max(L * col_step + 2.0 * pad_x, 80.0)
     x_offset = (svg_w - L * col_step) * 0.5
 
-    pos = np.clip(cwm_show, 0.0, None)
-    neg = np.clip(cwm_show, None, 0.0)
+    pos = np.maximum(cwm_show, 0.0)
+    neg = np.minimum(cwm_show, 0.0)
     pos_ord = np.argsort(pos, axis=0)
     neg_ord = np.argsort(neg, axis=0)[::-1, :]
-    pos_cum = np.take_along_axis(
-        np.cumsum(np.take_along_axis(pos, pos_ord, axis=0), axis=0),
-        np.argsort(pos_ord, axis=0),
-        axis=0,
+    pos_cum = np.asarray(
+        np.take_along_axis(
+            np.cumsum(np.take_along_axis(pos, pos_ord, axis=0), axis=0),
+            np.argsort(pos_ord, axis=0),
+            axis=0,
+        ),
+        dtype=np.float64,
     )
-    neg_cum = np.take_along_axis(
-        np.cumsum(np.take_along_axis(neg, neg_ord, axis=0), axis=0),
-        np.argsort(neg_ord, axis=0),
-        axis=0,
+    neg_cum = np.asarray(
+        np.take_along_axis(
+            np.cumsum(np.take_along_axis(neg, neg_ord, axis=0), axis=0),
+            np.argsort(neg_ord, axis=0),
+            axis=0,
+        ),
+        dtype=np.float64,
     )
     bottoms = pos_cum + neg_cum - cwm_show
 
@@ -420,7 +433,9 @@ def _hit_density_hist_b64(total_hits_per_seq: list[int]) -> str:
         cap = int(np.percentile(arr, 99.5)) if arr.size > 20 else int(arr.max())
         cap = max(cap, 1)
         clipped = np.clip(arr, 0, cap)
-        bins = np.arange(0, cap + 2) - 0.5 if cap <= 40 else min(40, cap + 1)
+        bins: list[float] | int = (
+            (np.arange(0, cap + 2) - 0.5).tolist() if cap <= 40 else min(40, cap + 1)
+        )
         ax.hist(clipped, bins=bins, color="#4C8BB5", edgecolor="white", linewidth=0.5)
         mean_v = float(arr.mean())
         med_v = float(np.median(arr))
@@ -700,7 +715,7 @@ def _metaplot_b64(
                 f'<text x="{ml:.1f}" y="13" font-size="9.5" fill="#444">'
                 f"Hit-centered metaplot ({mode_tag}, n = {mp.n_hits_used:,}, ±SEM)</text>"
                 f'<text x="{ml + pw * 0.5:.1f}" y="{h - 5.0:.1f}" text-anchor="middle" '
-                "font-size=\"10\" fill=\"#222\">Distance from motif center (bp, 5' → 3')</text>"
+                'font-size="10" fill="#222">Distance from motif center (bp, 5\' → 3\')</text>'
                 f'<text x="13" y="{mt + ph * 0.5:.1f}" text-anchor="middle" font-size="10" '
                 f'fill="#222" transform="rotate(-90 13 {mt + ph * 0.5:.1f})">{sl_esc}</text>'
             )
@@ -709,7 +724,7 @@ def _metaplot_b64(
                 f'<line x1="{lx:.1f}" y1="{mt + 8:.1f}" x2="{lx + 14:.1f}" y2="{mt + 8:.1f}" '
                 'stroke="#1f77b4" stroke-width="1.8"/>'
                 f'<text x="{lx + 18:.1f}" y="{mt + 11:.1f}" font-size="8.5" fill="#222">'
-                f'{"Sense (+)" if has_anti else "Mean signal"}</text>'
+                f"{'Sense (+)' if has_anti else 'Mean signal'}</text>"
             )
             if has_anti:
                 elems.append(
@@ -1528,7 +1543,7 @@ def write_report(
     )
     trimmed_by_name = {m.name: m for m in trimmed_motifs}
 
-    summary_rows = []
+    summary_rows: list[dict[str, Any]] = []
     for m in motifs_raw:
         alphas = np.array(alphas_by_motif.get(m.name, []))
         hit_count = len(alphas)
@@ -1575,9 +1590,7 @@ def write_report(
         mp = metaplots.get(m.name)
         mp_thumb_b64, mp_full_b64, _, _ = rendered_plots[m.name]
 
-        default_len = (
-            trimmed_by_name[m.name].length if m.name in trimmed_by_name else m.length
-        )
+        default_len = trimmed_by_name[m.name].length if m.name in trimmed_by_name else m.length
         summary_rows.append(
             dict(
                 name=m.name,
@@ -1695,9 +1708,7 @@ def write_report(
     # ── optional companion TSVs ───────────────────────────────────────────────
     if tsv_dir is not None:
         t0 = time.perf_counter()
-        ordered_seq_ids = (
-            eval_seq_ids if eval_seq_ids is not None else sorted(all_seq_ids)
-        )
+        ordered_seq_ids = eval_seq_ids if eval_seq_ids is not None else sorted(all_seq_ids)
         _write_companion_tsvs(
             Path(tsv_dir),
             summary_rows,

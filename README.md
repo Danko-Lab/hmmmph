@@ -199,8 +199,10 @@ uv run python scripts/benchmark_vs_finemo.py \
 ## Development
 
 ```bash
-uv sync                                # create/update .venv from uv.lock
-uv run pytest                           # run tests
-uv run ruff check src/ scripts/ tests/  # lint
+uv sync                                         # create/update .venv from uv.lock
+uv run pytest                                   # run tests
+uv run ruff check src/ scripts/ tests/          # lint
+uv run ruff format --check src/ scripts/ tests/ # formatting check
+uv run ty check src/                            # type check
 uv run python scripts/benchmark_decode_throughput.py --help
 ```

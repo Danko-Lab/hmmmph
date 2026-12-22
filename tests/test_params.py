@@ -53,11 +53,11 @@ class TestResidualSqNorm:
 
     def test_orthogonal_window_gives_full_sq_norm(self):
         F = np.zeros((4, 4))
-        F[0, :] = 1.0              # template lives in channel 0
+        F[0, :] = 1.0  # template lives in channel 0
         window = np.zeros((4, 4))
-        window[1, :] = 1.0         # window lives in channel 1 (orthogonal)
+        window[1, :] = 1.0  # window lives in channel 1 (orthogonal)
         np.testing.assert_allclose(
-            _residual_sq_norm(window, F), float((window ** 2).sum()), rtol=1e-10
+            _residual_sq_norm(window, F), float((window**2).sum()), rtol=1e-10
         )
 
     def test_always_nonnegative(self):
@@ -107,10 +107,9 @@ class TestFitSigma2:
         """Two motifs with different sigma2 should produce ordered estimates."""
         motif0 = make_motif(L=6, seed=0)
         motif1 = make_motif(L=6, seed=1)
-        windows = (
-            make_planted_windows(motif0, 200, true_alpha=2.0, sigma2=0.1, seed=0)
-            + make_planted_windows(motif1, 200, true_alpha=2.0, sigma2=5.0, seed=1)
-        )
+        windows = make_planted_windows(
+            motif0, 200, true_alpha=2.0, sigma2=0.1, seed=0
+        ) + make_planted_windows(motif1, 200, true_alpha=2.0, sigma2=5.0, seed=1)
         result = fit_sigma2([motif0, motif1], windows)
         assert result.shape == (2,)
         assert result[0] < result[1]

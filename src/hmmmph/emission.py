@@ -634,9 +634,7 @@ def _score_matrix_numba_kernel_scalar(
 
             explained = inner * inner / f_sq_norm
             sq_sum = sq_sums_by_length[group_idx_by_motif[m], start]
-            scores[m, start] = (
-                seq_weight * log_seq + norm - (sq_sum - explained) / (2.0 * sigma2_m)
-            )
+            scores[m, start] = seq_weight * log_seq + norm - (sq_sum - explained) / (2.0 * sigma2_m)
 
 
 _score_matrix_numba_kernel = _njit(_score_matrix_numba_kernel_scalar)
@@ -779,9 +777,7 @@ def _resolve_attr_weights(attr_mode: str, hybrid_proj_weight: float) -> tuple[fl
     if attr_mode == "projected":
         return 1.0, 0.0
     if not (0.0 < hybrid_proj_weight < 1.0):
-        raise ValueError(
-            f"hybrid_proj_weight must be strictly in (0, 1); got {hybrid_proj_weight}"
-        )
+        raise ValueError(f"hybrid_proj_weight must be strictly in (0, 1); got {hybrid_proj_weight}")
     return float(hybrid_proj_weight), 1.0 - float(hybrid_proj_weight)
 
 
@@ -1489,32 +1485,77 @@ def score_matrix_arrays(
     if emission_model == "gaussian_bayes":
         if two_state_bg:
             scores[K] = _background_track_gaussian_bayes(
-                hyp_sq, obs_sq, base_idx, bg_log_freqs,
-                s2_quiet_hyp, s2_quiet_proj, w_proj, w_hyp, seq_weight,
+                hyp_sq,
+                obs_sq,
+                base_idx,
+                bg_log_freqs,
+                s2_quiet_hyp,
+                s2_quiet_proj,
+                w_proj,
+                w_hyp,
+                seq_weight,
             )
             scores[K + 1] = _background_track_gaussian_bayes(
-                hyp_sq, obs_sq, base_idx, bg_log_freqs,
-                s2_hyp, s2_proj, w_proj, w_hyp, seq_weight,
+                hyp_sq,
+                obs_sq,
+                base_idx,
+                bg_log_freqs,
+                s2_hyp,
+                s2_proj,
+                w_proj,
+                w_hyp,
+                seq_weight,
             )
         else:
             scores[K] = _background_track_gaussian_bayes(
-                hyp_sq, obs_sq, base_idx, bg_log_freqs,
-                s2_hyp, s2_proj, w_proj, w_hyp, seq_weight,
+                hyp_sq,
+                obs_sq,
+                base_idx,
+                bg_log_freqs,
+                s2_hyp,
+                s2_proj,
+                w_proj,
+                w_hyp,
+                seq_weight,
             )
     else:  # student_t
         if two_state_bg:
             scores[K] = _background_track_student_t(
-                hyp_sq, obs_sq, base_idx, bg_log_freqs,
-                s2_quiet_hyp, s2_quiet_proj, student_t_df, w_proj, w_hyp, seq_weight,
+                hyp_sq,
+                obs_sq,
+                base_idx,
+                bg_log_freqs,
+                s2_quiet_hyp,
+                s2_quiet_proj,
+                student_t_df,
+                w_proj,
+                w_hyp,
+                seq_weight,
             )
             scores[K + 1] = _background_track_student_t(
-                hyp_sq, obs_sq, base_idx, bg_log_freqs,
-                s2_hyp, s2_proj, student_t_df, w_proj, w_hyp, seq_weight,
+                hyp_sq,
+                obs_sq,
+                base_idx,
+                bg_log_freqs,
+                s2_hyp,
+                s2_proj,
+                student_t_df,
+                w_proj,
+                w_hyp,
+                seq_weight,
             )
         else:
             scores[K] = _background_track_student_t(
-                hyp_sq, obs_sq, base_idx, bg_log_freqs,
-                s2_hyp, s2_proj, student_t_df, w_proj, w_hyp, seq_weight,
+                hyp_sq,
+                obs_sq,
+                base_idx,
+                bg_log_freqs,
+                s2_hyp,
+                s2_proj,
+                student_t_df,
+                w_proj,
+                w_hyp,
+                seq_weight,
             )
 
     if K == 0:
