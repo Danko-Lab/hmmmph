@@ -12,6 +12,7 @@ import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from dataclasses import replace as _dc_replace
 from typing import Callable
 
 import numpy as np
@@ -1085,34 +1086,52 @@ class ViterbiDecoder:
         *,
         bg_freqs: np.ndarray | None = None,
         pwm_pseudocount: float = 1.0,
+        seq_weight_cap_len: float | None = None,
         background_model: str = "single",
         expected_quiet_len: float = 200.0,
         expected_active_len: float = 150.0,
+        length_neutral_transitions: bool = False,
+        transition_ref_len: float = 8.0,
     ):
         if background_model not in VALID_BACKGROUND_MODELS:
             raise ValueError(
                 f"background_model must be one of {VALID_BACKGROUND_MODELS}; "
                 f"got {background_model!r}"
             )
+        from hmmmph.emission import _normalize_cap_len, make_emission_params
+
         self.motifs = motifs
         self.background_model = background_model
         self.expected_quiet_len = float(expected_quiet_len)
         self.expected_active_len = float(expected_active_len)
+        self.length_neutral_transitions = bool(length_neutral_transitions)
+        self.transition_ref_len = float(transition_ref_len)
+        self.seq_weight_cap_len = _normalize_cap_len(seq_weight_cap_len)
+
         self.params = make_decoder_params(motifs, trans_motif)
-        self._two_state_trans = _two_state_log_transitions(
+        two_state_trans = _two_state_log_transitions(
             self.params.log_trans,
             self.params.log_stay,
             self.expected_quiet_len,
             self.expected_active_len,
         )
+        if self.length_neutral_transitions and len(motifs) > 0:
+            delta_len = self.params.lengths.astype(np.float64) - self.transition_ref_len
+            self.params = _dc_replace(
+                self.params,
+                log_trans=self.params.log_trans + delta_len * self.params.log_stay,
+            )
+            lta, lqq, lqa, laq, laa, liq, lia = two_state_trans
+            two_state_trans = (lta + delta_len * laa, lqq, lqa, laq, laa, liq, lia)
+        self._two_state_trans = two_state_trans
         self._motif_names = [m.name for m in motifs]
         self._motif_strands = [m.strand for m in motifs]
-        from hmmmph.emission import make_emission_params
 
         self.emission_params = make_emission_params(
             motifs,
             bg_freqs=bg_freqs,
             pwm_pseudocount=pwm_pseudocount,
+            seq_weight_cap_len=self.seq_weight_cap_len,
         )
 
     def decode(self, scores: np.ndarray, alphas: np.ndarray) -> list[Annotation]:
@@ -1225,6 +1244,7 @@ class ViterbiDecoder:
         *,
         seq_weight: float = 1.0,
         pwm_pseudocount: float = 1.0,
+        seq_weight_cap_len: float | None = None,
         emission_model: str = "gaussian",
         attr_mode: str = "hypothetical",
         alpha_mu: float | np.ndarray | None = None,
@@ -1245,7 +1265,18 @@ class ViterbiDecoder:
         contiguous batch arrays — avoiding multiprocessing pickling and forked
         RSS duplication.
         """
-        from hmmmph.emission import _resolve_attr_weights, make_emission_params, score_matrix_arrays
+        from hmmmph.emission import (
+            _normalize_cap_len,
+            _resolve_attr_weights,
+            make_emission_params,
+            score_matrix_arrays,
+        )
+
+        cap_len = (
+            self.seq_weight_cap_len
+            if seq_weight_cap_len is None
+            else _normalize_cap_len(seq_weight_cap_len)
+        )
 
         n_seqs = batch.n_sequences
         if n_seqs == 0:
@@ -1272,13 +1303,18 @@ class ViterbiDecoder:
                 bg_arr = bg_arr / bg_arr.sum()
             bg_log_freqs = np.log(np.clip(bg_arr, 1e-9, 1.0))
 
-            if self.emission_params.pwm_pseudocount == float(pwm_pseudocount) and np.allclose(
-                self.emission_params.bg_freqs, bg_arr
+            if (
+                self.emission_params.pwm_pseudocount == float(pwm_pseudocount)
+                and self.emission_params.seq_weight_cap_len == cap_len
+                and np.allclose(self.emission_params.bg_freqs, bg_arr)
             ):
                 ep = self.emission_params
             else:
                 ep = make_emission_params(
-                    self.motifs, bg_freqs=bg_arr, pwm_pseudocount=pwm_pseudocount
+                    self.motifs,
+                    bg_freqs=bg_arr,
+                    pwm_pseudocount=pwm_pseudocount,
+                    seq_weight_cap_len=cap_len,
                 )
 
             mu_arr = np.ascontiguousarray(
@@ -1645,6 +1681,7 @@ class ViterbiDecoder:
                     emission_params=self.emission_params,
                     pwm_pseudocount=pwm_pseudocount,
                     seq_weight=seq_weight,
+                    seq_weight_cap_len=cap_len,
                     allow_negative_alpha=allow_neg,
                     min_alpha=min_alpha,
                     emission_model=emission_model,
@@ -1705,6 +1742,7 @@ class ViterbiDecoder:
         *,
         seq_weight: float = 1.0,
         pwm_pseudocount: float = 1.0,
+        seq_weight_cap_len: float | None = None,
         emission_model: str = "gaussian",
         attr_mode: str = "hypothetical",
         alpha_mu: float | np.ndarray | None = None,
@@ -1716,7 +1754,13 @@ class ViterbiDecoder:
         sigma2_bg_quiet_proj: float | None = None,
     ) -> list[Annotation]:
         """Score and decode one attribution map using the cached decoder params."""
-        from hmmmph.emission import score_matrix
+        from hmmmph.emission import _normalize_cap_len, score_matrix
+
+        cap_len = (
+            self.seq_weight_cap_len
+            if seq_weight_cap_len is None
+            else _normalize_cap_len(seq_weight_cap_len)
+        )
 
         scores, alphas = score_matrix(
             attr_map,
@@ -1727,6 +1771,7 @@ class ViterbiDecoder:
             emission_params=self.emission_params,
             pwm_pseudocount=pwm_pseudocount,
             seq_weight=seq_weight,
+            seq_weight_cap_len=cap_len,
             allow_negative_alpha=not filter_negative_alpha,
             min_alpha=min_alpha,
             emission_model=emission_model,
@@ -1821,6 +1866,7 @@ def annotate(
     *,
     seq_weight: float = 1.0,
     pwm_pseudocount: float = 1.0,
+    seq_weight_cap_len: float | None = None,
     emission_model: str = "gaussian",
     attr_mode: str = "hypothetical",
     background_model: str = "single",
@@ -1833,6 +1879,8 @@ def annotate(
     sigma2_bg_quiet_proj: float | None = None,
     expected_quiet_len: float = 200.0,
     expected_active_len: float = 150.0,
+    length_neutral_transitions: bool = False,
+    transition_ref_len: float = 8.0,
 ) -> list[Annotation]:
     """Score and decode an attribution map in one call.
 
@@ -1844,9 +1892,12 @@ def annotate(
         trans_motif,
         bg_freqs=bg_freqs,
         pwm_pseudocount=pwm_pseudocount,
+        seq_weight_cap_len=seq_weight_cap_len,
         background_model=background_model,
         expected_quiet_len=expected_quiet_len,
         expected_active_len=expected_active_len,
+        length_neutral_transitions=length_neutral_transitions,
+        transition_ref_len=transition_ref_len,
     )
     return decoder.annotate(
         attr_map,
@@ -1857,6 +1908,7 @@ def annotate(
         min_alpha=min_alpha,
         seq_weight=seq_weight,
         pwm_pseudocount=pwm_pseudocount,
+        seq_weight_cap_len=seq_weight_cap_len,
         emission_model=emission_model,
         attr_mode=attr_mode,
         alpha_mu=alpha_mu,
