@@ -261,7 +261,12 @@ class TestParser:
             "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
         ])
         assert args.revcomp is True
-        assert args.seq_weight == 1.0
+        assert args.emission_model == "gaussian_bayes"
+        assert args.attr_mode == "hybrid"
+        assert args.background_model == "two_state"
+        assert args.prior_mode == "seqlet"
+        assert args.active_bg_quantile == 80.0
+        assert args.seq_weight == 0.25
         assert args.pwm_pseudocount == 1.0
         assert args.uniform_bg_freqs is False
         assert args.min_snr == 0.05

@@ -486,6 +486,51 @@ def fit_student_t_scale(
     return scale
 
 
+def fit_active_bg_scale(
+    bg_windows: list[np.ndarray],
+    sigma2_seqlets: np.ndarray | None = None,
+    *,
+    dof: float = 3.0,
+    quantile: float = 80.0,
+    floor_frac: float = 0.05,
+) -> float:
+    """Estimate active-region background noise scale for the two-state background model.
+
+    Computes the upper *quantile* (default 80th percentile) of per-position
+    squared norms ``||w||^2 / dof`` divided by ``median(chi^2_dof / dof)``,
+    capturing elevated background noise inside active regulatory regions
+    without being inflated by noisy low-complexity motif templates.
+    """
+    if dof <= 0.0:
+        raise ValueError(f"dof must be positive; got {dof}")
+    if not (0.0 < quantile < 100.0):
+        raise ValueError(f"quantile must be in (0, 100); got {quantile}")
+
+    per_pos_sq: list[float] = []
+    for w in bg_windows:
+        arr = np.asarray(w, dtype=np.float64)
+        if arr.ndim == 1:
+            per_pos_sq.append(float((arr**2).sum()) / dof)
+        elif arr.ndim == 2:
+            col_sq = (arr**2).sum(axis=0) / dof
+            per_pos_sq.extend(col_sq.tolist())
+        else:
+            raise ValueError(f"Background window must be 1-D or 2-D; got shape {arr.shape}")
+
+    scale = 0.0
+    if per_pos_sq:
+        vals = np.asarray(per_pos_sq, dtype=np.float64)
+        nz = vals[vals > 0.0]
+        if nz.size > 0:
+            chi2_ratio = _CHI2_MEDIAN_PER_DOF.get(int(round(dof)), 1.0 - 2.0 / (9.0 * dof))
+            scale = float(np.percentile(nz, quantile)) / chi2_ratio
+
+    base = fit_student_t_scale(
+        bg_windows, sigma2_seqlets, dof=dof, floor_frac=floor_frac
+    )
+    return max(scale, base)
+
+
 def sample_projected_bg_windows(
     attr_maps: list[AttributionMap],
     max_windows: int = 20_000,

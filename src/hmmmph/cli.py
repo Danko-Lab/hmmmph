@@ -24,6 +24,7 @@ from hmmmph.params import (
     HMMParams,
     apply_sigma2_floor,
     estimate_bg_freqs,
+    fit_active_bg_scale,
     fit_alpha_priors,
     fit_sigma2,
     fit_sigma2_bg,
@@ -288,11 +289,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ann.add_argument(
         "--seq-weight",
         type=float,
-        default=1.0,
+        default=0.25,
         metavar="W",
         help=(
             "Weight applied to both motif and background sequence log-probabilities. "
-            "Default 1.0; set to 0.0 for attribution-only scoring."
+            "Default 0.25 prevents long low-complexity motifs from firing on sequence "
+            "alone; set to 0.0 for attribution-only scoring or 1.0 for full PWM weight."
         ),
     )
     ann.add_argument(
@@ -380,12 +382,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ann.add_argument(
         "--emission-model",
         choices=VALID_EMISSION_MODELS,
-        default="student_t",
+        default="gaussian_bayes",
         help=(
-            "Emission likelihood model: 'student_t' (default: per-position "
-            "Student-t with Log-Normal prior on alpha > 0), 'gaussian_bayes' "
-            "(shared variance with truncated-normal alpha prior), or 'gaussian' "
-            "(legacy plug-in MLE)."
+            "Emission likelihood model: 'gaussian_bayes' (default: fast shared-variance "
+            "marginal likelihood with truncated-normal alpha prior), 'student_t' "
+            "(heavy-tailed per-position Student-t with Log-Normal prior on alpha > 0), "
+            "or 'gaussian' (legacy plug-in MLE)."
         ),
     )
     ann.add_argument(
@@ -402,10 +404,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ann.add_argument(
         "--background-model",
         choices=VALID_BACKGROUND_MODELS,
-        default="single",
+        default="two_state",
         help=(
-            "Background HMM structure: 'single' (one background state) or "
-            "'two_state' (quiet flank background + sticky active-peak background)."
+            "Background HMM structure: 'two_state' (default: quiet flank background + "
+            "sticky active-peak background) or 'single' (one background state)."
         ),
     )
     ann.add_argument(
@@ -425,10 +427,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ann.add_argument(
         "--prior-mode",
         choices=("uniform", "seqlet"),
-        default="uniform",
+        default="seqlet",
         help=(
-            "Motif transition prior weighting: 'uniform' (equal per motif) or "
-            "'seqlet' (weighted by smoothed TFModisco seqlet counts)."
+            "Motif transition prior weighting: 'seqlet' (default: weighted by "
+            "smoothed TFModisco seqlet counts) or 'uniform' (equal per motif)."
         ),
     )
     ann.add_argument(
@@ -444,6 +446,17 @@ def _build_parser() -> argparse.ArgumentParser:
         default=150.0,
         metavar="BP",
         help="Expected active-peak run length for --background-model two_state.",
+    )
+    ann.add_argument(
+        "--active-bg-quantile",
+        type=float,
+        default=80.0,
+        metavar="Q",
+        help=(
+            "Empirical background quantile in (0, 100) used to calibrate active-region "
+            "noise scale for gaussian_bayes and two_state background (default: 80.0; "
+            "higher values call fewer, stronger hits)."
+        ),
     )
     ann.add_argument(
         "--informative-ic-threshold",
@@ -627,18 +640,42 @@ def _run_annotate(args: argparse.Namespace) -> None:
             if args.background_model == "two_state":
                 quiet_hyp = fit_student_t_scale(bg_windows, dof=3.0)
                 quiet_proj = fit_student_t_scale(bg_proj_windows, dof=1.0)
-                sigma2_bg = max(sigma2_bg, float(np.median(sigma2_dof3)))
-                sigma2_bg_proj = max(sigma2_bg_proj, float(np.median(sigma2_raw)))
+                sigma2_bg = fit_active_bg_scale(
+                    bg_windows,
+                    sigma2_dof3,
+                    dof=3.0,
+                    quantile=args.active_bg_quantile,
+                    floor_frac=0.05,
+                )
+                sigma2_bg_proj = fit_active_bg_scale(
+                    bg_proj_windows,
+                    sigma2_raw,
+                    dof=1.0,
+                    quantile=args.active_bg_quantile,
+                    floor_frac=0.05,
+                )
                 sigma2_bg_quiet = max(min(quiet_hyp, sigma2_bg), 1e-12)
                 sigma2_bg_quiet_proj = max(min(quiet_proj, sigma2_bg_proj), 1e-12)
         else:  # gaussian_bayes
-            sigma2_bg = max(sigma2_bg_raw * (4.0 / 3.0), float(np.median(sigma2_dof3)))
-            proj_bg_raw = fit_student_t_scale(bg_proj_windows, dof=1.0)
-            sigma2_bg_proj = max(proj_bg_raw, float(np.median(sigma2_raw)))
+            sigma2_bg = fit_active_bg_scale(
+                bg_windows,
+                sigma2_dof3,
+                dof=3.0,
+                quantile=args.active_bg_quantile,
+                floor_frac=0.05,
+            )
+            sigma2_bg_proj = fit_active_bg_scale(
+                bg_proj_windows,
+                sigma2_raw,
+                dof=1.0,
+                quantile=args.active_bg_quantile,
+                floor_frac=0.05,
+            )
             if args.background_model == "two_state":
                 quiet_hyp = fit_student_t_scale(bg_windows, dof=3.0)
+                quiet_proj = fit_student_t_scale(bg_proj_windows, dof=1.0)
                 sigma2_bg_quiet = max(min(quiet_hyp, sigma2_bg), 1e-12)
-                sigma2_bg_quiet_proj = max(min(proj_bg_raw, sigma2_bg_proj), 1e-12)
+                sigma2_bg_quiet_proj = max(min(quiet_proj, sigma2_bg_proj), 1e-12)
 
         sigma2 = np.full(len(decode_motifs), sigma2_bg, dtype=np.float64)
 

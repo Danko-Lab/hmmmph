@@ -19,6 +19,7 @@ from hmmmph.emission import (
     score_matrix,
 )
 from hmmmph.params import (
+    fit_active_bg_scale,
     fit_alpha_priors,
     fit_student_t_scale,
     make_trans_motif,
@@ -424,6 +425,19 @@ class TestPhase2ParamHelpers:
         scale = fit_student_t_scale(bg, dof=3.0)
         # Should be close to true noise ~0.01, NOT blown up to ~5.0 by outliers
         assert 0.005 < scale < 0.05
+
+    def test_fit_active_bg_scale_tracks_upper_quantile_without_motif_blowup(self):
+        rng = np.random.default_rng(9)
+        # 80% quiet flanks (sigma=0.05) + 20% active regulatory noise (sigma=0.15)
+        bg = [rng.standard_normal(4) * 0.05 for _ in range(800)]
+        bg += [rng.standard_normal(4) * 0.15 for _ in range(200)]
+        bg = [w - w.mean() for w in bg]
+        quiet = fit_student_t_scale(bg, dof=3.0)
+        # Even if noisy 50-bp motif residuals have huge median=1.0, active scale stays empirical
+        noisy_motif_s2 = np.array([1.0, 1.5, 2.0])
+        active = fit_active_bg_scale(bg, noisy_motif_s2, dof=3.0, quantile=90.0, floor_frac=0.05)
+        assert active > quiet * 2.0
+        assert active < 0.25  # never blown up to median(noisy_motif_s2) = 1.5
 
     def test_sample_projected_bg_windows_returns_1d_scalars(self):
         am = AttributionMap(sequence="ACGTACGT", attributions=np.arange(32.0).reshape(4, 8))
