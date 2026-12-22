@@ -5,14 +5,16 @@ attribution maps from npz files, and write annotations to TSV.
 
 from __future__ import annotations
 
+import csv
 import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Iterable
 
 import h5py
 import numpy as np
 
-from hmmmph.types import INDEX_BASE, Annotation, AttributionMap, Motif
+from hmmmph.types import INDEX_BASE, Annotation, AttributionMap, Motif, SeqletInterval
 
 
 def _load_npz_array(path: str | Path, label: str) -> np.ndarray:
@@ -500,3 +502,164 @@ def write_annotations(
                     f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
                     f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}\n"
                 )
+
+
+def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
+    """Load an hmmmph annotations TSV (7-column or legacy 6-column) grouped by sequence_id."""
+    by_seq: dict[str, list[Annotation]] = defaultdict(list)
+    with Path(path).open(newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            seq_id = row.get("sequence_id")
+            motif_name = row.get("motif_name")
+            if not seq_id or not motif_name:
+                continue
+            by_seq[seq_id].append(
+                Annotation(
+                    motif_name=motif_name,
+                    start=int(row["start"]),
+                    end=int(row["end"]),
+                    alpha=float(row["alpha"]),
+                    log_score=float(row.get("log_score", 0.0)),
+                    strand=row.get("strand", "+") or "+",
+                )
+            )
+    return dict(by_seq)
+
+
+def normalize_finemo_motif_name(name: str) -> str:
+    """Normalize Fi-NeMo motif names (e.g. ``pos_patterns.pattern_0`` → ``pos_pattern_0``)."""
+    return name.replace("_patterns.", "_").replace("patterns.", "_")
+
+
+def load_finemo_hits(
+    path: str | Path,
+    *,
+    seq_id_col: str | None = None,
+) -> dict[str, list[Annotation]]:
+    """Load a Fi-NeMo ``hits.tsv`` file into ``dict[sequence_id, list[Annotation]]``.
+
+    Supports standard Fi-NeMo column conventions:
+    - sequence ID: ``peak_id``, ``example_idx``, ``seq_idx``, or ``sequence_id``
+      (or explicit *seq_id_col*)
+    - coordinates: ``start_untrimmed``/``end_untrimmed`` or ``start``/``end``
+      (prefers ``start``/``end``)
+    - motif name: ``motif_name`` (normalized via :func:`normalize_finemo_motif_name`)
+    - strand: ``strand`` (defaults to ``"+"``)
+    - amplitude/score: ``hit_coefficient`` (fallback ``hit_importance`` / ``alpha``)
+    """
+    by_seq: dict[str, list[Annotation]] = defaultdict(list)
+    with Path(path).open(newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        fieldnames = reader.fieldnames or []
+        id_candidates = (
+            [seq_id_col]
+            if seq_id_col is not None
+            else ["peak_id", "example_idx", "seq_idx", "sequence_id"]
+        )
+        id_col = next((c for c in id_candidates if c in fieldnames), None)
+        if id_col is None:
+            raise ValueError(
+                f"Could not find sequence ID column in Fi-NeMo hits file '{path}'; "
+                f"available columns: {fieldnames}"
+            )
+        start_col = "start" if "start" in fieldnames else "start_untrimmed"
+        end_col = "end" if "end" in fieldnames else "end_untrimmed"
+        alpha_col = next(
+            (c for c in ("hit_coefficient", "hit_importance", "alpha") if c in fieldnames),
+            None,
+        )
+        score_col = next(
+            (c for c in ("hit_correlation", "log_score", "hit_importance") if c in fieldnames),
+            None,
+        )
+
+        for row in reader:
+            seq_id = str(row[id_col])
+            motif_name = normalize_finemo_motif_name(row["motif_name"])
+            start = int(row[start_col])
+            end = int(row[end_col])
+            if end <= start:
+                continue
+            strand = row.get("strand", "+") or "+"
+            if strand not in ("+", "-"):
+                strand = "+"
+            alpha = float(row[alpha_col]) if alpha_col is not None and row[alpha_col] else 1.0
+            score = float(row[score_col]) if score_col is not None and row[score_col] else 0.0
+            by_seq[seq_id].append(
+                Annotation(
+                    motif_name=motif_name,
+                    start=start,
+                    end=end,
+                    alpha=alpha,
+                    log_score=score,
+                    strand=strand,
+                )
+            )
+    return dict(by_seq)
+
+
+def load_seqlet_intervals(
+    h5_path: str | Path,
+    pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+    trim_spans: dict[str, tuple[int, int]] | None = None,
+    allowed_seq_ids: set[str] | None = None,
+) -> list[SeqletInterval]:
+    """Load TFModisco seqlet genomic/sequence intervals from an H5 file.
+
+    When *trim_spans* is provided (mapping ``motif_name -> (trim_start, trim_end)``
+    within the untrimmed pattern), each seqlet's coordinates are cropped to the
+    exact trimmed core span, accounting for ``is_revcomp`` orientation.
+    """
+    intervals: list[SeqletInterval] = []
+    with h5py.File(h5_path, "r") as f:
+        for group_name in pattern_groups:
+            if group_name not in f:
+                continue
+            prefix = "pos" if "pos" in group_name else "neg"
+            for pattern_key in _sorted_pattern_keys(f[group_name]):
+                name = f"{prefix}_{pattern_key}"
+                p = f[group_name][pattern_key]
+                seqlets = p.get("seqlets")
+                if seqlets is None:
+                    continue
+                if not all(k in seqlets for k in ("example_idx", "start", "end")):
+                    continue
+
+                ex_ids = np.asarray(seqlets["example_idx"])
+                starts = np.asarray(seqlets["start"], dtype=np.int64)
+                ends = np.asarray(seqlets["end"], dtype=np.int64)
+                if "is_revcomp" in seqlets:
+                    revcomps = np.asarray(seqlets["is_revcomp"], dtype=bool)
+                else:
+                    revcomps = np.zeros(ex_ids.shape[0], dtype=bool)
+
+                span = trim_spans.get(name) if trim_spans is not None else None
+                for ex, s, e, rc in zip(ex_ids, starts, ends, revcomps):
+                    seq_id = str(int(ex))
+                    if allowed_seq_ids is not None and seq_id not in allowed_seq_ids:
+                        continue
+                    s_i = int(s)
+                    e_i = int(e)
+                    if span is not None:
+                        ts, te = span
+                        if bool(rc):
+                            core_s = e_i - te
+                            core_e = e_i - ts
+                        else:
+                            core_s = s_i + ts
+                            core_e = s_i + te
+                    else:
+                        core_s, core_e = s_i, e_i
+                    if core_e <= core_s:
+                        continue
+                    intervals.append(
+                        SeqletInterval(
+                            sequence_id=seq_id,
+                            motif_name=name,
+                            start=core_s,
+                            end=core_e,
+                            strand="-" if bool(rc) else "+",
+                        )
+                    )
+    return intervals

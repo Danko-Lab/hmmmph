@@ -9,7 +9,7 @@ from pathlib import Path
 
 from hmmmph.calibration import cwm_support_span
 from hmmmph.emission import information_content
-from hmmmph.io import load_motifs, load_seqlet_counts
+from hmmmph.io import load_motifs, load_seqlet_counts, normalize_finemo_motif_name
 
 
 def _load_motif_report(path: Path | None) -> dict[str, dict[str, str]]:
@@ -17,7 +17,7 @@ def _load_motif_report(path: Path | None) -> dict[str, dict[str, str]]:
         return {}
     with path.open() as fh:
         return {
-            row["motif_name"].replace("patterns.", "_"): row
+            normalize_finemo_motif_name(row["motif_name"]): row
             for row in csv.DictReader(fh, delimiter="\t")
         }
 

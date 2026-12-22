@@ -147,6 +147,21 @@ motif audits, and decode-throughput benchmarking are implemented. See
 `notes/implementation_plan.md` for current architecture and
 `notes/calibration_handoff.md` for the active real-data calibration plan.
 
+## Benchmarking vs. Fi-NeMo
+
+Use `scripts/benchmark_vs_finemo.py` to compare HMMMPH models (`student_t`, `gaussian_bayes`, `gaussian`; `hybrid`/`projected`/`hypothetical`; `single`/`two_state` background) side-by-side against TF-MoDISco seqlets and Fi-NeMo `hits.tsv` on seqlet recall, strand recall, attribution reconstruction $R^2$, called-hit CWM similarity, short-motif metrics, overlap/fragmentation, and zero/shuffled null FPR:
+
+```bash
+uv run python scripts/benchmark_vs_finemo.py \
+  --motifs motifs.h5 --attr attr.npz --ohe ohe.npz \
+  --output-dir bench_out \
+  --finemo-hits finemo/hits.tsv \
+  --models student_t:hybrid:single student_t:projected:single \
+           student_t:hypothetical:single student_t:hybrid:two_state \
+           gaussian_bayes:hybrid:two_state gaussian:hypothetical:single \
+  --run-null-fpr
+```
+
 ## Development
 
 ```bash
