@@ -24,7 +24,7 @@ import numpy as np
 from tqdm import tqdm
 
 from hmmmph.calibration import make_sigma2_calibration_inputs
-from hmmmph.emission import information_content
+from hmmmph.emission import VALID_ATTR_MODES, VALID_EMISSION_MODELS, information_content
 from hmmmph.io import (
     load_attribution_maps,
     load_motifs,
@@ -37,23 +37,44 @@ from hmmmph.params import (
     HMMParams,
     apply_sigma2_floor,
     estimate_bg_freqs,
+    fit_alpha_priors,
     fit_sigma2,
     fit_sigma2_bg,
+    fit_student_t_scale,
     make_trans_motif,
     sample_bg_windows,
+    sample_projected_bg_windows,
 )
 from hmmmph.types import Annotation, AttributionMap, Motif, expand_revcomp_motifs
-from hmmmph.viterbi import ViterbiDecoder
+from hmmmph.viterbi import VALID_BACKGROUND_MODELS, ViterbiDecoder
 
 T = TypeVar("T")
 
+
+@dataclass(frozen=True)
+class _SweepDecodeConfig:
+    sigma2: np.ndarray
+    sigma2_bg: float
+    bg_freqs: np.ndarray
+    filter_negative_alpha: bool
+    seq_weight: float
+    pwm_pseudocount: float
+    emission_model: str
+    attr_mode: str
+    background_model: str
+    alpha_mu: np.ndarray | None
+    alpha_sigma: np.ndarray | None
+    student_t_df: float
+    hybrid_proj_weight: float
+    sigma2_bg_proj: float | None
+    sigma2_bg_quiet: float | None
+    sigma2_bg_quiet_proj: float | None
+    expected_quiet_len: float
+    expected_active_len: float
+
+
 _WORKER_DECODER: ViterbiDecoder | None = None
-_WORKER_SIGMA2: np.ndarray | None = None
-_WORKER_SIGMA2_BG: float | None = None
-_WORKER_BG_FREQS: np.ndarray | None = None
-_WORKER_FILTER_NEGATIVE_ALPHA = True
-_WORKER_SEQ_WEIGHT = 1.0
-_WORKER_PWM_PSEUDOCOUNT = 1.0
+_WORKER_CONFIG: _SweepDecodeConfig | None = None
 
 
 def _sample_bg_windows(
@@ -88,60 +109,59 @@ def _chunks(items: Iterable[T], chunk_size: int) -> list[list[T]]:
 def _init_decode_worker(
     motifs: list[Motif],
     trans_motif: np.ndarray,
-    sigma2: np.ndarray,
-    sigma2_bg: float,
-    bg_freqs: np.ndarray,
-    filter_negative_alpha: bool,
-    seq_weight: float,
-    pwm_pseudocount: float,
+    config: _SweepDecodeConfig,
 ) -> None:
     """Initialize decode state once per worker process."""
     global _WORKER_DECODER
-    global _WORKER_SIGMA2
-    global _WORKER_SIGMA2_BG
-    global _WORKER_BG_FREQS
-    global _WORKER_FILTER_NEGATIVE_ALPHA
-    global _WORKER_SEQ_WEIGHT
-    global _WORKER_PWM_PSEUDOCOUNT
+    global _WORKER_CONFIG
 
     _WORKER_DECODER = ViterbiDecoder(
         motifs,
         trans_motif,
-        bg_freqs=bg_freqs,
-        pwm_pseudocount=pwm_pseudocount,
+        bg_freqs=config.bg_freqs,
+        pwm_pseudocount=config.pwm_pseudocount,
+        background_model=config.background_model,
+        expected_quiet_len=config.expected_quiet_len,
+        expected_active_len=config.expected_active_len,
     )
-    _WORKER_SIGMA2 = sigma2
-    _WORKER_SIGMA2_BG = sigma2_bg
-    _WORKER_BG_FREQS = bg_freqs
-    _WORKER_FILTER_NEGATIVE_ALPHA = filter_negative_alpha
-    _WORKER_SEQ_WEIGHT = seq_weight
-    _WORKER_PWM_PSEUDOCOUNT = pwm_pseudocount
+    _WORKER_CONFIG = config
+
+
+def _annotate_one(
+    decoder: ViterbiDecoder,
+    am: AttributionMap,
+    config: _SweepDecodeConfig,
+) -> list[Annotation]:
+    return decoder.annotate(
+        am,
+        sigma2=config.sigma2,
+        sigma2_bg=config.sigma2_bg,
+        bg_freqs=config.bg_freqs,
+        filter_negative_alpha=config.filter_negative_alpha,
+        min_alpha=0.0,
+        seq_weight=config.seq_weight,
+        pwm_pseudocount=config.pwm_pseudocount,
+        emission_model=config.emission_model,
+        attr_mode=config.attr_mode,
+        alpha_mu=config.alpha_mu,
+        alpha_sigma=config.alpha_sigma,
+        student_t_df=config.student_t_df,
+        hybrid_proj_weight=config.hybrid_proj_weight,
+        sigma2_bg_proj=config.sigma2_bg_proj,
+        sigma2_bg_quiet=config.sigma2_bg_quiet,
+        sigma2_bg_quiet_proj=config.sigma2_bg_quiet_proj,
+    )
 
 
 def _decode_chunk(
     chunk: list[tuple[str, AttributionMap]],
 ) -> tuple[list[tuple[str, list[Annotation]]], float]:
     """Decode one chunk and return chunk elapsed seconds."""
-    if _WORKER_DECODER is None or _WORKER_SIGMA2 is None or _WORKER_SIGMA2_BG is None:
+    if _WORKER_DECODER is None or _WORKER_CONFIG is None:
         raise RuntimeError("decode worker was not initialized")
 
     start = time.perf_counter()
-    results = [
-        (
-            seq_id,
-            _WORKER_DECODER.annotate(
-                am,
-                sigma2=_WORKER_SIGMA2,
-                sigma2_bg=_WORKER_SIGMA2_BG,
-                bg_freqs=_WORKER_BG_FREQS,
-                filter_negative_alpha=_WORKER_FILTER_NEGATIVE_ALPHA,
-                min_alpha=0.0,
-                seq_weight=_WORKER_SEQ_WEIGHT,
-                pwm_pseudocount=_WORKER_PWM_PSEUDOCOUNT,
-            ),
-        )
-        for seq_id, am in chunk
-    ]
+    results = [(seq_id, _annotate_one(_WORKER_DECODER, am, _WORKER_CONFIG)) for seq_id, am in chunk]
     elapsed = time.perf_counter() - start
     return results, elapsed
 
@@ -149,31 +169,11 @@ def _decode_chunk(
 def _decode_chunk_with_decoder(
     chunk: list[tuple[str, AttributionMap]],
     decoder: ViterbiDecoder,
-    sigma2: np.ndarray,
-    sigma2_bg: float,
-    bg_freqs: np.ndarray,
-    filter_negative_alpha: bool,
-    seq_weight: float,
-    pwm_pseudocount: float,
+    config: _SweepDecodeConfig,
 ) -> tuple[list[tuple[str, list[Annotation]]], float]:
     """Decode a chunk in the current process."""
     start = time.perf_counter()
-    results = [
-        (
-            seq_id,
-            decoder.annotate(
-                am,
-                sigma2=sigma2,
-                sigma2_bg=sigma2_bg,
-                bg_freqs=bg_freqs,
-                filter_negative_alpha=filter_negative_alpha,
-                min_alpha=0.0,
-                seq_weight=seq_weight,
-                pwm_pseudocount=pwm_pseudocount,
-            ),
-        )
-        for seq_id, am in chunk
-    ]
+    results = [(seq_id, _annotate_one(decoder, am, config)) for seq_id, am in chunk]
     elapsed = time.perf_counter() - start
     return results, elapsed
 
@@ -276,16 +276,11 @@ def _decode_sweep_run(
     attr_maps: list[AttributionMap],
     sequence_ids: list[str],
     motifs: list[Motif],
-    sigma2: np.ndarray,
-    sigma2_bg: float,
-    bg_freqs: np.ndarray,
     trans_motif: np.ndarray,
+    config: _SweepDecodeConfig,
     alpha_sweep: list[float],
     workers: int,
     chunk_size: int,
-    keep_negative_alpha: bool,
-    seq_weight: float,
-    pwm_pseudocount: float,
     output_dir: Path,
     write_annotations_for: set[int],
     progress: bool,
@@ -299,27 +294,20 @@ def _decode_sweep_run(
     decode_cpu_seconds = 0.0
     n_sequences = 0
 
-    filter_negative_alpha = not keep_negative_alpha
     decoder = ViterbiDecoder(
         motifs,
         trans_motif,
-        bg_freqs=bg_freqs,
-        pwm_pseudocount=pwm_pseudocount,
+        bg_freqs=config.bg_freqs,
+        pwm_pseudocount=config.pwm_pseudocount,
+        background_model=config.background_model,
+        expected_quiet_len=config.expected_quiet_len,
+        expected_active_len=config.expected_active_len,
     )
     pool = (
         ProcessPoolExecutor(
             max_workers=workers,
             initializer=_init_decode_worker,
-            initargs=(
-                motifs,
-                trans_motif,
-                sigma2,
-                sigma2_bg,
-                bg_freqs,
-                filter_negative_alpha,
-                seq_weight,
-                pwm_pseudocount,
-            ),
+            initargs=(motifs, trans_motif, config),
         )
         if workers > 1
         else None
@@ -329,16 +317,7 @@ def _decode_sweep_run(
         iterator = pool.map(_decode_chunk, task_chunks, chunksize=1)
     else:
         iterator = (
-            _decode_chunk_with_decoder(
-                chunk,
-                decoder,
-                sigma2,
-                sigma2_bg,
-                bg_freqs,
-                filter_negative_alpha,
-                seq_weight,
-                pwm_pseudocount,
-            )
+            _decode_chunk_with_decoder(chunk, decoder, config)
             for chunk in _chunks(seq_tasks, chunk_size)
         )
 
@@ -442,6 +421,38 @@ def main() -> None:
         default=1.0,
         help="Dirichlet pseudocount added to motif PWMs.",
     )
+    parser.add_argument(
+        "--emission-model-sweep",
+        nargs="+",
+        choices=VALID_EMISSION_MODELS,
+        default=["student_t"],
+        help="Emission model(s) to sweep.",
+    )
+    parser.add_argument(
+        "--attr-mode-sweep",
+        nargs="+",
+        choices=VALID_ATTR_MODES,
+        default=["hybrid"],
+        help="Attribution mode(s) to sweep.",
+    )
+    parser.add_argument(
+        "--background-model-sweep",
+        nargs="+",
+        choices=VALID_BACKGROUND_MODELS,
+        default=["single"],
+        help="Background HMM model(s) to sweep.",
+    )
+    parser.add_argument(
+        "--prior-mode-sweep",
+        nargs="+",
+        choices=("uniform", "seqlet"),
+        default=["uniform"],
+        help="Transition prior mode(s) to sweep.",
+    )
+    parser.add_argument("--student-t-df", type=float, default=4.0)
+    parser.add_argument("--hybrid-proj-weight", type=float, default=0.5)
+    parser.add_argument("--expected-quiet-len", type=float, default=200.0)
+    parser.add_argument("--expected-active-len", type=float, default=150.0)
     parser.add_argument(
         "--seq-weight-sweep",
         nargs="+",
@@ -548,6 +559,9 @@ def main() -> None:
     print("Sampling background windows...", flush=True)
     bg_start = time.perf_counter()
     bg_windows = _sample_bg_windows(attr_maps, max_windows=args.max_bg_windows, seed=args.seed)
+    bg_proj_windows = sample_projected_bg_windows(
+        attr_maps, max_windows=args.max_bg_windows, seed=args.seed
+    )
     sigma2_bg_raw = fit_sigma2_bg(bg_windows)
     bg_freqs = (
         np.full(4, 0.25, dtype=np.float64)
@@ -660,9 +674,11 @@ def main() -> None:
                         continue
 
                     motifs_orig_kept = [m for m, keep in zip(motifs_all, keep_mask) if keep]
+                    calib_motifs_kept = [m for m, keep in zip(calib_motifs, keep_mask) if keep]
                     decode_motifs_fwd = [
                         m for m, keep in zip(decode_motifs_all, keep_mask) if keep
                     ]
+                    sigma2_raw_kept = sigma2_raw[keep_mask]
                     sigma2_fwd = sigma2_floored[keep_mask]
                     mean_ic = mean_ic_all[keep_mask]
                     informative_cols = informative_cols_all[keep_mask]
@@ -689,36 +705,121 @@ def main() -> None:
                     )
                     n_decode_fallback = len(decode_motifs_fwd) - n_decode_contrib
 
-                    if args.revcomp:
-                        decode_motifs = expand_revcomp_motifs(decode_motifs_fwd)
-                        sigma2 = np.repeat(sigma2_fwd, 2)
-                    else:
-                        decode_motifs = decode_motifs_fwd
-                        sigma2 = sigma2_fwd
+                    model_grid = itertools.product(
+                        args.emission_model_sweep,
+                        args.attr_mode_sweep,
+                        args.background_model_sweep,
+                        args.prior_mode_sweep,
+                        expected_gap_sweep,
+                        seq_weight_sweep,
+                    )
+                    for (
+                        emission_model,
+                        attr_mode,
+                        bg_model,
+                        prior_mode,
+                        expected_gap,
+                        seq_weight,
+                    ) in model_grid:
+                        alpha_mu = None
+                        alpha_sigma = None
+                        s2_bg_proj = None
+                        s2_bg_quiet = None
+                        s2_bg_quiet_proj = None
 
-                    for expected_gap, seq_weight in itertools.product(
-                        expected_gap_sweep, seq_weight_sweep
-                    ):
+                        if emission_model == "gaussian":
+                            run_sigma2_fwd = sigma2_fwd
+                            run_sigma2_bg = sigma2_bg
+                            if bg_model == "two_state":
+                                s2_bg_quiet = max(min(sigma2_bg_raw, run_sigma2_bg), 1e-12)
+                        else:
+                            p_mode = "log_normal" if emission_model == "student_t" else "normal"
+                            alpha_mu, alpha_sigma = fit_alpha_priors(
+                                calib_motifs_kept, calib_windows, mode=p_mode
+                            )
+                            s2_dof3 = sigma2_raw_kept * (4.0 / 3.0)
+                            if emission_model == "student_t":
+                                run_sigma2_bg = fit_student_t_scale(
+                                    bg_windows, s2_dof3, dof=3.0, floor_frac=0.05
+                                )
+                                s2_bg_proj = fit_student_t_scale(
+                                    bg_proj_windows, sigma2_raw_kept, dof=1.0, floor_frac=0.05
+                                )
+                                if bg_model == "two_state":
+                                    qh = fit_student_t_scale(bg_windows, dof=3.0)
+                                    qp = fit_student_t_scale(bg_proj_windows, dof=1.0)
+                                    run_sigma2_bg = max(run_sigma2_bg, float(np.median(s2_dof3)))
+                                    s2_bg_proj = max(
+                                        s2_bg_proj, float(np.median(sigma2_raw_kept))
+                                    )
+                                    s2_bg_quiet = max(min(qh, run_sigma2_bg), 1e-12)
+                                    s2_bg_quiet_proj = max(min(qp, s2_bg_proj), 1e-12)
+                            else:
+                                run_sigma2_bg = max(
+                                    sigma2_bg_raw * (4.0 / 3.0), float(np.median(s2_dof3))
+                                )
+                                qp = fit_student_t_scale(bg_proj_windows, dof=1.0)
+                                s2_bg_proj = max(qp, float(np.median(sigma2_raw_kept)))
+                                if bg_model == "two_state":
+                                    qh = fit_student_t_scale(bg_windows, dof=3.0)
+                                    s2_bg_quiet = max(min(qh, run_sigma2_bg), 1e-12)
+                                    s2_bg_quiet_proj = max(min(qp, s2_bg_proj), 1e-12)
+                            run_sigma2_fwd = np.full(
+                                len(decode_motifs_fwd), run_sigma2_bg, dtype=np.float64
+                            )
+
+                        if args.revcomp:
+                            decode_motifs = expand_revcomp_motifs(decode_motifs_fwd)
+                            sigma2 = np.repeat(run_sigma2_fwd, 2)
+                            if alpha_mu is not None and alpha_sigma is not None:
+                                alpha_mu = np.repeat(alpha_mu, 2)
+                                alpha_sigma = np.repeat(alpha_sigma, 2)
+                        else:
+                            decode_motifs = decode_motifs_fwd
+                            sigma2 = run_sigma2_fwd
+
                         run_id += 1
                         print(
-                            f"Run {run_id}: K={len(decode_motifs)} expected_gap={expected_gap:g} "
-                            f"seq_weight={seq_weight:g} revcomp={args.revcomp} "
-                            f"sigma2_trim={effective_trim:g} "
-                            f"decode_trim={decode_trim_threshold:g} "
-                            f"decode_G={len(np.unique(decode_lengths))} "
-                            f"floor={floor_frac:g} "
-                            f"min_snr={min_snr:g} min_mean_ic={min_mean_ic:g} "
-                            f"min_informative_cols={min_informative_cols}",
+                            f"Run {run_id}: model={emission_model} attr={attr_mode} "
+                            f"bg={bg_model} prior={prior_mode} K={len(decode_motifs)} "
+                            f"expected_gap={expected_gap:g} seq_weight={seq_weight:g} "
+                            f"revcomp={args.revcomp} sigma2_trim={effective_trim:g} "
+                            f"decode_trim={decode_trim_threshold:g}",
                             flush=True,
                         )
 
-                        trans_motif = make_trans_motif(decode_motifs, expected_gap=expected_gap)
+                        trans_motif = make_trans_motif(
+                            decode_motifs,
+                            expected_gap=expected_gap,
+                            prior_mode=prior_mode,
+                        )
                         params = HMMParams(
                             sigma2=sigma2,
-                            sigma2_bg=sigma2_bg,
+                            sigma2_bg=run_sigma2_bg,
                             trans_motif=trans_motif,
                         )
                         params.validate(K=len(decode_motifs))
+
+                        sweep_config = _SweepDecodeConfig(
+                            sigma2=sigma2,
+                            sigma2_bg=run_sigma2_bg,
+                            bg_freqs=bg_freqs,
+                            filter_negative_alpha=not args.keep_negative_alpha,
+                            seq_weight=seq_weight,
+                            pwm_pseudocount=args.pwm_pseudocount,
+                            emission_model=emission_model,
+                            attr_mode=attr_mode,
+                            background_model=bg_model,
+                            alpha_mu=alpha_mu,
+                            alpha_sigma=alpha_sigma,
+                            student_t_df=args.student_t_df,
+                            hybrid_proj_weight=args.hybrid_proj_weight,
+                            sigma2_bg_proj=s2_bg_proj,
+                            sigma2_bg_quiet=s2_bg_quiet,
+                            sigma2_bg_quiet_proj=s2_bg_quiet_proj,
+                            expected_quiet_len=args.expected_quiet_len,
+                            expected_active_len=args.expected_active_len,
+                        )
 
                         summaries, decode_wall_seconds, decode_cpu_seconds, n_sequences = (
                             _decode_sweep_run(
@@ -726,16 +827,11 @@ def main() -> None:
                                 attr_maps=attr_maps,
                                 sequence_ids=sequence_ids,
                                 motifs=decode_motifs,
-                                sigma2=sigma2,
-                                sigma2_bg=sigma2_bg,
-                                bg_freqs=bg_freqs,
                                 trans_motif=trans_motif,
+                                config=sweep_config,
                                 alpha_sweep=alpha_sweep,
                                 workers=args.workers,
                                 chunk_size=args.chunk_size,
-                                keep_negative_alpha=args.keep_negative_alpha,
-                                seq_weight=seq_weight,
-                                pwm_pseudocount=args.pwm_pseudocount,
                                 output_dir=output_dir,
                                 write_annotations_for=write_annotations_for,
                                 progress=args.progress,
@@ -770,6 +866,10 @@ def main() -> None:
                                 "K": len(decode_motifs),
                                 "motifs_dropped": int((~keep_mask).sum()),
                                 "expected_gap": expected_gap,
+                                "emission_model": emission_model,
+                                "attr_mode": attr_mode,
+                                "background_model": bg_model,
+                                "prior_mode": prior_mode,
                                 "seq_weight": seq_weight,
                                 "revcomp": args.revcomp,
                                 "sum_pi": _format_float(float(trans_motif.sum())),
@@ -875,6 +975,10 @@ def main() -> None:
         "K",
         "motifs_dropped",
         "expected_gap",
+        "emission_model",
+        "attr_mode",
+        "background_model",
+        "prior_mode",
         "seq_weight",
         "revcomp",
         "sum_pi",

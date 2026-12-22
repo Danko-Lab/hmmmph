@@ -88,6 +88,11 @@ def load_motifs(
                 # Pattern arrays are (L, 4) — transpose to (4, L)
                 pwm = np.array(p["sequence"], dtype=np.float64).T
                 mhc = np.array(p["hypothetical_contribs"], dtype=np.float64).T
+                contrib: np.ndarray | None = None
+                if "contrib_scores" in p:
+                    c_arr = p["contrib_scores"]
+                    if c_arr.ndim == 2 and c_arr.shape == p["sequence"].shape:
+                        contrib = np.array(c_arr, dtype=np.float64).T
                 n_seqlets: int | None = None
                 seqlets_grp = p.get("seqlets")
                 if seqlets_grp is not None:
@@ -101,6 +106,7 @@ def load_motifs(
                         pwm=pwm,
                         mean_hyp_contrib=mhc,
                         n_seqlets=n_seqlets,
+                        contrib_scores=contrib,
                     )
                 )
     return motifs
@@ -186,6 +192,11 @@ def trim_motifs_by_contrib_scores(
 
         start, end = contribution_support_span(track, threshold)
         spans[motif.name] = (start, end)
+        cropped_contrib = (
+            motif.contrib_scores[:, start:end].copy()
+            if motif.contrib_scores is not None
+            else None
+        )
         trimmed.append(
             Motif(
                 name=motif.name,
@@ -193,6 +204,7 @@ def trim_motifs_by_contrib_scores(
                 mean_hyp_contrib=motif.mean_hyp_contrib[:, start:end].copy(),
                 strand=motif.strand,
                 n_seqlets=motif.n_seqlets,
+                contrib_scores=cropped_contrib,
             )
         )
 
@@ -389,6 +401,8 @@ def load_attribution_maps(
     attr_path: str | Path,
     ohe_path: str | Path,
     indices: np.ndarray | None = None,
+    *,
+    warn_projected: bool = True,
 ) -> list[AttributionMap]:
     """Load AttributionMap objects from npz files.
 
@@ -407,6 +421,9 @@ def load_attribution_maps(
     indices : np.ndarray or None
         Optional 1-D integer array selecting a subset of examples. If None,
         all examples are loaded.
+    warn_projected : bool
+        If True (default), warn on stderr when *attr_path* appears to be
+        OHE-masked projected contribution scores.
 
     Returns
     -------
@@ -434,12 +451,12 @@ def load_attribution_maps(
         attr_data = attr_data[indices]
         ohe_data = ohe_data[indices]
 
-    if is_projected_attribution_array(attr_data, ohe_data):
+    if warn_projected and is_projected_attribution_array(attr_data, ohe_data):
         print(
             f"Warning: attr file '{attr_path}' appears to contain OHE-masked "
-            "projected contribution scores (unobserved channels are >99% zero), "
-            "whereas motif templates use dense hypothetical_contribs. Pass dense "
-            "hypothetical attribution maps to match the current emission model.",
+            "projected contribution scores (unobserved channels are >99% zero). "
+            "Use --attr-mode projected (or supply dense hypothetical attributions "
+            "for hypothetical/hybrid modes).",
             file=sys.stderr,
         )
 

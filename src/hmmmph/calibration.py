@@ -58,6 +58,11 @@ def make_sigma2_calibration_inputs(
             span = (0, motif.length) if threshold <= 0.0 else cwm_support_span(motif, threshold)
         start, end = span
         resolved_spans[motif.name] = span
+        cropped_contrib = (
+            motif.contrib_scores[:, start:end].copy()
+            if motif.contrib_scores is not None
+            else None
+        )
         cropped_motifs.append(
             Motif(
                 name=motif.name,
@@ -65,6 +70,7 @@ def make_sigma2_calibration_inputs(
                 mean_hyp_contrib=motif.mean_hyp_contrib[:, start:end].copy(),
                 strand=motif.strand,
                 n_seqlets=motif.n_seqlets,
+                contrib_scores=cropped_contrib,
             )
         )
 

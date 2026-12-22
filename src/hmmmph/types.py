@@ -33,7 +33,12 @@ class Motif:
         (reverse complement).
     n_seqlets:
         Optional number of TFModisco seqlets supporting this motif. Used when
-        applying Dirichlet pseudocount smoothing to the PWM.
+        applying Dirichlet pseudocount smoothing to the PWM or seqlet-weighted
+        transition priors.
+    contrib_scores:
+        Optional mean actual (OHE-projected) contribution score matrix from
+        TFModisco, shape (4, L). Used by ``projected`` and ``hybrid``
+        attribution modes; falls back to ``pwm * mean_hyp_contrib`` when absent.
     """
 
     name: str
@@ -41,6 +46,7 @@ class Motif:
     mean_hyp_contrib: np.ndarray  # (4, L)
     strand: str = "+"
     n_seqlets: int | None = None
+    contrib_scores: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if self.pwm.ndim != 2 or self.pwm.shape[0] != 4:
@@ -48,6 +54,11 @@ class Motif:
         if self.mean_hyp_contrib.shape != self.pwm.shape:
             raise ValueError(
                 f"mean_hyp_contrib shape {self.mean_hyp_contrib.shape} "
+                f"must match pwm shape {self.pwm.shape}"
+            )
+        if self.contrib_scores is not None and self.contrib_scores.shape != self.pwm.shape:
+            raise ValueError(
+                f"contrib_scores shape {self.contrib_scores.shape} "
                 f"must match pwm shape {self.pwm.shape}"
             )
         if self.strand not in ("+", "-"):
@@ -64,6 +75,13 @@ class Motif:
         """Frobenius squared norm of the CWM template: ||mean_hyp_contrib||²_F."""
         return float((self.mean_hyp_contrib**2).sum())
 
+    @property
+    def cwm_contrib(self) -> np.ndarray:
+        """Projected contribution template (4, L): ``contrib_scores`` or fallback."""
+        if self.contrib_scores is not None:
+            return self.contrib_scores
+        return self.pwm * self.mean_hyp_contrib
+
     def reverse_complement(self) -> Motif:
         """Return the reverse-complement copy of this motif.
 
@@ -72,12 +90,16 @@ class Motif:
         columns.
         """
         flipped_strand = "-" if self.strand == "+" else "+"
+        rc_contrib = (
+            self.contrib_scores[::-1, ::-1].copy() if self.contrib_scores is not None else None
+        )
         return Motif(
             name=self.name,
             pwm=self.pwm[::-1, ::-1].copy(),
             mean_hyp_contrib=self.mean_hyp_contrib[::-1, ::-1].copy(),
             strand=flipped_strand,
             n_seqlets=self.n_seqlets,
+            contrib_scores=rc_contrib,
         )
 
 

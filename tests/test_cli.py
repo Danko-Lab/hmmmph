@@ -69,8 +69,8 @@ def _write_synthetic_h5(path: Path, motifs: list[Motif], n_seqlets: int = 10) ->
             pg = grp.create_group(f"pattern_{i}")
             pg.create_dataset("sequence", data=m.pwm.T)                     # (L, 4)
             pg.create_dataset("hypothetical_contribs", data=m.mean_hyp_contrib.T)  # (L, 4)
-            pg.create_dataset("contrib_scores", data=np.ones((L, 4)))
-            hyp = rng.standard_normal((n_seqlets, L, 4))
+            pg.create_dataset("contrib_scores", data=m.cwm_contrib.T)
+            hyp = m.mean_hyp_contrib.T[None, :, :] + rng.standard_normal((n_seqlets, L, 4)) * 0.25
             pg.create_dataset("seqlets/hypothetical_contribs", data=hyp)
 
 

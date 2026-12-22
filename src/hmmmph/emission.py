@@ -5,13 +5,18 @@ matrix precomputation for all motifs and background.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 
 from hmmmph.types import AttributionMap, Motif
 
-_LOG2PI = np.log(2.0 * np.pi)
+_LOG2PI = float(np.log(2.0 * np.pi))
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+
+VALID_EMISSION_MODELS = ("gaussian", "gaussian_bayes", "student_t")
+VALID_ATTR_MODES = ("hypothetical", "projected", "hybrid")
 
 try:
     import numba
@@ -46,8 +51,12 @@ class EmissionParams:
     unique_lengths: np.ndarray
     group_idx_by_motif: np.ndarray
     templates: np.ndarray
+    contrib_templates: np.ndarray
     log_pwms: np.ndarray
     f_sq_norms: np.ndarray
+    c_sq_norms: np.ndarray
+    col_hyp_sq: np.ndarray
+    col_proj_sq: np.ndarray
     bg_freqs: np.ndarray
     pwm_pseudocount: float
 
@@ -112,12 +121,17 @@ def make_emission_params(
     lengths = np.array([m.length for m in motifs], dtype=np.int64)
     unique_lengths, group_idx_by_motif = np.unique(lengths, return_inverse=True)
     templates = np.zeros((K, 4, max_len), dtype=np.float64)
+    contrib_templates = np.zeros((K, 4, max_len), dtype=np.float64)
     log_pwms = np.zeros((K, 4, max_len), dtype=np.float64)
     f_sq_norms = np.zeros(K, dtype=np.float64)
+    c_sq_norms = np.zeros(K, dtype=np.float64)
+    col_hyp_sq = np.zeros((K, max_len), dtype=np.float64)
+    col_proj_sq = np.zeros((K, max_len), dtype=np.float64)
 
     for m, motif in enumerate(motifs):
         L = motif.length
         templates[m, :, :L] = np.asarray(motif.mean_hyp_contrib, dtype=np.float64)
+        contrib_templates[m, :, :L] = np.asarray(motif.cwm_contrib, dtype=np.float64)
         pwm_smooth = smooth_pwm(
             motif.pwm,
             bg_freqs=bg,
@@ -125,15 +139,22 @@ def make_emission_params(
             pseudocount=pwm_pseudocount,
         )
         log_pwms[m, :, :L] = np.log(pwm_smooth)
-        f_sq_norms[m] = float((templates[m, :, :L] ** 2).sum())
+        col_hyp_sq[m, :L] = (templates[m, :, :L] ** 2).sum(axis=0)
+        col_proj_sq[m, :L] = (contrib_templates[m, :, :L] ** 2).sum(axis=0)
+        f_sq_norms[m] = float(col_hyp_sq[m, :L].sum())
+        c_sq_norms[m] = float(col_proj_sq[m, :L].sum())
 
     return EmissionParams(
         lengths=lengths,
         unique_lengths=unique_lengths.astype(np.int64, copy=False),
         group_idx_by_motif=group_idx_by_motif.astype(np.int64, copy=False),
         templates=templates,
+        contrib_templates=contrib_templates,
         log_pwms=log_pwms,
         f_sq_norms=f_sq_norms,
+        c_sq_norms=c_sq_norms,
+        col_hyp_sq=col_hyp_sq,
+        col_proj_sq=col_proj_sq,
         bg_freqs=bg,
         pwm_pseudocount=float(pwm_pseudocount),
     )
@@ -583,6 +604,411 @@ def motif_score_track(
     )
 
 
+def _resolve_attr_weights(attr_mode: str, hybrid_proj_weight: float) -> tuple[float, float]:
+    """Return ``(w_proj, w_hyp)`` channel weights for *attr_mode*."""
+    if attr_mode not in VALID_ATTR_MODES:
+        raise ValueError(f"attr_mode must be one of {VALID_ATTR_MODES}; got {attr_mode!r}")
+    if attr_mode == "hypothetical":
+        return 0.0, 1.0
+    if attr_mode == "projected":
+        return 1.0, 0.0
+    if not (0.0 < hybrid_proj_weight < 1.0):
+        raise ValueError(
+            f"hybrid_proj_weight must be strictly in (0, 1); got {hybrid_proj_weight}"
+        )
+    return float(hybrid_proj_weight), 1.0 - float(hybrid_proj_weight)
+
+
+def _log_norm_cdf_scalar(z: float) -> float:
+    """Numerically stable log standard-normal CDF ``log Phi(z)``."""
+    if z >= -6.0:
+        return math.log(0.5 * math.erfc(-z * _INV_SQRT2))
+    inv_z2 = 1.0 / (z * z)
+    series = 1.0 - inv_z2 * (1.0 - 3.0 * inv_z2 * (1.0 - 5.0 * inv_z2))
+    return -0.5 * z * z - 0.5 * _LOG2PI - math.log(-z) + math.log(series)
+
+
+_log_norm_cdf = _njit(_log_norm_cdf_scalar)
+
+
+def _student_t_const_scalar(nu: float, dof: float, s0_sq: float) -> float:
+    """Exact per-position multivariate Student-t log normalization constant."""
+    return (
+        math.lgamma(0.5 * (nu + dof))
+        - math.lgamma(0.5 * nu)
+        - 0.5 * dof * math.log(nu * math.pi * s0_sq)
+    )
+
+
+_student_t_const = _njit(_student_t_const_scalar)
+
+
+def _background_track_gaussian_bayes(
+    hyp_sq: np.ndarray,
+    obs_sq: np.ndarray,
+    base_indices: np.ndarray,
+    bg_log_freqs: np.ndarray,
+    sigma2_hyp: float,
+    sigma2_proj: float,
+    w_proj: float,
+    w_hyp: float,
+    seq_weight: float,
+) -> np.ndarray:
+    """Per-position background log-emission for ``gaussian_bayes`` (3-DOF hyp / 1-DOF proj)."""
+    log_attr = np.zeros_like(hyp_sq, dtype=np.float64)
+    if w_hyp > 0.0:
+        log_attr += w_hyp * (-1.5 * (_LOG2PI + math.log(sigma2_hyp)) - hyp_sq / (2.0 * sigma2_hyp))
+    if w_proj > 0.0:
+        log_attr += w_proj * (
+            -0.5 * (_LOG2PI + math.log(sigma2_proj)) - obs_sq / (2.0 * sigma2_proj)
+        )
+    if seq_weight == 0.0:
+        return log_attr
+    return seq_weight * bg_log_freqs[base_indices] + log_attr
+
+
+def _background_track_student_t(
+    hyp_sq: np.ndarray,
+    obs_sq: np.ndarray,
+    base_indices: np.ndarray,
+    bg_log_freqs: np.ndarray,
+    s0_sq_hyp: float,
+    s0_sq_proj: float,
+    nu: float,
+    w_proj: float,
+    w_hyp: float,
+    seq_weight: float,
+) -> np.ndarray:
+    """Per-position normalized multivariate Student-t background log-emission."""
+    log_attr = np.zeros_like(hyp_sq, dtype=np.float64)
+    if w_hyp > 0.0:
+        c_hyp = _student_t_const_scalar(nu, 3.0, s0_sq_hyp)
+        log_attr += w_hyp * (c_hyp - 0.5 * (nu + 3.0) * np.log1p(hyp_sq / (nu * s0_sq_hyp)))
+    if w_proj > 0.0:
+        c_proj = _student_t_const_scalar(nu, 1.0, s0_sq_proj)
+        log_attr += w_proj * (c_proj - 0.5 * (nu + 1.0) * np.log1p(obs_sq / (nu * s0_sq_proj)))
+    if seq_weight == 0.0:
+        return log_attr
+    return seq_weight * bg_log_freqs[base_indices] + log_attr
+
+
+def _score_matrix_gaussian_bayes_scalar(
+    attr: np.ndarray,
+    obs_attr: np.ndarray,
+    hyp_sq: np.ndarray,
+    obs_sq: np.ndarray,
+    base_idx: np.ndarray,
+    lengths: np.ndarray,
+    templates: np.ndarray,
+    contrib_templates: np.ndarray,
+    log_pwms: np.ndarray,
+    f_sq_norms: np.ndarray,
+    c_sq_norms: np.ndarray,
+    alpha_mu: np.ndarray,
+    alpha_sigma: np.ndarray,
+    sigma2_hyp: float,
+    sigma2_proj: float,
+    w_proj: float,
+    w_hyp: float,
+    seq_weight: float,
+    allow_negative_alpha: bool,
+    min_alpha: float,
+    scores: np.ndarray,
+    alphas: np.ndarray,
+) -> None:
+    """Exact shared-variance marginal log-emission under ``alpha ~ N_+(mu_m, tau_m^2)``."""
+    K = lengths.shape[0]
+    N = attr.shape[1]
+    inv_s2_hyp = 1.0 / sigma2_hyp
+    inv_s2_proj = 1.0 / sigma2_proj
+    norm_hyp_1 = -1.5 * (_LOG2PI + math.log(sigma2_hyp))
+    norm_proj_1 = -0.5 * (_LOG2PI + math.log(sigma2_proj))
+
+    # Prefix sums of per-position squared norms for O(1) window norms
+    cs_hyp = np.empty(N + 1, dtype=np.float64)
+    cs_proj = np.empty(N + 1, dtype=np.float64)
+    cs_hyp[0] = 0.0
+    cs_proj[0] = 0.0
+    for i in range(N):
+        cs_hyp[i + 1] = cs_hyp[i] + hyp_sq[i]
+        cs_proj[i + 1] = cs_proj[i] + obs_sq[i]
+
+    for m in range(K):
+        L = lengths[m]
+        if L > N:
+            continue
+
+        f_sq = f_sq_norms[m]
+        c_sq = c_sq_norms[m]
+        if (w_hyp > 0.0 and f_sq <= 0.0) or (w_proj > 0.0 and c_sq <= 0.0):
+            continue
+
+        e_prec = w_hyp * f_sq * inv_s2_hyp + w_proj * c_sq * inv_s2_proj
+        if e_prec <= 0.0:
+            continue
+
+        mu_m = alpha_mu[m]
+        tau_m = alpha_sigma[m]
+        inv_tau2 = 1.0 / (tau_m * tau_m)
+        v_post = 1.0 / (e_prec + inv_tau2)
+        sqrt_v_post = math.sqrt(v_post)
+        prior_const = (
+            0.5 * math.log(v_post * inv_tau2)
+            - 0.5 * mu_m * mu_m * inv_tau2
+            - _log_norm_cdf(mu_m / tau_m)
+        )
+        bg_norm_window = L * (w_hyp * norm_hyp_1 + w_proj * norm_proj_1)
+        n_valid = N - L + 1
+
+        for start in range(n_valid):
+            inner_hyp = 0.0
+            inner_proj = 0.0
+            log_seq = 0.0
+
+            for pos in range(L):
+                idx = start + pos
+                base = base_idx[idx]
+                log_seq += log_pwms[m, base, pos]
+                if w_proj > 0.0:
+                    inner_proj += obs_attr[idx] * contrib_templates[m, base, pos]
+                if w_hyp > 0.0:
+                    for ch in range(4):
+                        inner_hyp += attr[ch, idx] * templates[m, ch, pos]
+
+            s_prec = w_hyp * inner_hyp * inv_s2_hyp + w_proj * inner_proj * inv_s2_proj
+            alpha_map = v_post * (s_prec + mu_m * inv_tau2)
+            alphas[m, start] = alpha_map
+
+            if not allow_negative_alpha:
+                if (w_hyp > 0.0 and inner_hyp <= 0.0) or (w_proj > 0.0 and inner_proj <= 0.0):
+                    continue
+                if alpha_map <= 0.0:
+                    continue
+            if min_alpha > 0.0 and alpha_map < min_alpha:
+                continue
+
+            sq_hyp_win = cs_hyp[start + L] - cs_hyp[start]
+            sq_proj_win = cs_proj[start + L] - cs_proj[start]
+            bg_attr_win = bg_norm_window - 0.5 * (
+                w_hyp * sq_hyp_win * inv_s2_hyp + w_proj * sq_proj_win * inv_s2_proj
+            )
+            llr_attr = (
+                prior_const
+                + 0.5 * alpha_map * alpha_map / v_post
+                + _log_norm_cdf(alpha_map / sqrt_v_post)
+            )
+            scores[m, start] = seq_weight * log_seq + bg_attr_win + llr_attr
+
+
+_score_matrix_gaussian_bayes_numba = _njit(_score_matrix_gaussian_bayes_scalar)
+
+
+def _score_matrix_student_t_scalar(
+    attr: np.ndarray,
+    obs_attr: np.ndarray,
+    hyp_sq: np.ndarray,
+    obs_sq: np.ndarray,
+    base_idx: np.ndarray,
+    lengths: np.ndarray,
+    templates: np.ndarray,
+    contrib_templates: np.ndarray,
+    col_hyp_sq: np.ndarray,
+    col_proj_sq: np.ndarray,
+    log_pwms: np.ndarray,
+    f_sq_norms: np.ndarray,
+    c_sq_norms: np.ndarray,
+    alpha_mu: np.ndarray,
+    alpha_sigma: np.ndarray,
+    s0_sq_hyp: float,
+    s0_sq_proj: float,
+    nu: float,
+    w_proj: float,
+    w_hyp: float,
+    seq_weight: float,
+    allow_negative_alpha: bool,
+    min_alpha: float,
+    scores: np.ndarray,
+    alphas: np.ndarray,
+) -> None:
+    """Per-position multivariate Student-t emission with Log-Normal prior on ``alpha > 0``.
+
+    For each motif start, finds the MAP ``u = log(alpha)`` via damped 1-D Newton
+    iterations over the exact per-position Student-t log-likelihood plus
+    ``-(u - mu_u)^2 / (2 * sigma_u^2)``, and includes the Laplace Occam factor
+    ``-0.5 * log(1 + sigma_u^2 * H(u_hat))``.
+    """
+    K = lengths.shape[0]
+    N = attr.shape[1]
+    max_len = templates.shape[2]
+    if max_len == 0:
+        return
+
+    nu_s0_hyp = nu * s0_sq_hyp
+    nu_s0_proj = nu * s0_sq_proj
+    wt_hyp = w_hyp * 0.5 * (nu + 3.0)
+    wt_proj = w_proj * 0.5 * (nu + 1.0)
+    c_hyp_1 = _student_t_const(nu, 3.0, s0_sq_hyp) if w_hyp > 0.0 else 0.0
+    c_proj_1 = _student_t_const(nu, 1.0, s0_sq_proj) if w_proj > 0.0 else 0.0
+
+    # Reusable per-column dot-product scratch buffers (no allocation in inner loop)
+    c_hyp_buf = np.empty(max_len, dtype=np.float64)
+    c_proj_buf = np.empty(max_len, dtype=np.float64)
+
+    for m in range(K):
+        L = lengths[m]
+        if L > N:
+            continue
+
+        f_sq = f_sq_norms[m]
+        c_sq = c_sq_norms[m]
+        if (w_hyp > 0.0 and f_sq <= 0.0) or (w_proj > 0.0 and c_sq <= 0.0):
+            continue
+
+        e_eff = w_hyp * f_sq / s0_sq_hyp + w_proj * c_sq / s0_sq_proj
+        if e_eff <= 0.0:
+            continue
+
+        mu_u = alpha_mu[m]
+        sig_u = alpha_sigma[m]
+        inv_sig_u2 = 1.0 / (sig_u * sig_u)
+        sig_u2 = sig_u * sig_u
+        u_lo = mu_u - 12.0
+        u_hi = mu_u + 12.0
+        norm_const_win = L * (w_hyp * c_hyp_1 + w_proj * c_proj_1)
+        n_valid = N - L + 1
+
+        for start in range(n_valid):
+            inner_hyp = 0.0
+            inner_proj = 0.0
+            log_seq = 0.0
+
+            for pos in range(L):
+                idx = start + pos
+                base = base_idx[idx]
+                log_seq += log_pwms[m, base, pos]
+                if w_proj > 0.0:
+                    cp = obs_attr[idx] * contrib_templates[m, base, pos]
+                    c_proj_buf[pos] = cp
+                    inner_proj += cp
+                if w_hyp > 0.0:
+                    ch_dot = 0.0
+                    for ch in range(4):
+                        ch_dot += attr[ch, idx] * templates[m, ch, pos]
+                    c_hyp_buf[pos] = ch_dot
+                    inner_hyp += ch_dot
+
+            s_eff = w_hyp * inner_hyp / s0_sq_hyp + w_proj * inner_proj / s0_sq_proj
+            alpha_mle = s_eff / e_eff
+
+            if not allow_negative_alpha:
+                if (w_hyp > 0.0 and inner_hyp <= 0.0) or (w_proj > 0.0 and inner_proj <= 0.0):
+                    alphas[m, start] = alpha_mle
+                    continue
+                if alpha_mle <= 0.0:
+                    alphas[m, start] = alpha_mle
+                    continue
+
+            # Initialize u = log(alpha) at positive MLE (clamped near prior mode)
+            alpha_init = alpha_mle if alpha_mle > 1e-4 * math.exp(mu_u) else 1e-4 * math.exp(mu_u)
+            u = math.log(alpha_init)
+            if u < mu_u - 8.0:
+                u = mu_u - 8.0
+            elif u > mu_u + 8.0:
+                u = mu_u + 8.0
+
+            # Damped 1-D Newton iterations in u = log(alpha)
+            for _it in range(6):
+                alpha = math.exp(u)
+                grad_lik = 0.0
+                neg_hess_lik = 0.0
+
+                for pos in range(L):
+                    idx = start + pos
+                    if w_hyp > 0.0:
+                        f2 = col_hyp_sq[m, pos]
+                        c_dot = c_hyp_buf[pos]
+                        r2 = hyp_sq[idx] - 2.0 * alpha * c_dot + alpha * alpha * f2
+                        if r2 < 0.0:
+                            r2 = 0.0
+                        q = nu_s0_hyp + r2
+                        ag = 2.0 * alpha * (alpha * f2 - c_dot)
+                        ah = 2.0 * alpha * (2.0 * alpha * f2 - c_dot)
+                        grad_lik -= wt_hyp * (ag / q)
+                        neg_hess_lik += wt_hyp * ((ah * q - ag * ag) / (q * q))
+
+                    if w_proj > 0.0:
+                        p2 = col_proj_sq[m, pos]
+                        cp_dot = c_proj_buf[pos]
+                        r2p = obs_sq[idx] - 2.0 * alpha * cp_dot + alpha * alpha * p2
+                        if r2p < 0.0:
+                            r2p = 0.0
+                        qp = nu_s0_proj + r2p
+                        agp = 2.0 * alpha * (alpha * p2 - cp_dot)
+                        ahp = 2.0 * alpha * (2.0 * alpha * p2 - cp_dot)
+                        grad_lik -= wt_proj * (agp / qp)
+                        neg_hess_lik += wt_proj * ((ahp * qp - agp * agp) / (qp * qp))
+
+                grad = grad_lik - (u - mu_u) * inv_sig_u2
+                curv = (neg_hess_lik if neg_hess_lik > 0.0 else 0.0) + inv_sig_u2
+                step = grad / curv
+                if step > 1.5:
+                    step = 1.5
+                elif step < -1.5:
+                    step = -1.5
+                u = u + step
+                if u < u_lo:
+                    u = u_lo
+                elif u > u_hi:
+                    u = u_hi
+                if abs(step) < 1e-6:
+                    break
+
+            alpha_hat = math.exp(u)
+            alphas[m, start] = alpha_hat
+
+            if min_alpha > 0.0 and alpha_hat < min_alpha:
+                continue
+
+            # Evaluate final Student-t log-likelihood and curvature at u_hat
+            log_lik = norm_const_win
+            h_lik = 0.0
+            for pos in range(L):
+                idx = start + pos
+                if w_hyp > 0.0:
+                    f2 = col_hyp_sq[m, pos]
+                    c_dot = c_hyp_buf[pos]
+                    r2 = hyp_sq[idx] - 2.0 * alpha_hat * c_dot + alpha_hat * alpha_hat * f2
+                    if r2 < 0.0:
+                        r2 = 0.0
+                    q = nu_s0_hyp + r2
+                    log_lik -= wt_hyp * math.log1p(r2 / nu_s0_hyp)
+                    ag = 2.0 * alpha_hat * (alpha_hat * f2 - c_dot)
+                    ah = 2.0 * alpha_hat * (2.0 * alpha_hat * f2 - c_dot)
+                    h_lik += wt_hyp * ((ah * q - ag * ag) / (q * q))
+
+                if w_proj > 0.0:
+                    p2 = col_proj_sq[m, pos]
+                    cp_dot = c_proj_buf[pos]
+                    r2p = obs_sq[idx] - 2.0 * alpha_hat * cp_dot + alpha_hat * alpha_hat * p2
+                    if r2p < 0.0:
+                        r2p = 0.0
+                    qp = nu_s0_proj + r2p
+                    log_lik -= wt_proj * math.log1p(r2p / nu_s0_proj)
+                    agp = 2.0 * alpha_hat * (alpha_hat * p2 - cp_dot)
+                    ahp = 2.0 * alpha_hat * (2.0 * alpha_hat * p2 - cp_dot)
+                    h_lik += wt_proj * ((ahp * qp - agp * agp) / (qp * qp))
+
+            if h_lik < 0.0:
+                h_lik = 0.0
+            du = u - mu_u
+            prior_pen = -0.5 * du * du * inv_sig_u2
+            occam_pen = -0.5 * math.log1p(sig_u2 * h_lik)
+            scores[m, start] = seq_weight * log_seq + log_lik + prior_pen + occam_pen
+
+
+_score_matrix_student_t_numba = _njit(_score_matrix_student_t_scalar)
+
+
 def background_score_track(
     attr: np.ndarray,
     base_indices: np.ndarray,
@@ -637,6 +1063,16 @@ def score_matrix(
     seq_weight: float = 1.0,
     allow_negative_alpha: bool = False,
     min_alpha: float = 0.0,
+    emission_model: str = "gaussian",
+    attr_mode: str = "hypothetical",
+    alpha_mu: float | np.ndarray | None = None,
+    alpha_sigma: float | np.ndarray | None = None,
+    student_t_df: float = 4.0,
+    hybrid_proj_weight: float = 0.5,
+    sigma2_bg_proj: float | None = None,
+    two_state_bg: bool = False,
+    sigma2_bg_quiet: float | None = None,
+    sigma2_bg_quiet_proj: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Precompute emission scores for all motifs and background.
 
@@ -647,14 +1083,17 @@ def score_matrix(
     motifs:
         List of K motifs.
     sigma2:
-        Gaussian noise variance. Either a single float (shared across all
-        motifs) or a (K,) array of per-motif variances.
+        Gaussian noise variance for ``emission_model="gaussian"`` (scalar or
+        ``(K,)`` array). Ignored by shared-scale ``gaussian_bayes`` and
+        ``student_t`` models, which use ``sigma2_bg`` (and ``sigma2_bg_proj``)
+        to eliminate variance arbitrage.
     sigma2_bg:
-        Background noise variance.
+        Background noise scale (and shared motif scale for ``gaussian_bayes``
+        and ``student_t``).
     bg_freqs:
         Shape (4,) background base frequencies. Defaults to uniform (0.25).
     emission_params:
-        Optional packed motif arrays for the numba emission kernel. Supplying
+        Optional packed motif arrays for the numba emission kernels. Supplying
         this avoids repacking motifs for every sequence.
     pwm_pseudocount:
         Dirichlet pseudocount added to motif PWMs before taking logs.
@@ -663,29 +1102,63 @@ def score_matrix(
         Multiplier applied consistently to both motif and background sequence
         log-probabilities. Default 1.0; 0.0 gives attribution-only scoring.
     allow_negative_alpha:
-        If False (default), starts with ``alpha <= 0`` receive ``-inf`` so
-        anti-correlated hits cannot win Viterbi paths.
+        If False (default), starts with ``alpha <= 0`` (or non-positive inner
+        products) receive ``-inf`` so anti-correlated hits cannot win Viterbi
+        paths.
     min_alpha:
         If > 0, starts with ``alpha < min_alpha`` receive ``-inf`` inside
         the score matrix.
+    emission_model:
+        ``"gaussian"`` (legacy plug-in MLE), ``"gaussian_bayes"`` (shared
+        variance with closed-form truncated-normal prior on ``alpha > 0``), or
+        ``"student_t"`` (per-position multivariate Student-t with Log-Normal
+        prior on ``alpha > 0``).
+    attr_mode:
+        ``"hypothetical"`` (4-channel hypothetical contributions),
+        ``"projected"`` (OHE-projected actual contributions matching Fi-NeMo),
+        or ``"hybrid"`` (convex combination of projected and hypothetical
+        emissions sharing one positive amplitude ``alpha``).
+    alpha_mu, alpha_sigma:
+        Optional per-motif (or scalar) amplitude prior parameters. Defaults to
+        ``(0.0, 0.6)`` in log-space for ``student_t`` and ``(1.0, 0.5)`` in
+        linear-space for ``gaussian_bayes``.
+    student_t_df:
+        Degrees of freedom ``nu`` for ``emission_model="student_t"``. Default 4.0.
+    hybrid_proj_weight:
+        Weight on the projected channel when ``attr_mode="hybrid"``. Default 0.5.
+    sigma2_bg_proj:
+        Optional projected-channel noise scale. Defaults to ``sigma2_bg``.
+    two_state_bg:
+        If True, emit two background rows: row ``K`` = quiet background
+        (using ``sigma2_bg_quiet``) and row ``K + 1`` = active background
+        (using ``sigma2_bg``).
+    sigma2_bg_quiet, sigma2_bg_quiet_proj:
+        Quiet-background scales used when ``two_state_bg=True``. Defaults to
+        ``sigma2_bg`` and ``sigma2_bg_proj`` respectively.
 
     Returns
     -------
     scores:
-        Shape (K + 1, N). ``scores[m, i]`` is the log-emission for motif m
-        **starting** at position i; invalid or amplitude-masked positions are
-        ``-inf``. ``scores[K, i]`` is the background log-emission at position i.
+        Shape ``(K + 1, N)`` when ``two_state_bg=False`` or ``(K + 2, N)`` when
+        ``two_state_bg=True``.
     alphas:
-        Shape (K, N). ``alphas[m, i]`` is the MLE amplitude for motif m
-        starting at position i (0.0 at invalid or zero-norm positions).
+        Shape ``(K, N)``. Estimated amplitude for motif m starting at position i.
     """
     if seq_weight < 0.0:
         raise ValueError(f"seq_weight must be non-negative; got {seq_weight}")
+    if emission_model not in VALID_EMISSION_MODELS:
+        raise ValueError(
+            f"emission_model must be one of {VALID_EMISSION_MODELS}; got {emission_model!r}"
+        )
+    if student_t_df <= 0.0:
+        raise ValueError(f"student_t_df must be positive; got {student_t_df}")
+
+    w_proj, w_hyp = _resolve_attr_weights(attr_mode, hybrid_proj_weight)
 
     K = len(motifs)
     N = attr_map.length
     attr = np.asarray(attr_map.attributions, dtype=np.float64)
-    base_idx = attr_map.base_indices()
+    base_idx = attr_map.base_indices().astype(np.int64, copy=False)
 
     if bg_freqs is None:
         bg_arr = np.full(4, 0.25, dtype=np.float64)
@@ -694,66 +1167,206 @@ def score_matrix(
         bg_arr = bg_arr / bg_arr.sum()
     bg_log_freqs = np.log(np.clip(bg_arr, 1e-9, 1.0))
 
-    # broadcast_to expands a scalar (or length-1 array) to shape (K,) without
-    # allocating; if sigma2 is already a (K,) array it passes through unchanged.
-    sigma2_arr = np.broadcast_to(np.asarray(sigma2, dtype=float), (K,))
+    n_bg_rows = 2 if two_state_bg else 1
+    scores = np.full((K + n_bg_rows, N), -np.inf, dtype=np.float64)
+    alphas = np.zeros((K, N), dtype=np.float64)
 
-    scores = np.full((K + 1, N), -np.inf)
-    alphas = np.zeros((K, N))
-
-    # Background row
-    scores[K] = background_score_track(
-        attr,
-        base_idx,
-        bg_log_freqs,
-        sigma2_bg,
-        seq_weight=seq_weight,
+    s2_hyp = float(sigma2_bg)
+    s2_proj = float(sigma2_bg if sigma2_bg_proj is None else sigma2_bg_proj)
+    s2_quiet_hyp = float(s2_hyp if sigma2_bg_quiet is None else sigma2_bg_quiet)
+    s2_quiet_proj = float(
+        (s2_proj * (s2_quiet_hyp / s2_hyp) if s2_hyp > 0 else s2_proj)
+        if sigma2_bg_quiet_proj is None
+        else sigma2_bg_quiet_proj
     )
 
-    if _USE_NUMBA and K > 0:
-        if (
-            emission_params is not None
-            and emission_params.pwm_pseudocount == float(pwm_pseudocount)
-            and np.allclose(emission_params.bg_freqs, bg_arr)
-        ):
-            params = emission_params
+    if emission_model == "gaussian":
+        sigma2_arr = np.broadcast_to(np.asarray(sigma2, dtype=float), (K,))
+        if two_state_bg:
+            scores[K] = background_score_track(
+                attr, base_idx, bg_log_freqs, s2_quiet_hyp, seq_weight=seq_weight
+            )
+            scores[K + 1] = background_score_track(
+                attr, base_idx, bg_log_freqs, s2_hyp, seq_weight=seq_weight
+            )
         else:
-            params = make_emission_params(
+            scores[K] = background_score_track(
+                attr, base_idx, bg_log_freqs, s2_hyp, seq_weight=seq_weight
+            )
+
+        if _USE_NUMBA and K > 0:
+            if (
+                emission_params is not None
+                and emission_params.pwm_pseudocount == float(pwm_pseudocount)
+                and np.allclose(emission_params.bg_freqs, bg_arr)
+            ):
+                params = emission_params
+            else:
+                params = make_emission_params(
+                    motifs,
+                    bg_freqs=bg_arr,
+                    pwm_pseudocount=pwm_pseudocount,
+                )
+            sq_sums_by_length = _sliding_sq_sums_by_length(attr, params.unique_lengths)
+            _score_matrix_numba_kernel(
+                attr,
+                base_idx,
+                params.lengths,
+                params.group_idx_by_motif,
+                params.templates,
+                params.log_pwms,
+                params.f_sq_norms,
+                sq_sums_by_length,
+                sigma2_arr.astype(np.float64, copy=False),
+                scores,
+                alphas,
+                float(_LOG2PI),
+                float(seq_weight),
+                bool(allow_negative_alpha),
+                float(min_alpha),
+            )
+        else:
+            _score_motif_rows_numpy(
+                attr,
+                base_idx,
                 motifs,
+                sigma2_arr,
+                scores,
+                alphas,
                 bg_freqs=bg_arr,
                 pwm_pseudocount=pwm_pseudocount,
+                seq_weight=seq_weight,
+                allow_negative_alpha=allow_negative_alpha,
+                min_alpha=min_alpha,
             )
-        sq_sums_by_length = _sliding_sq_sums_by_length(attr, params.unique_lengths)
-        _score_matrix_numba_kernel(
+        return scores, alphas
+
+    # Shared precomputations for gaussian_bayes and student_t
+    obs_attr = attr[base_idx, np.arange(N)]
+    obs_sq = obs_attr * obs_attr
+    hyp_sq = (attr**2).sum(axis=0)
+
+    if emission_model == "gaussian_bayes":
+        if two_state_bg:
+            scores[K] = _background_track_gaussian_bayes(
+                hyp_sq, obs_sq, base_idx, bg_log_freqs,
+                s2_quiet_hyp, s2_quiet_proj, w_proj, w_hyp, seq_weight,
+            )
+            scores[K + 1] = _background_track_gaussian_bayes(
+                hyp_sq, obs_sq, base_idx, bg_log_freqs,
+                s2_hyp, s2_proj, w_proj, w_hyp, seq_weight,
+            )
+        else:
+            scores[K] = _background_track_gaussian_bayes(
+                hyp_sq, obs_sq, base_idx, bg_log_freqs,
+                s2_hyp, s2_proj, w_proj, w_hyp, seq_weight,
+            )
+    else:  # student_t
+        if two_state_bg:
+            scores[K] = _background_track_student_t(
+                hyp_sq, obs_sq, base_idx, bg_log_freqs,
+                s2_quiet_hyp, s2_quiet_proj, student_t_df, w_proj, w_hyp, seq_weight,
+            )
+            scores[K + 1] = _background_track_student_t(
+                hyp_sq, obs_sq, base_idx, bg_log_freqs,
+                s2_hyp, s2_proj, student_t_df, w_proj, w_hyp, seq_weight,
+            )
+        else:
+            scores[K] = _background_track_student_t(
+                hyp_sq, obs_sq, base_idx, bg_log_freqs,
+                s2_hyp, s2_proj, student_t_df, w_proj, w_hyp, seq_weight,
+            )
+
+    if K == 0:
+        return scores, alphas
+
+    if (
+        emission_params is not None
+        and emission_params.pwm_pseudocount == float(pwm_pseudocount)
+        and np.allclose(emission_params.bg_freqs, bg_arr)
+    ):
+        params = emission_params
+    else:
+        params = make_emission_params(
+            motifs,
+            bg_freqs=bg_arr,
+            pwm_pseudocount=pwm_pseudocount,
+        )
+
+    if emission_model == "gaussian_bayes":
+        mu_default, sig_default = 1.0, 0.5
+    else:
+        mu_default, sig_default = 0.0, 0.6
+
+    mu_arr = np.broadcast_to(
+        np.asarray(mu_default if alpha_mu is None else alpha_mu, dtype=np.float64),
+        (K,),
+    ).astype(np.float64, copy=False)
+    sig_arr = np.broadcast_to(
+        np.asarray(sig_default if alpha_sigma is None else alpha_sigma, dtype=np.float64),
+        (K,),
+    ).astype(np.float64, copy=False)
+    if np.any(sig_arr <= 0.0):
+        raise ValueError(f"alpha_sigma must be positive; got {sig_arr}")
+
+    if emission_model == "gaussian_bayes":
+        kernel = (
+            _score_matrix_gaussian_bayes_numba
+            if _USE_NUMBA
+            else _score_matrix_gaussian_bayes_scalar
+        )
+        kernel(
             attr,
-            base_idx.astype(np.int64, copy=False),
+            obs_attr,
+            hyp_sq,
+            obs_sq,
+            base_idx,
             params.lengths,
-            params.group_idx_by_motif,
             params.templates,
+            params.contrib_templates,
             params.log_pwms,
             params.f_sq_norms,
-            sq_sums_by_length,
-            sigma2_arr.astype(np.float64, copy=False),
-            scores,
-            alphas,
-            float(_LOG2PI),
+            params.c_sq_norms,
+            mu_arr,
+            sig_arr,
+            s2_hyp,
+            s2_proj,
+            w_proj,
+            w_hyp,
             float(seq_weight),
             bool(allow_negative_alpha),
             float(min_alpha),
-        )
-    else:
-        _score_motif_rows_numpy(
-            attr,
-            base_idx,
-            motifs,
-            sigma2_arr,
             scores,
             alphas,
-            bg_freqs=bg_arr,
-            pwm_pseudocount=pwm_pseudocount,
-            seq_weight=seq_weight,
-            allow_negative_alpha=allow_negative_alpha,
-            min_alpha=min_alpha,
+        )
+    else:
+        kernel = _score_matrix_student_t_numba if _USE_NUMBA else _score_matrix_student_t_scalar
+        kernel(
+            attr,
+            obs_attr,
+            hyp_sq,
+            obs_sq,
+            base_idx,
+            params.lengths,
+            params.templates,
+            params.contrib_templates,
+            params.col_hyp_sq,
+            params.col_proj_sq,
+            params.log_pwms,
+            params.f_sq_norms,
+            params.c_sq_norms,
+            mu_arr,
+            sig_arr,
+            s2_hyp,
+            s2_proj,
+            float(student_t_df),
+            w_proj,
+            w_hyp,
+            float(seq_weight),
+            bool(allow_negative_alpha),
+            float(min_alpha),
+            scores,
+            alphas,
         )
 
     return scores, alphas

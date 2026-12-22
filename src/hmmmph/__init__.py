@@ -20,10 +20,13 @@ from hmmmph.io import (
 from hmmmph.params import (
     HMMParams,
     estimate_bg_freqs,
+    fit_alpha_priors,
     fit_sigma2,
     fit_sigma2_bg,
+    fit_student_t_scale,
     make_trans_motif,
     sample_bg_windows,
+    sample_projected_bg_windows,
 )
 from hmmmph.types import (
     Annotation,
@@ -44,8 +47,10 @@ __all__ = [
     "contribution_support_span",
     "estimate_bg_freqs",
     "expand_revcomp_motifs",
+    "fit_alpha_priors",
     "fit_sigma2",
     "fit_sigma2_bg",
+    "fit_student_t_scale",
     "is_projected_attribution_array",
     "load_attribution_maps",
     "load_motifs",
@@ -54,6 +59,7 @@ __all__ = [
     "make_decoder_params",
     "reverse_complement_motif",
     "sample_bg_windows",
+    "sample_projected_bg_windows",
     "score_matrix",
     "smooth_pwm",
     "trim_motifs_by_contrib_scores",

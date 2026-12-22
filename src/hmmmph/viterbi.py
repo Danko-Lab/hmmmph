@@ -355,6 +355,146 @@ def _viterbi_dp_np(
     return ann_starts, ann_ends, ann_mot_idx, ann_alphas, ann_log_scores, n_found
 
 
+VALID_BACKGROUND_MODELS = ("single", "two_state")
+
+
+def _viterbi_dp_two_state_scalar(
+    scores: np.ndarray,
+    alphas: np.ndarray,
+    lengths: np.ndarray,
+    log_trans_active: np.ndarray,
+    log_qq: float,
+    log_qa: float,
+    log_aq: float,
+    log_aa: float,
+    log_init_q: float,
+    log_init_a: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Two-state background (``bg_quiet`` + sticky ``bg_active``) semi-Markov Viterbi DP.
+
+    ``scores`` has shape ``(K + 2, N)`` where row ``K`` is ``bg_quiet`` and row
+    ``K + 1`` is ``bg_active``. Motif states enter from and exit to ``bg_active``.
+    """
+    K = lengths.shape[0]
+    N = scores.shape[1]
+    NEG_INF = -np.inf
+
+    best_q = np.full(N + 1, NEG_INF)
+    best_a = np.full(N + 1, NEG_INF)
+    best_q[0] = log_init_q
+    best_a[0] = log_init_a
+
+    back_q = np.zeros(N + 1, dtype=np.int64)  # 0 = from quiet, 1 = from active
+    back_a = np.full(N + 1, -2, dtype=np.int64)  # -2 = from quiet, -1 = from active, >=0 = motif
+
+    for end in range(1, N + 1):
+        i = end - 1
+
+        # Quiet background at position i
+        q_from_q = best_q[end - 1] + log_qq
+        q_from_a = best_a[end - 1] + log_aq
+        if q_from_a > q_from_q:
+            best_q[end] = q_from_a + scores[K, i]
+            back_q[end] = 1
+        else:
+            best_q[end] = q_from_q + scores[K, i]
+            back_q[end] = 0
+
+        # Active background or motif ending at prefix `end`
+        a_from_q = best_q[end - 1] + log_qa + scores[K + 1, i]
+        a_from_a = best_a[end - 1] + log_aa + scores[K + 1, i]
+        if a_from_a >= a_from_q:
+            best_val = a_from_a
+            best_prev = -1
+        else:
+            best_val = a_from_q
+            best_prev = -2
+
+        for m in range(K):
+            start_m = end - lengths[m]
+            if start_m >= 0:
+                c = best_a[start_m] + log_trans_active[m] + scores[m, start_m]
+                if c > best_val:
+                    best_val = c
+                    best_prev = m
+
+        best_a[end] = best_val
+        back_a[end] = best_prev
+
+    ann_starts = np.empty(N, dtype=np.int64)
+    ann_ends = np.empty(N, dtype=np.int64)
+    ann_mot_idx = np.empty(N, dtype=np.int64)
+    ann_alphas = np.empty(N, dtype=np.float64)
+    ann_log_scores = np.empty(N, dtype=np.float64)
+    n_found = 0
+
+    idx = N
+    state = 1 if best_a[N] > best_q[N] else 0
+    while idx > 0:
+        if state == 0:
+            state = back_q[idx]
+            idx -= 1
+        else:
+            prev = back_a[idx]
+            if prev == -2:
+                state = 0
+                idx -= 1
+            elif prev == -1:
+                state = 1
+                idx -= 1
+            else:
+                m = prev
+                start = idx - lengths[m]
+                ann_starts[n_found] = start
+                ann_ends[n_found] = idx
+                ann_mot_idx[n_found] = m
+                ann_alphas[n_found] = alphas[m, start]
+                ann_log_scores[n_found] = scores[m, start]
+                n_found += 1
+                idx = start
+                state = 1
+
+    return ann_starts, ann_ends, ann_mot_idx, ann_alphas, ann_log_scores, n_found
+
+
+_viterbi_dp_two_state = _njit(_viterbi_dp_two_state_scalar)
+
+
+def _two_state_log_transitions(
+    log_trans: np.ndarray,
+    log_stay: float,
+    expected_quiet_len: float,
+    expected_active_len: float,
+) -> tuple[np.ndarray, float, float, float, float, float, float]:
+    """Compute valid log transitions for the 2-state background Markov chain."""
+    if expected_quiet_len <= 1.0:
+        raise ValueError(f"expected_quiet_len must be > 1; got {expected_quiet_len}")
+    if expected_active_len <= 1.0:
+        raise ValueError(f"expected_active_len must be > 1; got {expected_active_len}")
+
+    p_qa = min(0.5, 1.0 / float(expected_quiet_len))
+    p_qq = 1.0 - p_qa
+    p_aq = min(0.5, 1.0 / float(expected_active_len))
+    active_mass = 1.0 - p_aq
+
+    log_active_mass = float(np.log(active_mass))
+    log_trans_active = log_trans + log_active_mass
+    log_aa = log_stay + log_active_mass
+
+    pi_stat_a = p_qa / (p_qa + p_aq)
+    log_init_q = float(np.log(1.0 - pi_stat_a))
+    log_init_a = float(np.log(pi_stat_a))
+    return (
+        log_trans_active,
+        float(np.log(p_qq)),
+        float(np.log(p_qa)),
+        float(np.log(p_aq)),
+        float(log_aa),
+        log_init_q,
+        log_init_a,
+    )
+
+
 class ViterbiDecoder:
     """Reusable Viterbi decoder for a fixed motif set and transition model."""
 
@@ -365,8 +505,19 @@ class ViterbiDecoder:
         *,
         bg_freqs: np.ndarray | None = None,
         pwm_pseudocount: float = 1.0,
+        background_model: str = "single",
+        expected_quiet_len: float = 200.0,
+        expected_active_len: float = 150.0,
     ):
+        if background_model not in VALID_BACKGROUND_MODELS:
+            raise ValueError(
+                f"background_model must be one of {VALID_BACKGROUND_MODELS}; "
+                f"got {background_model!r}"
+            )
         self.motifs = motifs
+        self.background_model = background_model
+        self.expected_quiet_len = float(expected_quiet_len)
+        self.expected_active_len = float(expected_active_len)
         self.params = make_decoder_params(motifs, trans_motif)
         from hmmmph.emission import make_emission_params
 
@@ -385,7 +536,41 @@ class ViterbiDecoder:
         scores_arr = np.asarray(scores, dtype=np.float64)
         alphas_arr = np.asarray(alphas, dtype=np.float64)
 
-        if _USE_NUMBA and _length_grouping_is_worthwhile(K, self.params.unique_lengths.shape[0]):
+        use_two_state = self.background_model == "two_state" or scores_arr.shape[0] == K + 2
+        if use_two_state:
+            if scores_arr.shape[0] != K + 2:
+                raise ValueError(
+                    f"Two-state background decode expects scores shape ({K + 2}, N); "
+                    f"got {scores_arr.shape}"
+                )
+            (
+                log_trans_active,
+                log_qq,
+                log_qa,
+                log_aq,
+                log_aa,
+                log_init_q,
+                log_init_a,
+            ) = _two_state_log_transitions(
+                self.params.log_trans,
+                self.params.log_stay,
+                self.expected_quiet_len,
+                self.expected_active_len,
+            )
+            _two_kernel = _viterbi_dp_two_state if _USE_NUMBA else _viterbi_dp_two_state_scalar
+            starts, ends, mot_idx, ann_alphas, ann_scores, n = _two_kernel(
+                scores_arr,
+                alphas_arr,
+                self.params.lengths,
+                log_trans_active,
+                log_qq,
+                log_qa,
+                log_aq,
+                log_aa,
+                log_init_q,
+                log_init_a,
+            )
+        elif _USE_NUMBA and _length_grouping_is_worthwhile(K, self.params.unique_lengths.shape[0]):
             group_best_motif = _precompute_group_best_motif(scores_arr, self.params)
             starts, ends, mot_idx, ann_alphas, ann_scores, n = _viterbi_dp_grouped(
                 scores_arr,
@@ -431,6 +616,15 @@ class ViterbiDecoder:
         *,
         seq_weight: float = 1.0,
         pwm_pseudocount: float = 1.0,
+        emission_model: str = "gaussian",
+        attr_mode: str = "hypothetical",
+        alpha_mu: float | np.ndarray | None = None,
+        alpha_sigma: float | np.ndarray | None = None,
+        student_t_df: float = 4.0,
+        hybrid_proj_weight: float = 0.5,
+        sigma2_bg_proj: float | None = None,
+        sigma2_bg_quiet: float | None = None,
+        sigma2_bg_quiet_proj: float | None = None,
     ) -> list[Annotation]:
         """Score and decode one attribution map using the cached decoder params."""
         from hmmmph.emission import score_matrix
@@ -446,6 +640,16 @@ class ViterbiDecoder:
             seq_weight=seq_weight,
             allow_negative_alpha=not filter_negative_alpha,
             min_alpha=min_alpha,
+            emission_model=emission_model,
+            attr_mode=attr_mode,
+            alpha_mu=alpha_mu,
+            alpha_sigma=alpha_sigma,
+            student_t_df=student_t_df,
+            hybrid_proj_weight=hybrid_proj_weight,
+            sigma2_bg_proj=sigma2_bg_proj,
+            two_state_bg=(self.background_model == "two_state"),
+            sigma2_bg_quiet=sigma2_bg_quiet,
+            sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
         )
         anns = self.decode(scores, alphas)
         if filter_negative_alpha:
@@ -528,52 +732,32 @@ def annotate(
     *,
     seq_weight: float = 1.0,
     pwm_pseudocount: float = 1.0,
+    emission_model: str = "gaussian",
+    attr_mode: str = "hypothetical",
+    background_model: str = "single",
+    alpha_mu: float | np.ndarray | None = None,
+    alpha_sigma: float | np.ndarray | None = None,
+    student_t_df: float = 4.0,
+    hybrid_proj_weight: float = 0.5,
+    sigma2_bg_proj: float | None = None,
+    sigma2_bg_quiet: float | None = None,
+    sigma2_bg_quiet_proj: float | None = None,
+    expected_quiet_len: float = 200.0,
+    expected_active_len: float = 150.0,
 ) -> list[Annotation]:
     """Score and decode an attribution map in one call.
 
     Convenience wrapper that calls :func:`~hmmmph.emission.score_matrix`
     followed by :func:`viterbi`.
-
-    Parameters
-    ----------
-    attr_map:
-        The attribution map to annotate.
-    motifs:
-        List of K motifs to search for.
-    trans_motif:
-        Background-to-motif transition probability (scalar or (K,) array).
-    sigma2:
-        Gaussian noise variance for the motif emission (scalar or (K,) array).
-    sigma2_bg:
-        Gaussian noise variance for the background emission.
-    bg_freqs:
-        Shape (4,) background base frequencies. Defaults to uniform (0.25).
-    filter_negative_alpha:
-        If True (default), disallow ``alpha <= 0`` placements directly inside
-        emission scoring so anti-pattern matches cannot win Viterbi paths or
-        shadow genuine positive-alpha motifs.
-    min_alpha:
-        Minimum alpha threshold enforced inside emission scoring. Starts with
-        ``alpha < min_alpha`` are masked to ``-inf`` before Viterbi decoding.
-        Default 0.0 keeps all positive-alpha placements when
-        ``filter_negative_alpha`` is True.
-    seq_weight:
-        Multiplier on both motif and background sequence log-probabilities.
-        Default 1.0; set to 0.0 for attribution-only scoring.
-    pwm_pseudocount:
-        Dirichlet pseudocount added to motif PWMs before taking logs.
-        Default 1.0; set to 0.0 for legacy ``1e-9`` clipping.
-
-    Returns
-    -------
-    list[Annotation]
-        Motif annotations sorted by start position.
     """
     decoder = ViterbiDecoder(
         motifs,
         trans_motif,
         bg_freqs=bg_freqs,
         pwm_pseudocount=pwm_pseudocount,
+        background_model=background_model,
+        expected_quiet_len=expected_quiet_len,
+        expected_active_len=expected_active_len,
     )
     return decoder.annotate(
         attr_map,
@@ -584,4 +768,13 @@ def annotate(
         min_alpha=min_alpha,
         seq_weight=seq_weight,
         pwm_pseudocount=pwm_pseudocount,
+        emission_model=emission_model,
+        attr_mode=attr_mode,
+        alpha_mu=alpha_mu,
+        alpha_sigma=alpha_sigma,
+        student_t_df=student_t_df,
+        hybrid_proj_weight=hybrid_proj_weight,
+        sigma2_bg_proj=sigma2_bg_proj,
+        sigma2_bg_quiet=sigma2_bg_quiet,
+        sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
     )
