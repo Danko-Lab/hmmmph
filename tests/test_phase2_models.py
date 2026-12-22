@@ -21,6 +21,7 @@ from hmmmph.emission import (
 from hmmmph.params import (
     fit_active_bg_scale,
     fit_alpha_priors,
+    fit_seqlet_coherence,
     fit_student_t_scale,
     make_trans_motif,
     sample_projected_bg_windows,
@@ -448,6 +449,131 @@ class TestPhase2ParamHelpers:
         mu_n, sig_n = fit_alpha_priors([motif], windows, mode="normal")
         assert 0.5 < mu_n[0] < 2.0
         assert 0.25 <= sig_n[0] <= 1.5
+
+    def test_fit_alpha_priors_is_robust_to_right_tail_outliers(self):
+        motif = _make_gata_motif(scale=1.0)
+        rng = np.random.default_rng(11)
+        # 95% tight distribution around alpha=0.6 (sd=0.15) + 5% huge 25x outliers
+        alphas = list(rng.normal(0.6, 0.15, size=95).clip(0.2, 1.2)) + [25.0] * 5
+        windows = [(motif, a * motif.mean_hyp_contrib) for a in alphas]
+        mu_n, sig_n = fit_alpha_priors([motif], windows, mode="normal")
+        assert abs(mu_n[0] - 0.6) < 0.1
+        # Robust IQR/MAD sigma stays near floor/true scale (NOT blown up to 1.5!)
+        assert sig_n[0] < 0.45
+
+    def test_fit_seqlet_coherence_separates_coherent_and_noisy_motifs(self):
+        m_good = _make_gata_motif(scale=1.0)
+        m_good.name = "good"
+        m_bad = _make_random_motif(L=10, seed=7)
+        m_bad.name = "bad"
+        m_empty = _make_random_motif(L=6, seed=8)
+        m_empty.name = "empty"
+        rng = np.random.default_rng(13)
+        windows = [
+            (m_good, 1.2 * m_good.mean_hyp_contrib + rng.normal(0, 0.05, (4, 4))) for _ in range(30)
+        ] + [(m_bad, rng.normal(0, 1.0, (4, 10))) for _ in range(30)]
+        coh = fit_seqlet_coherence([m_good, m_bad, m_empty], windows)
+        assert coh[0] > 0.9
+        assert coh[1] < 0.3
+        assert coh[2] == 1.0
+
+    def test_seq_weight_cap_len_bounds_long_motif_sequence_llr_and_matches_batch(self):
+        from hmmmph.emission import make_emission_params
+        from hmmmph.types import AttributionBatch
+
+        short_m = _make_gata_motif(scale=1.0)
+        short_m.name = "short"
+        # Build a 40-bp high-IC motif
+        rng = np.random.default_rng(19)
+        pwm_long = np.full((4, 40), 0.02 / 3.0)
+        seq_idx = rng.integers(0, 4, size=40)
+        pwm_long[seq_idx, np.arange(40)] = 0.98
+        mhc_long = np.zeros((4, 40))
+        mhc_long[seq_idx, np.arange(40)] = 0.2
+        long_m = Motif(name="long", pwm=pwm_long, mean_hyp_contrib=mhc_long, n_seqlets=100)
+
+        bg = np.array([0.2, 0.3, 0.3, 0.2])
+        ep_uncapped = make_emission_params([short_m, long_m], bg_freqs=bg, seq_weight_cap_len=None)
+        ep_capped = make_emission_params([short_m, long_m], bg_freqs=bg, seq_weight_cap_len=10.0)
+
+        # Short motif (L=4 <= 10) is completely unchanged
+        np.testing.assert_allclose(ep_capped.log_pwms[0, :, :4], ep_uncapped.log_pwms[0, :, :4])
+        # Long motif (L=40 > 10): log_pwms stays <= 0 and LLR vs bg scales by 10/40 = 0.25
+        assert np.all(ep_capped.log_pwms[1, :, :40] <= 0.0)
+        bg_log = np.log(bg)[:, None]
+        llr_uncapped = ep_uncapped.log_pwms[1, :, :40] - bg_log
+        llr_capped = ep_capped.log_pwms[1, :, :40] - bg_log
+        np.testing.assert_allclose(llr_capped, 0.25 * llr_uncapped, atol=1e-12)
+
+        # Fast annotate_batch must match score_matrix + decode with cap & length-neutral
+        am = AttributionMap(
+            sequence="".join("ACGT"[b] for b in rng.integers(0, 4, size=80)),
+            attributions=rng.normal(0, 0.05, (4, 80)),
+        )
+        am.attributions[:, 20:60] += mhc_long
+        dec = ViterbiDecoder(
+            [short_m, long_m],
+            trans_motif=0.05,
+            bg_freqs=bg,
+            seq_weight_cap_len=10.0,
+            background_model="two_state",
+            length_neutral_transitions=True,
+        )
+        ref = dec.annotate(
+            am,
+            sigma2=0.01,
+            sigma2_bg=0.01,
+            bg_freqs=bg,
+            emission_model="gaussian_bayes",
+            attr_mode="hybrid",
+            seq_weight=0.25,
+            sigma2_bg_quiet=0.002,
+        )
+        batch = AttributionBatch(
+            attributions=am.attributions[None].astype(np.float32),
+            base_indices=am.base_indices()[None].astype(np.uint8),
+            sequence_ids=["0"],
+        )
+        fast = dec.annotate_batch(
+            batch,
+            sigma2=0.01,
+            sigma2_bg=0.01,
+            bg_freqs=bg,
+            emission_model="gaussian_bayes",
+            attr_mode="hybrid",
+            seq_weight=0.25,
+            sigma2_bg_quiet=0.002,
+        )[0][1]
+        assert [(a.motif_name, a.start, a.end, a.strand) for a in fast] == [
+            (a.motif_name, a.start, a.end, a.strand) for a in ref
+        ]
+
+    def test_length_neutral_transitions_removes_long_motif_discount(self):
+        short_m = _make_random_motif(L=4, seed=1)
+        ref_m = _make_random_motif(L=8, seed=2)
+        long_m = _make_random_motif(L=50, seed=3)
+        dec_std = ViterbiDecoder(
+            [short_m, ref_m, long_m],
+            trans_motif=0.05,
+            background_model="two_state",
+            length_neutral_transitions=False,
+        )
+        dec_neu = ViterbiDecoder(
+            [short_m, ref_m, long_m],
+            trans_motif=0.05,
+            background_model="two_state",
+            length_neutral_transitions=True,
+            transition_ref_len=8.0,
+        )
+        lta_std, *_, laa, _, _ = dec_std._two_state_trans
+        lta_neu = dec_neu._two_state_trans[0]
+        # Ref length (8 bp) is unchanged; 50 bp loses the 42*|log_aa| free discount
+        np.testing.assert_allclose(lta_neu[1], lta_std[1])
+        np.testing.assert_allclose(lta_neu[2] - lta_std[2], 42.0 * laa)
+        assert lta_neu[2] < lta_std[2] - 2.0
+        # Net transition cost relative to L steps of bg_active is identical across all lengths
+        net_costs = lta_neu - np.array([4.0, 8.0, 50.0]) * laa
+        np.testing.assert_allclose(net_costs, net_costs[0])
 
     def test_fit_student_t_scale_is_outlier_robust(self):
         rng = np.random.default_rng(4)

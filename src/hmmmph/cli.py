@@ -25,6 +25,7 @@ from hmmmph.params import (
     estimate_bg_freqs,
     fit_active_bg_scale,
     fit_alpha_priors,
+    fit_seqlet_coherence,
     fit_sigma2,
     fit_sigma2_bg,
     fit_student_t_scale,
@@ -211,6 +212,28 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     ann.add_argument(
+        "--seq-weight-cap-len",
+        type=float,
+        default=10.0,
+        metavar="BP",
+        help=(
+            "Cap effective sequence LLR scaling for motifs longer than BP by "
+            "interpolating log-PWMs toward background frequencies with weight BP/L. "
+            "Prevents 40–50 bp repeat/composition motifs from firing on sequence alone. "
+            "Set to 0 to disable. Default: 10.0."
+        ),
+    )
+    ann.add_argument(
+        "--length-neutral-transitions",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Compensate the geometric background self-transition cost across motif "
+            "lengths (relative to 8 bp) so long 40–50 bp patterns do not receive a "
+            "multi-nat transition discount over short TF motifs (default: enabled)."
+        ),
+    )
+    ann.add_argument(
         "--pwm-pseudocount",
         type=float,
         default=1.0,
@@ -272,15 +295,31 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Minimum signal-to-noise ratio ||F||²_F / (4 * L * sigma2) for a motif "
             "to be included. Motifs below this threshold have templates too weak to "
-            "discriminate signal from noise. Default: 0.05."
+            "discriminate signal from noise. Raise (e.g. --min-snr 0.25) to also "
+            "exclude low-SNR repeat elements such as Alu. Default: 0.05."
         ),
     )
     ann.add_argument(
         "--min-mean-ic",
         type=float,
-        default=0.0,
+        default=0.4,
         metavar="BITS",
-        help="Minimum mean PWM information content required for a motif to be included.",
+        help=(
+            "Minimum mean PWM information content (bits) required for a motif to be "
+            "included. Filters out diffuse, unmatchable low-IC patterns while keeping "
+            "true TF motifs. Set to 0.0 to disable. Default: 0.4."
+        ),
+    )
+    ann.add_argument(
+        "--min-seqlet-cosine",
+        type=float,
+        default=0.4,
+        metavar="COS",
+        help=(
+            "Minimum median hypothetical cosine similarity between a motif's "
+            "TF-MoDISco seqlet windows and its template. Filters incoherent noise "
+            "clusters. Set to 0.0 to disable. Default: 0.4."
+        ),
     )
     ann.add_argument(
         "--min-informative-cols",
@@ -503,19 +542,27 @@ def _run_annotate(args: argparse.Namespace) -> None:
     ic_tracks = [information_content(m.pwm) for m in decode_motifs]
     mean_ic = np.array([ic.mean() for ic in ic_tracks])
     informative_cols = np.array([(ic >= args.informative_ic_threshold).sum() for ic in ic_tracks])
+    seqlet_coherence = fit_seqlet_coherence(calib_motifs, calib_windows)
     keep_mask = (
         (snr >= args.min_snr)
         & (mean_ic >= args.min_mean_ic)
         & (informative_cols >= args.min_informative_cols)
+        & (seqlet_coherence >= args.min_seqlet_cosine)
     )
     if not keep_mask.all():
         n_dropped = int((~keep_mask).sum())
         if verbose:
+            n_fail_snr = int((snr < args.min_snr).sum())
+            n_fail_ic = int((mean_ic < args.min_mean_ic).sum())
+            n_fail_cols = int((informative_cols < args.min_informative_cols).sum())
+            n_fail_cos = int((seqlet_coherence < args.min_seqlet_cosine).sum())
             print(
                 "  Dropping "
-                f"{n_dropped} motif(s) failing one or more filters: "
-                f"SNR < {args.min_snr}, mean IC < {args.min_mean_ic}, "
-                f"informative cols < {args.min_informative_cols}.",
+                f"{n_dropped}/{len(decode_motifs)} motif(s) failing quality filters "
+                f"(SNR < {args.min_snr}: {n_fail_snr}, "
+                f"mean IC < {args.min_mean_ic}: {n_fail_ic}, "
+                f"informative cols < {args.min_informative_cols}: {n_fail_cols}, "
+                f"seqlet cosine < {args.min_seqlet_cosine}: {n_fail_cos}).",
                 flush=True,
             )
         motifs = [m for m, k in zip(motifs, keep_mask) if k]
@@ -650,14 +697,17 @@ def _run_annotate(args: argparse.Namespace) -> None:
             flush=True,
         )
 
+    seq_weight_cap_len = args.seq_weight_cap_len if args.seq_weight_cap_len > 0.0 else None
     decoder = ViterbiDecoder(
         decode_motifs,
         trans_motif,
         bg_freqs=bg_freqs,
         pwm_pseudocount=args.pwm_pseudocount,
+        seq_weight_cap_len=seq_weight_cap_len,
         background_model=args.background_model,
         expected_quiet_len=args.expected_quiet_len,
         expected_active_len=args.expected_active_len,
+        length_neutral_transitions=args.length_neutral_transitions,
     )
 
     t_decode = time.perf_counter()
@@ -673,6 +723,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             min_alpha=args.min_alpha,
             seq_weight=args.seq_weight,
             pwm_pseudocount=args.pwm_pseudocount,
+            seq_weight_cap_len=seq_weight_cap_len,
             emission_model=args.emission_model,
             attr_mode=args.attr_mode,
             alpha_mu=alpha_mu,

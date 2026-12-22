@@ -106,7 +106,7 @@ uv run ruff check src/ scripts/ tests/
 
 ## Future / deferred ideas
 
-- **Diffuse long patterns in profile heads:** some profile-head TF-MoDISco patterns (e.g. 35–50 bp broad nucleosome/GC-skew or multi-element patterns like `pos_pattern_5`, `pos_pattern_13`, `neg_pattern_0` in K562 PRO-cap) are trimmed aggressively or under-recalled compared to sharp TF cores. Investigating adaptive trimming, multi-scale / diffuse-pattern handling, or per-motif length normalization is the next planned modeling improvement.
+- **Package modularization & bloat cleanup:** split the six largest single-file modules (`viterbi.py`, `report.py`, `emission.py`, `eval.py`, `io.py`, `cli.py`) into clean subpackages while preserving public re-exports and removing redundant fallback helpers now that `numba` and vector SVG rendering are required/default.
 - **Forward-backward posterior decoding:** computing soft per-position state posteriors for calibrated hit confidence scores or EM-style parameter refinement.
 - **Recursive / shorter seqlet extraction:** exploring `recursive_seqlets`-style sub-seqlet decomposition if CWM-trimmed seqlet windows remain flank-contaminated on new assays.
 - **Zero-sum 3-DOF attribution covariance:** explicitly projecting out the per-position mean across the 4 hypothetical channels if mean-centered attribution assays benefit beyond `hybrid` / `projected` modes.

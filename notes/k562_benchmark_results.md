@@ -92,3 +92,21 @@ Measured on Sherlock (`sh04-07n09` baseline vs. `sh04-06n09` optimized, `--worke
 | `report` (Profile, 82 motifs) | 106.8s (28.3s eval, 50.7s plots) | **25.1s** (**2.26s** eval, **3.11s** plots) | **4.26×** | 4,297 MiB → **1,413 MiB** (3.0× ↓) | 32 MB → **11 MB** |
 
 Equivalence vs. unoptimized baseline: **Count** coord Jaccard = `1.000000` (432,033 / 432,033 hits), **Profile** coord Jaccard = `0.999989` (380,054 / 380,054 hits).
+
+---
+
+## 5. Diffuse Profile-Head Pattern Mitigation (`feat/diffuse-patterns`)
+
+Auditing all 82 K562 profile-head patterns revealed four mathematical biases driving overcalling of diffuse/unmatchable 35–50 bp patterns (`pos_pattern_5`, `pos_pattern_13`, `pos_pattern_23`, `neg_pattern_0`, `neg_pattern_17`, `neg_pattern_24`):
+
+1. **Geometric background transition length discount:** `log(pi_m) - L * log(p_aa)` gave 50 bp patterns a `+3.05` nat head start over 8 bp TF motifs. Fixed via `--length-neutral-transitions` (default enabled, compensating `(L - 8) * log_stay`).
+2. **Linear-$L$ sequence LLR bonus:** 49–50 bp repeats/AT-stretches accumulated `+3` to `+8.5` nats of sequence LLR even at `--seq-weight 0.25`. Fixed via `--seq-weight-cap-len 10.0` (interpolating log-PWMs toward `bg_log_freqs` with weight `10 / L`, preserving `log_pwms <= 0` for exact branch-and-bound lazy PWM scoring).
+3. **Outlier-inflated `fit_alpha_priors`:** raw `np.std` blew up to the `1.50` clamp on right-skewed diffuse clusters. Fixed via robust `max(IQR / 1.349, 1.483 * MAD)` scaling.
+4. **Diffuse/incoherent motif quality filtering:** `--min-mean-ic 0.4` + `--min-seqlet-cosine 0.4` (`fit_seqlet_coherence`) cleanly removes all 44 diffuse/incoherent unmatchable profile patterns (keeping 38/82 structured motifs and all 22/22 count motifs, whose minimum mean IC is `0.81` and minimum seqlet cosine is `0.77`).
+
+Full-dataset K562 Profile result (**56,129 peaks × 1,000 bp**, 8 CPUs, `--workers 8 --chunk-size 250`):
+- **`hmmmph annotate`:** `65.0s → 31.5s` (**2,679 seq/s** decode, **2.06× faster**, `1,443 MiB` peak RSS), **387,750 hits** — top 14 motifs by hit count are all crisp 4–14 bp TF/core-promoter motifs (`pos_pattern_0` SP1 `0.999` CWM, `pos_pattern_1` Inr `0.999`, `pos_pattern_12` TATA `0.974` with `91.3%` recall vs. Fi-NeMo's `0.818`, `pos_pattern_3` ETS `0.997`, `pos_pattern_2` NF-Y `1.000`, `pos_pattern_9` GATA `0.999`).
+- **`hmmmph report`:** `25.1s → 16.8s` (`1,417 MiB` peak RSS).
+- **Borderline-pattern audit (`pos_pattern_37`, `pos_pattern_26`, `pos_pattern_35`):**
+  - Dropped spaced/degenerate patterns are cleanly absorbed by core motifs: `pos_pattern_37` (62 seqlets, spaced Inr/ETS/NF-Y + TATA/GATA pair, `mnIC=0.342`) has **100%** any-motif recall and **98.4% (61/62)** with *both* halves individually called, improving window $R^2_\text{proj}$ (`0.738 → 0.844`) and $R^2_\text{hyp}$ (`0.567 → 0.767`); `pos_pattern_26` (239 seqlets, degenerate TATA core in 34 empty flank bases, `mnIC=0.128`) has **97.9%** core absorption by TATA/GATA/Inr with nearly 2× higher $R^2_\text{hyp}$ (`0.210 → 0.407`).
+  - Kept repeat/transcribed elements: `pos_pattern_40` (`SNR=0.422`, `4,527` hits, antisense PRO-cap peak `75.1`, metaplot `cos=0.874`) and `pos_pattern_19` (LINE-1 5′ UTR / YY1, `SNR=3.033`, `6,945` hits, sense PRO-cap peak `24.5`, `cos=0.846`) are genuinely active transcribed elements. `pos_pattern_35` (49 bp Alu repeat, `SNR=0.232` — lowest of the 38 kept motifs — `4,199` hits vs. Fi-NeMo's `5,113`) reflects a real, low-amplitude flanking Alu attribution (`med_alpha=0.341`, per-hit `cos_p=0.858`, `R²_p=0.677`) with flat local PRO-cap signal and does not steal from core TFs (dropping it sends `96.9%` of its spans to background with `<0.002` global $R^2$ change); users wanting to exclude low-SNR repeats can pass `--min-snr 0.25`.

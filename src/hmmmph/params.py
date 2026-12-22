@@ -416,18 +416,74 @@ def fit_alpha_priors(
         arr = np.asarray(vals, dtype=np.float64)
         if mode == "log_normal":
             log_a = np.log(arr)
-            alpha_mu[i] = float(np.median(log_a))
+            med = float(np.median(log_a))
+            alpha_mu[i] = med
             if log_a.size >= 2:
-                # Robust MAD-based scale blended with std, clamped to [lo_sig, hi_sig]
-                std_est = float(np.std(log_a, ddof=1))
-                alpha_sigma[i] = float(np.clip(std_est, lo_sig, hi_sig))
+                q25, q75 = np.percentile(log_a, [25.0, 75.0])
+                iqr_sig = float((q75 - q25) / 1.3489795)
+                mad_sig = float(1.4826022 * np.median(np.abs(log_a - med)))
+                sig_est = max(iqr_sig, mad_sig)
+                if sig_est <= 0.0:
+                    sig_est = float(np.std(log_a, ddof=1))
+                alpha_sigma[i] = float(np.clip(sig_est, lo_sig, hi_sig))
         else:
-            alpha_mu[i] = max(0.2, float(np.median(arr)))
+            med = float(np.median(arr))
+            alpha_mu[i] = max(0.2, med)
             if arr.size >= 2:
-                std_est = float(np.std(arr, ddof=1))
-                alpha_sigma[i] = float(np.clip(std_est, lo_sig, hi_sig))
+                q25, q75 = np.percentile(arr, [25.0, 75.0])
+                iqr_sig = float((q75 - q25) / 1.3489795)
+                mad_sig = float(1.4826022 * np.median(np.abs(arr - med)))
+                sig_est = max(iqr_sig, mad_sig)
+                if sig_est <= 0.0:
+                    sig_est = float(np.std(arr, ddof=1))
+                alpha_sigma[i] = float(np.clip(sig_est, lo_sig, hi_sig))
 
     return alpha_mu, alpha_sigma
+
+
+def fit_seqlet_coherence(
+    motifs: list[Motif],
+    windows: list[tuple[Motif, np.ndarray]],
+) -> np.ndarray:
+    """Estimate per-motif seqlet coherence (median hypothetical cosine similarity).
+
+    For each ``(motif, window)`` pair, computes the cosine similarity between
+    the seqlet's hypothetical attribution window and the motif's mean
+    hypothetical contribution template. Incoherent/diffuse TF-MoDISco clusters
+    exhibit low median cosine similarity (typically < 0.4), whereas crisp TF
+    binding motifs typically exceed 0.75.
+
+    Motifs with no matched seqlet windows default to ``1.0`` so manually
+    constructed motifs without seqlet metadata are not spuriously dropped.
+    """
+    name_to_idx = {m.name: i for i, m in enumerate(motifs)}
+    K = len(motifs)
+    cos_lists: list[list[float]] = [[] for _ in range(K)]
+
+    for motif_inst, window in windows:
+        idx = name_to_idx.get(motif_inst.name)
+        if idx is None:
+            continue
+        template = motif_inst.mean_hyp_contrib
+        if window.shape != template.shape:
+            raise ValueError(
+                f"Window shape {window.shape} does not match motif '{motif_inst.name}' "
+                f"shape {template.shape}"
+            )
+        t_norm = float(np.linalg.norm(template))
+        w_norm = float(np.linalg.norm(window))
+        if t_norm <= 0.0 or w_norm <= 0.0:
+            cos_lists[idx].append(0.0)
+        else:
+            cos_val = float(np.dot(window.ravel(), template.ravel()) / (w_norm * t_norm))
+            if np.isfinite(cos_val):
+                cos_lists[idx].append(cos_val)
+
+    coherence = np.ones(K, dtype=np.float64)
+    for i, vals in enumerate(cos_lists):
+        if vals:
+            coherence[i] = float(np.median(vals))
+    return coherence
 
 
 # Theoretical median(chi^2_d / d) for robust Gaussian-consistent scale estimation.

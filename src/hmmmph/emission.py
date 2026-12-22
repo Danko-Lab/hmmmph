@@ -73,6 +73,7 @@ class EmissionParams:
     sgemm_bucket_w_offsets: np.ndarray
     sgemm_W_hyp: np.ndarray
     sgemm_W_proj: np.ndarray
+    seq_weight_cap_len: float | None = None
 
 
 def smooth_pwm(
@@ -214,10 +215,18 @@ def _build_sgemm_buckets(
     )
 
 
+def _normalize_cap_len(seq_weight_cap_len: float | None) -> float | None:
+    """Normalize *seq_weight_cap_len* so ``None`` or ``<= 0`` disables capping."""
+    if seq_weight_cap_len is None or seq_weight_cap_len <= 0.0:
+        return None
+    return float(seq_weight_cap_len)
+
+
 def make_emission_params(
     motifs: list[Motif],
     bg_freqs: np.ndarray | None = None,
     pwm_pseudocount: float = 1.0,
+    seq_weight_cap_len: float | None = None,
 ) -> EmissionParams:
     """Pack motif templates, smoothed log-PWMs, lengths, and length groups.
 
@@ -225,12 +234,21 @@ def make_emission_params(
     a motif list into dense numeric arrays. Motifs with shorter lengths occupy
     only the leading ``:L`` columns of the packed arrays; padded columns are
     never read because each motif carries its own length.
+
+    When *seq_weight_cap_len* is positive, motifs longer than *seq_weight_cap_len*
+    have their log-PWMs interpolated toward ``log(bg_freqs)`` with weight
+    ``gamma = seq_weight_cap_len / L``. Because background emits
+    ``seq_weight * log(bg_freqs)``, this keeps ``log_pwms <= 0`` (preserving
+    exact branch-and-bound lazy PWM scoring) while bounding each motif's net
+    sequence LLR to ``seq_weight * (seq_weight_cap_len / L) * (log_pwm - log_bg)``.
     """
     if bg_freqs is None:
         bg = np.full(4, 0.25, dtype=np.float64)
     else:
         bg = np.asarray(bg_freqs, dtype=np.float64)
         bg = bg / bg.sum()
+    bg_log = np.log(np.clip(bg, 1e-9, 1.0))
+    cap_len = _normalize_cap_len(seq_weight_cap_len)
 
     K = len(motifs)
     max_len = max((m.length for m in motifs), default=0)
@@ -254,7 +272,11 @@ def make_emission_params(
             n_seqlets=motif.n_seqlets,
             pseudocount=pwm_pseudocount,
         )
-        log_pwms[m, :, :L] = np.log(pwm_smooth)
+        lp = np.log(pwm_smooth)
+        if cap_len is not None and L > cap_len:
+            gamma = cap_len / float(L)
+            lp = gamma * lp + (1.0 - gamma) * bg_log[:, None]
+        log_pwms[m, :, :L] = lp
         col_hyp_sq[m, :L] = (templates[m, :, :L] ** 2).sum(axis=0)
         col_proj_sq[m, :L] = (contrib_templates[m, :, :L] ** 2).sum(axis=0)
         f_sq_norms[m] = float(col_hyp_sq[m, :L].sum())
@@ -296,6 +318,7 @@ def make_emission_params(
         sgemm_bucket_w_offsets=sgemm_w_off,
         sgemm_W_hyp=sgemm_W_hyp,
         sgemm_W_proj=sgemm_W_proj,
+        seq_weight_cap_len=cap_len,
     )
 
 
@@ -520,6 +543,7 @@ def _motif_score_track_cached(
     bg_freqs: np.ndarray | None = None,
     pwm_pseudocount: float = 1.0,
     seq_weight: float = 1.0,
+    seq_weight_cap_len: float | None = None,
     allow_negative_alpha: bool = False,
     min_alpha: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -551,6 +575,18 @@ def _motif_score_track_cached(
             n_seqlets=motif.n_seqlets,
             pwm_pseudocount=pwm_pseudocount,
         )  # (N-L+1,)
+        cap_len = _normalize_cap_len(seq_weight_cap_len)
+        if cap_len is not None and L > cap_len:
+            bg_arr = (
+                np.full(4, 0.25, dtype=np.float64)
+                if bg_freqs is None
+                else np.asarray(bg_freqs, dtype=np.float64)
+            )
+            bg_arr = bg_arr / bg_arr.sum()
+            bg_log = np.log(np.clip(bg_arr, 1e-9, 1.0))
+            log_bg_win = bg_log[base_windows].sum(axis=1)
+            gamma = cap_len / float(L)
+            log_seq = gamma * log_seq + (1.0 - gamma) * log_bg_win
         scores = seq_weight * log_seq + log_attr
     else:
         scores = log_attr
@@ -651,6 +687,7 @@ def _score_motif_rows_numpy(
     bg_freqs: np.ndarray | None = None,
     pwm_pseudocount: float = 1.0,
     seq_weight: float = 1.0,
+    seq_weight_cap_len: float | None = None,
     allow_negative_alpha: bool = False,
     min_alpha: float = 0.0,
 ) -> None:
@@ -676,6 +713,7 @@ def _score_motif_rows_numpy(
                 bg_freqs=bg_freqs,
                 pwm_pseudocount=pwm_pseudocount,
                 seq_weight=seq_weight,
+                seq_weight_cap_len=seq_weight_cap_len,
                 allow_negative_alpha=allow_negative_alpha,
                 min_alpha=min_alpha,
             )
@@ -697,6 +735,7 @@ def motif_score_track(
     bg_freqs: np.ndarray | None = None,
     pwm_pseudocount: float = 1.0,
     seq_weight: float = 1.0,
+    seq_weight_cap_len: float | None = None,
     allow_negative_alpha: bool = False,
     min_alpha: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -763,6 +802,7 @@ def motif_score_track(
         bg_freqs=bg_freqs,
         pwm_pseudocount=pwm_pseudocount,
         seq_weight=seq_weight,
+        seq_weight_cap_len=seq_weight_cap_len,
         allow_negative_alpha=allow_negative_alpha,
         min_alpha=min_alpha,
     )
@@ -1346,6 +1386,7 @@ def score_matrix_arrays(
     *,
     pwm_pseudocount: float = 1.0,
     seq_weight: float = 1.0,
+    seq_weight_cap_len: float | None = None,
     allow_negative_alpha: bool = False,
     min_alpha: float = 0.0,
     emission_model: str = "gaussian",
@@ -1365,6 +1406,7 @@ def score_matrix_arrays(
     """Array-native emission score computation supporting reusable scratch buffers."""
     if seq_weight < 0.0:
         raise ValueError(f"seq_weight must be non-negative; got {seq_weight}")
+    cap_len = _normalize_cap_len(seq_weight_cap_len)
     if emission_model not in VALID_EMISSION_MODELS:
         raise ValueError(
             f"emission_model must be one of {VALID_EMISSION_MODELS}; got {emission_model!r}"
@@ -1428,6 +1470,7 @@ def score_matrix_arrays(
             if (
                 emission_params is not None
                 and emission_params.pwm_pseudocount == float(pwm_pseudocount)
+                and emission_params.seq_weight_cap_len == cap_len
                 and np.allclose(emission_params.bg_freqs, bg_arr)
             ):
                 params = emission_params
@@ -1436,6 +1479,7 @@ def score_matrix_arrays(
                     motifs,
                     bg_freqs=bg_arr,
                     pwm_pseudocount=pwm_pseudocount,
+                    seq_weight_cap_len=cap_len,
                 )
             sq_sums_by_length = _sliding_sq_sums_by_length(attr_f64, params.unique_lengths)
             _score_matrix_numba_kernel(
@@ -1466,6 +1510,7 @@ def score_matrix_arrays(
                 bg_freqs=bg_arr,
                 pwm_pseudocount=pwm_pseudocount,
                 seq_weight=seq_weight,
+                seq_weight_cap_len=cap_len,
                 allow_negative_alpha=allow_negative_alpha,
                 min_alpha=min_alpha,
             )
@@ -1564,6 +1609,7 @@ def score_matrix_arrays(
     if (
         emission_params is not None
         and emission_params.pwm_pseudocount == float(pwm_pseudocount)
+        and emission_params.seq_weight_cap_len == cap_len
         and np.allclose(emission_params.bg_freqs, bg_arr)
     ):
         params = emission_params
@@ -1572,6 +1618,7 @@ def score_matrix_arrays(
             motifs,
             bg_freqs=bg_arr,
             pwm_pseudocount=pwm_pseudocount,
+            seq_weight_cap_len=cap_len,
         )
 
     if emission_model == "gaussian_bayes":
@@ -1663,6 +1710,7 @@ def score_matrix(
     *,
     pwm_pseudocount: float = 1.0,
     seq_weight: float = 1.0,
+    seq_weight_cap_len: float | None = None,
     allow_negative_alpha: bool = False,
     min_alpha: float = 0.0,
     emission_model: str = "gaussian",
@@ -1689,6 +1737,7 @@ def score_matrix(
         emission_params=emission_params,
         pwm_pseudocount=pwm_pseudocount,
         seq_weight=seq_weight,
+        seq_weight_cap_len=seq_weight_cap_len,
         allow_negative_alpha=allow_negative_alpha,
         min_alpha=min_alpha,
         emission_model=emission_model,
