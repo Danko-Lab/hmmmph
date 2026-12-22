@@ -125,18 +125,18 @@ class TestFilterNegativeAlpha:
         if neg_anns:
             assert len(anns_filtered) < len(anns_unfiltered)
 
-    def test_filter_is_subset_of_unfiltered(self):
-        """filter=True result must be a subset of filter=False result."""
+    def test_filter_enforced_inside_dp_recovers_positive_hits(self):
+        """filter_negative_alpha=True prevents negative hits from shadowing positive ones."""
         motif = _make_motif(L=5, seed=2)
         am = _make_planted_attr_map(motif, planted=4, N=25, true_alpha=3.0)
         anns_on = annotate(am, [motif], trans_motif=0.1, sigma2=0.01, sigma2_bg=1.0,
                            filter_negative_alpha=True)
         anns_off = annotate(am, [motif], trans_motif=0.1, sigma2=0.01, sigma2_bg=1.0,
                             filter_negative_alpha=False)
-        on_spans = {(a.start, a.end) for a in anns_on}
-        off_spans = {(a.start, a.end) for a in anns_off}
-        assert on_spans <= off_spans
         assert all(a.alpha > 0 for a in anns_on)
+        assert any(a.start == 4 and a.end == 9 for a in anns_on)
+        # Unfiltered may include negative-alpha calls that were disallowed inside DP
+        assert len(anns_off) >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -260,13 +260,32 @@ class TestParser:
             "annotate",
             "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
         ])
+        assert args.revcomp is True
+        assert args.seq_weight == 1.0
+        assert args.pwm_pseudocount == 1.0
+        assert args.uniform_bg_freqs is False
         assert args.min_snr == 0.05
         assert args.min_alpha == 0.0
         assert args.min_mean_ic == 0.0
         assert args.min_informative_cols == 0
         assert args.informative_ic_threshold == 0.5
-        assert args.sigma2_cwm_trim_threshold == 0.3
+        assert args.sigma2_cwm_trim_threshold is None
         assert args.decode_cwm_trim_threshold == 0.3
+
+    def test_phase1_cli_flags(self):
+        parser = _build_parser()
+        args = parser.parse_args([
+            "annotate",
+            "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "out.tsv",
+            "--no-revcomp",
+            "--seq-weight", "0.25",
+            "--pwm-pseudocount", "2.5",
+            "--uniform-bg-freqs",
+        ])
+        assert args.revcomp is False
+        assert args.seq_weight == 0.25
+        assert args.pwm_pseudocount == 2.5
+        assert args.uniform_bg_freqs is True
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
@@ -373,7 +392,7 @@ class TestRunAnnotate:
         ])
         _run_annotate(args)
         lines = out.read_text().splitlines()
-        assert lines[0] == "sequence_id\tmotif_name\tstart\tend\talpha\tlog_score"
+        assert lines[0] == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
 
     def test_annotations_are_valid(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path)
@@ -390,11 +409,12 @@ class TestRunAnnotate:
         expected_names = {m.name for m in load_motifs(h5)}
         for line in lines:
             parts = line.split("\t")
-            assert len(parts) == 6
+            assert len(parts) == 7
             assert parts[1] in expected_names
-            assert int(parts[2]) >= 0
-            assert int(parts[3]) > int(parts[2])
-            assert float(parts[4]) > 0  # alpha > 0 (negative alpha filtered)
+            assert parts[2] in ("+", "-")
+            assert int(parts[3]) >= 0
+            assert int(parts[4]) > int(parts[3])
+            assert float(parts[5]) > 0  # alpha > 0 (negative alpha filtered)
 
     def test_indices_subset(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path, n=10)
@@ -435,7 +455,7 @@ class TestRunAnnotate:
         ])
         _run_annotate(args)
         lines = out.read_text().splitlines()[1:]
-        assert all(float(line.split("\t")[4]) >= 2.0 for line in lines)
+        assert all(float(line.split("\t")[5]) >= 2.0 for line in lines)
 
     def test_only_pos_patterns(self, tmp_path):
         """--pattern-groups pos_patterns should restrict motif loading."""
@@ -569,3 +589,100 @@ class TestRunAnnotate:
             pytest.skip("multiprocessing semaphores unavailable in this environment")
 
         assert out1.read_text() == out2.read_text()
+
+    def test_revcomp_cli_recovers_minus_strand_motif(self, tmp_path):
+        """Default --revcomp recovers a reverse-complement planted motif on '-' strand."""
+        motif = _make_motif(L=6, seed=17)
+        rc_motif = motif.reverse_complement()
+        planted = 12
+        attr_maps = [
+            _make_planted_attr_map(rc_motif, planted=planted, N=40, true_alpha=4.0, seed=s)
+            for s in range(3)
+        ]
+        h5_path = tmp_path / "motifs.h5"
+        attr_path = tmp_path / "attr.npz"
+        ohe_path = tmp_path / "ohe.npz"
+        out_rc = tmp_path / "out_rc.tsv"
+        out_fwd = tmp_path / "out_fwd.tsv"
+        _write_synthetic_h5(h5_path, [motif])
+        _write_synthetic_npz(attr_path, ohe_path, attr_maps)
+
+        parser = _build_parser()
+        _run_annotate(
+            parser.parse_args([
+                "annotate",
+                "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
+                "--output", str(out_rc),
+            ])
+        )
+        _run_annotate(
+            parser.parse_args([
+                "annotate",
+                "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
+                "--output", str(out_fwd),
+                "--no-revcomp",
+            ])
+        )
+        rc_rows = [line.split("\t") for line in out_rc.read_text().splitlines()[1:]]
+        fwd_rows = [line.split("\t") for line in out_fwd.read_text().splitlines()[1:]]
+        assert any(r[2] == "-" and int(r[3]) == planted for r in rc_rows)
+        assert not any(r[2] == "-" for r in fwd_rows)
+
+    def test_trim_before_filter_preserves_short_padded_motif(self, tmp_path):
+        """A short 3 bp core motif padded to 30 bp must survive IC/SNR filters after trimming."""
+        L_pad = 30
+        core_start, core_end = 13, 16
+        pwm = np.full((4, L_pad), 0.25)
+        pwm[:, core_start:core_end] = 0.01
+        pwm[0, 13] = 0.97  # A
+        pwm[1, 14] = 0.97  # C
+        pwm[2, 15] = 0.97  # G
+        mhc = np.zeros((4, L_pad))
+        mhc[0, 13] = 2.0
+        mhc[1, 14] = 2.0
+        mhc[2, 15] = 2.0
+        contrib = np.zeros((L_pad, 4))
+        contrib[core_start:core_end, :] = np.abs(mhc[:, core_start:core_end]).T
+
+        rng = np.random.default_rng(7)
+        h5_path = tmp_path / "short.h5"
+        with h5py.File(h5_path, "w") as f:
+            pg = f.create_group("pos_patterns/pattern_0")
+            pg.create_dataset("sequence", data=pwm.T)
+            pg.create_dataset("hypothetical_contribs", data=mhc.T)
+            pg.create_dataset("contrib_scores", data=contrib)
+            # Tight noise on core, noisy flanks
+            hyp = rng.standard_normal((15, L_pad, 4)) * 0.2
+            hyp[:, core_start:core_end, :] = mhc[:, core_start:core_end].T + (
+                rng.standard_normal((15, 3, 4)) * 0.1
+            )
+            pg.create_dataset("seqlets/hypothetical_contribs", data=hyp)
+
+        core_motif = Motif(
+            name="core",
+            pwm=pwm[:, core_start:core_end],
+            mean_hyp_contrib=mhc[:, core_start:core_end],
+        )
+        attr_maps = [
+            _make_planted_attr_map(core_motif, planted=10, N=30, true_alpha=2.0, seed=s)
+            for s in range(3)
+        ]
+        attr_path = tmp_path / "attr.npz"
+        ohe_path = tmp_path / "ohe.npz"
+        out_path = tmp_path / "out.tsv"
+        _write_synthetic_npz(attr_path, ohe_path, attr_maps)
+
+        # Untrimmed mean IC is ~0.18 bits, trimmed core mean IC is ~1.8 bits.
+        # Requiring min-mean-ic=1.0 only passes when filtering runs AFTER trimming.
+        parser = _build_parser()
+        _run_annotate(
+            parser.parse_args([
+                "annotate",
+                "--motifs", str(h5_path), "--attr", str(attr_path), "--ohe", str(ohe_path),
+                "--output", str(out_path),
+                "--min-mean-ic", "1.0",
+                "--min-snr", "0.2",
+            ])
+        )
+        rows = [line.split("\t") for line in out_path.read_text().splitlines()[1:]]
+        assert any(int(r[3]) == 10 and int(r[4]) == 13 for r in rows)

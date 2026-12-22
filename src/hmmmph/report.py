@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import io
 from collections import defaultdict
 from datetime import date as _date
@@ -438,42 +439,55 @@ def write_report(
     motifs_path: str | Path,
     output_path: str | Path,
     pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
+    n_seqs_total: int | None = None,
 ) -> None:
     """Generate a self-contained HTML report from hmmmph annotation results.
 
     Parameters
     ----------
     annotations_path:
-        TSV file produced by ``hmmmph annotate``.
+        TSV file produced by ``hmmmph annotate`` (supports both 7-column
+        strand-aware TSVs and legacy 6-column TSVs).
     motifs_path:
         TFModisco HDF5 file used during annotation.
     output_path:
         Destination ``.html`` file (created or overwritten).
     pattern_groups:
         HDF5 groups to load motif logos from.
+    n_seqs_total:
+        Optional total number of input sequences evaluated (including
+        sequences with zero annotations). If None, falls back to the number
+        of annotated sequences present in the TSV.
     """
     # ── parse TSV ─────────────────────────────────────────────────────────────
     alphas_by_motif: dict[str, list[float]] = defaultdict(list)
     seqs_by_motif: dict[str, set[str]] = defaultdict(set)
     hits_per_seq_by_motif: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    decoded_len_by_motif: dict[str, int] = {}
     all_seq_ids: set[str] = set()
 
-    with open(annotations_path) as fh:
-        fh.readline()  # skip header
-        for line in fh:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 5:
+    with open(annotations_path, newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            seq_id = row.get("sequence_id")
+            motif_name = row.get("motif_name")
+            alpha_str = row.get("alpha")
+            if not seq_id or not motif_name or alpha_str is None:
                 continue
-            seq_id, motif_name, _start, _end, alpha_str = parts[:5]
             all_seq_ids.add(seq_id)
             alphas_by_motif[motif_name].append(float(alpha_str))
             seqs_by_motif[motif_name].add(seq_id)
             hits_per_seq_by_motif[motif_name][seq_id] += 1
+            if motif_name not in decoded_len_by_motif:
+                start_str = row.get("start")
+                end_str = row.get("end")
+                if start_str is not None and end_str is not None:
+                    decoded_len_by_motif[motif_name] = int(end_str) - int(start_str)
 
-    n_seqs_total = len(all_seq_ids)
-    seqs_annotated = set().union(*seqs_by_motif.values()) if seqs_by_motif else set()
+    n_seqs_annotated = len(all_seq_ids)
+    total_seqs = n_seqs_total if n_seqs_total is not None else n_seqs_annotated
     total_annotations = sum(len(v) for v in alphas_by_motif.values())
-    annotations_per_seq = total_annotations / n_seqs_total if n_seqs_total else 0.0
+    annotations_per_seq = total_annotations / total_seqs if total_seqs else 0.0
 
     # ── load motifs and seqlet counts ─────────────────────────────────────────
     motifs = load_motifs(motifs_path, pattern_groups=pattern_groups)
@@ -490,7 +504,7 @@ def write_report(
         hit_count = len(alphas)
         seq_count = len(seqs_by_motif.get(m.name, set()))
         n_seqlets = seqlet_counts.get(m.name, 0)
-        hits_per_seq = hit_count / n_seqs_total if n_seqs_total else 0.0
+        hits_per_seq = hit_count / total_seqs if total_seqs else 0.0
 
         if n_seqlets > 0:
             hs_ratio = hit_count / n_seqlets
@@ -508,7 +522,7 @@ def write_report(
         summary_rows.append(
             dict(
                 name=m.name,
-                motif_length=m.length,
+                motif_length=decoded_len_by_motif.get(m.name, m.length),
                 logo_b64=_logo_b64(contrib_scores.get(m.name, m.mean_hyp_contrib)),
                 hit_count=hit_count,
                 seqlet_count=n_seqlets,
@@ -517,7 +531,7 @@ def write_report(
                 hs_ratio_flag=hs_ratio_flag,
                 hits_per_seq=hits_per_seq,
                 seq_count=seq_count,
-                seq_pct=f"{100 * seq_count / n_seqs_total:.1f}" if n_seqs_total else "0.0",
+                seq_pct=f"{100 * seq_count / total_seqs:.1f}" if total_seqs else "0.0",
                 mean_alpha=float(alphas.mean()) if hit_count else 0.0,
                 median_alpha=float(np.median(alphas)) if hit_count else 0.0,
                 alpha_p25=alpha_p25,
@@ -583,9 +597,9 @@ def write_report(
     html = Template(_TEMPLATE).render(
         date=_date.today().isoformat(),
         n_motifs=n,
-        n_seqs_total=n_seqs_total,
+        n_seqs_total=total_seqs,
         total_annotations=total_annotations,
-        n_seqs_annotated=len(seqs_annotated),
+        n_seqs_annotated=n_seqs_annotated,
         annotations_per_seq=annotations_per_seq,
         total_seqlets=total_seqlets,
         overall_hits_per_seqlet=overall_hits_per_seqlet,

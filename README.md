@@ -54,24 +54,28 @@ hmmmph annotate \
   --verbose                  # progress bar + timing
 
 # options
+#   --revcomp / --no-revcomp include reverse-complement motif states (default: --revcomp)
 #   --expected-gap 20.0      expected bp between motif instances (default: 20)
 #   --pattern-groups pos_patterns neg_patterns
 #   --indices 0 1 2          annotate a subset of sequences
-#   --keep-negative-alpha    retain anti-pattern hits (filtered by default)
-#   --min-alpha A            require alpha >= A after positive-alpha filtering (default: 0.0)
+#   --keep-negative-alpha    allow alpha <= 0 placements during decoding (disallowed by default)
+#   --min-alpha A            enforce alpha >= A inside emission scoring (default: 0.0)
+#   --seq-weight W           weight on motif/background sequence log-probs (default: 1.0)
+#   --pwm-pseudocount C      Dirichlet pseudocount for PWM smoothing (default: 1.0)
+#   --uniform-bg-freqs       use uniform 0.25 base freqs instead of empirical --ohe freqs
 #   --sigma2-floor-frac 1.0  floor per-motif sigma2 at FRAC * sigma2_bg (default: 1.0)
-#   --sigma2-cwm-trim-threshold 0.3
-#                            crop seqlet windows to CWM support for sigma2 fitting only
 #   --decode-cwm-trim-threshold 0.3
-#                            crop motifs to CWM/contrib support for decoding
+#                            crop motifs to CWM/contrib support for decoding & calibration
+#   --sigma2-cwm-trim-threshold FRAC
+#                            optional override for sigma2 calibration cropping only
 #   --min-snr 0.05           drop motifs with ||F||²/(4·L·sigma2) below threshold (default: 0.05)
 #   --min-mean-ic X          drop low-information PWMs by mean information content
 #   --min-informative-cols N require at least N columns above --informative-ic-threshold
 #   --workers N              parallel worker processes (default: 1)
-#   --chunk-size N           sequences per worker task when --workers > 1 (default: 32)
+#   --chunk-size N           sequences per worker task when --workers > 1 (default: 1)
 ```
 
-Output is a TSV with columns: `sequence_id`, `motif_name`, `start`, `end`, `alpha`, `log_score`.
+Output is a TSV with columns: `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score`.
 
 Generate a self-contained HTML report from the annotations:
 

@@ -36,25 +36,35 @@ def make_sigma2_calibration_inputs(
     motifs: list[Motif],
     windows: list[tuple[Motif, np.ndarray]],
     threshold: float = 0.3,
+    spans: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[list[Motif], list[tuple[Motif, np.ndarray]], dict[str, tuple[int, int]]]:
     """Crop motifs and seqlet windows for sigma2 fitting only.
 
     The returned motif list preserves input order and motif names, so fitted
     sigma2 values remain aligned with the original motifs. The input motifs and
     windows are never mutated.
+
+    If *spans* is provided, each motif is cropped to ``spans[motif.name]``
+    (allowing calibration to match the exact decode-time trim span); otherwise
+    spans are derived from :func:`cwm_support_span` using *threshold*.
     """
-    spans: dict[str, tuple[int, int]] = {}
+    resolved_spans: dict[str, tuple[int, int]] = {}
     cropped_motifs: list[Motif] = []
 
     for motif in motifs:
-        span = (0, motif.length) if threshold <= 0.0 else cwm_support_span(motif, threshold)
+        if spans is not None and motif.name in spans:
+            span = spans[motif.name]
+        else:
+            span = (0, motif.length) if threshold <= 0.0 else cwm_support_span(motif, threshold)
         start, end = span
-        spans[motif.name] = span
+        resolved_spans[motif.name] = span
         cropped_motifs.append(
             Motif(
                 name=motif.name,
                 pwm=motif.pwm[:, start:end].copy(),
                 mean_hyp_contrib=motif.mean_hyp_contrib[:, start:end].copy(),
+                strand=motif.strand,
+                n_seqlets=motif.n_seqlets,
             )
         )
 
@@ -69,7 +79,7 @@ def make_sigma2_calibration_inputs(
         cropped_motif = cropped_by_name.get(motif.name)
         if cropped_motif is None:
             continue
-        start, end = spans[motif.name]
+        start, end = resolved_spans[motif.name]
         cropped_windows.append((cropped_motif, window[:, start:end].copy()))
 
-    return cropped_motifs, cropped_windows, spans
+    return cropped_motifs, cropped_windows, resolved_spans

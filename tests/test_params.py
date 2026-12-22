@@ -4,11 +4,13 @@ import pytest
 from hmmmph.params import (
     HMMParams,
     _residual_sq_norm,
+    estimate_bg_freqs,
     fit_sigma2,
     fit_sigma2_bg,
     make_trans_motif,
+    sample_bg_windows,
 )
-from hmmmph.types import Motif
+from hmmmph.types import AttributionMap, Motif
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -314,3 +316,22 @@ class TestHMMParams:
             trans_motif=make_trans_motif(motifs, expected_gap=20.0),
         )
         p.validate(K=len(motifs))
+
+
+class TestEstimateBgFreqsAndSampling:
+    def test_estimate_bg_freqs_gc_rich(self):
+        am = AttributionMap(sequence="GGGGCCCCAT", attributions=np.zeros((4, 10)))
+        freqs = estimate_bg_freqs([am], pseudocount=0.0)
+        np.testing.assert_allclose(freqs, [0.1, 0.4, 0.4, 0.1])
+
+    def test_estimate_bg_freqs_empty_returns_uniform(self):
+        np.testing.assert_allclose(estimate_bg_freqs([]), [0.25, 0.25, 0.25, 0.25])
+
+    def test_sample_bg_windows_variable_lengths_and_cap(self):
+        am1 = AttributionMap(sequence="ACGT", attributions=np.ones((4, 4)))
+        am2 = AttributionMap(sequence="ACGTACGT", attributions=np.full((4, 8), 2.0))
+        all_w = sample_bg_windows([am1, am2], max_windows=100)
+        assert len(all_w) == 12
+        capped = sample_bg_windows([am1, am2], max_windows=5, seed=7)
+        assert len(capped) == 5
+        assert all(w.shape == (4,) for w in capped)

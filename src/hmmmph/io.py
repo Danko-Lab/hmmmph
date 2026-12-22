@@ -88,11 +88,19 @@ def load_motifs(
                 # Pattern arrays are (L, 4) — transpose to (4, L)
                 pwm = np.array(p["sequence"], dtype=np.float64).T
                 mhc = np.array(p["hypothetical_contribs"], dtype=np.float64).T
+                n_seqlets: int | None = None
+                seqlets_grp = p.get("seqlets")
+                if seqlets_grp is not None:
+                    if "example_idx" in seqlets_grp:
+                        n_seqlets = int(seqlets_grp["example_idx"].shape[0])
+                    elif "hypothetical_contribs" in seqlets_grp:
+                        n_seqlets = int(seqlets_grp["hypothetical_contribs"].shape[0])
                 motifs.append(
                     Motif(
                         name=f"{prefix}_{pattern_key}",
                         pwm=pwm,
                         mean_hyp_contrib=mhc,
+                        n_seqlets=n_seqlets,
                     )
                 )
     return motifs
@@ -183,6 +191,8 @@ def trim_motifs_by_contrib_scores(
                 name=motif.name,
                 pwm=motif.pwm[:, start:end].copy(),
                 mean_hyp_contrib=motif.mean_hyp_contrib[:, start:end].copy(),
+                strand=motif.strand,
+                n_seqlets=motif.n_seqlets,
             )
         )
 
@@ -343,6 +353,38 @@ def load_seqlet_counts(
     return counts
 
 
+def is_projected_attribution_array(
+    attr_data: np.ndarray,
+    ohe_data: np.ndarray,
+    max_examples: int = 64,
+) -> bool:
+    """Return True if *attr_data* looks like OHE-masked projected attributions.
+
+    Projected (actual) contribution arrays are nonzero only on the observed
+    base channel (``ohe_data != 0``) and identically zero on the three
+    unobserved channels. Dense hypothetical contribution arrays carry nonzero
+    counterfactual scores on the unobserved channels.
+    """
+    if attr_data.shape[0] == 0 or attr_data.shape[2] == 0:
+        return False
+
+    n_check = min(attr_data.shape[0], max_examples)
+    attr_sample = attr_data[:n_check]
+    ohe_sample = ohe_data[:n_check]
+
+    on_mask = ohe_sample != 0
+    off_mask = ~on_mask
+    if not np.any(on_mask) or not np.any(off_mask):
+        return False
+
+    has_on_signal = bool(np.any(attr_sample[on_mask] != 0.0))
+    if not has_on_signal:
+        return False
+
+    off_zero_frac = float(np.mean(attr_sample[off_mask] == 0.0))
+    return off_zero_frac > 0.99
+
+
 def load_attribution_maps(
     attr_path: str | Path,
     ohe_path: str | Path,
@@ -392,6 +434,15 @@ def load_attribution_maps(
         attr_data = attr_data[indices]
         ohe_data = ohe_data[indices]
 
+    if is_projected_attribution_array(attr_data, ohe_data):
+        print(
+            f"Warning: attr file '{attr_path}' appears to contain OHE-masked "
+            "projected contribution scores (unobserved channels are >99% zero), "
+            "whereas motif templates use dense hypothetical_contribs. Pass dense "
+            "hypothetical attribution maps to match the current emission model.",
+            file=sys.stderr,
+        )
+
     maps: list[AttributionMap] = []
     for attr, ohe in zip(attr_data, ohe_data):
         base_idx = ohe.argmax(axis=0)  # (N,) int
@@ -421,14 +472,14 @@ def write_annotations(
 
     Output columns
     --------------
-    sequence_id, motif_name, start, end, alpha, log_score
+    sequence_id, motif_name, strand, start, end, alpha, log_score
     """
     path = Path(path)
     with path.open("w") as fh:
-        fh.write("sequence_id\tmotif_name\tstart\tend\talpha\tlog_score\n")
-        for seq_id, annotations in results:
-            for ann in annotations:
+        fh.write("sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n")
+        for seq_id, seq_anns in results:
+            for ann in seq_anns:
                 fh.write(
-                    f"{seq_id}\t{ann.motif_name}\t{ann.start}\t{ann.end}"
+                    f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
                     f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}\n"
                 )

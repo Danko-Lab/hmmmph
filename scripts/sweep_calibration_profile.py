@@ -36,11 +36,13 @@ from hmmmph.io import (
 from hmmmph.params import (
     HMMParams,
     apply_sigma2_floor,
+    estimate_bg_freqs,
     fit_sigma2,
     fit_sigma2_bg,
     make_trans_motif,
+    sample_bg_windows,
 )
-from hmmmph.types import Annotation, AttributionMap, Motif
+from hmmmph.types import Annotation, AttributionMap, Motif, expand_revcomp_motifs
 from hmmmph.viterbi import ViterbiDecoder
 
 T = TypeVar("T")
@@ -48,7 +50,10 @@ T = TypeVar("T")
 _WORKER_DECODER: ViterbiDecoder | None = None
 _WORKER_SIGMA2: np.ndarray | None = None
 _WORKER_SIGMA2_BG: float | None = None
+_WORKER_BG_FREQS: np.ndarray | None = None
 _WORKER_FILTER_NEGATIVE_ALPHA = True
+_WORKER_SEQ_WEIGHT = 1.0
+_WORKER_PWM_PSEUDOCOUNT = 1.0
 
 
 def _sample_bg_windows(
@@ -56,18 +61,8 @@ def _sample_bg_windows(
     max_windows: int = 20_000,
     seed: int = 0,
 ) -> list[np.ndarray]:
-    """Match the CLI's current global-random background sampling."""
-    rng = np.random.default_rng(seed)
-    all_positions = []
-    for map_idx, am in enumerate(attr_maps):
-        for col in range(am.length):
-            all_positions.append((map_idx, col))
-
-    if len(all_positions) > max_windows:
-        chosen = rng.choice(len(all_positions), size=max_windows, replace=False)
-        all_positions = [all_positions[i] for i in chosen]
-
-    return [attr_maps[map_idx].attributions[:, col] for map_idx, col in all_positions]
+    """Match the CLI's global-random background sampling."""
+    return sample_bg_windows(attr_maps, max_windows=max_windows, seed=seed)
 
 
 def _positive_int(value: str) -> int:
@@ -95,18 +90,32 @@ def _init_decode_worker(
     trans_motif: np.ndarray,
     sigma2: np.ndarray,
     sigma2_bg: float,
+    bg_freqs: np.ndarray,
     filter_negative_alpha: bool,
+    seq_weight: float,
+    pwm_pseudocount: float,
 ) -> None:
     """Initialize decode state once per worker process."""
     global _WORKER_DECODER
     global _WORKER_SIGMA2
     global _WORKER_SIGMA2_BG
+    global _WORKER_BG_FREQS
     global _WORKER_FILTER_NEGATIVE_ALPHA
+    global _WORKER_SEQ_WEIGHT
+    global _WORKER_PWM_PSEUDOCOUNT
 
-    _WORKER_DECODER = ViterbiDecoder(motifs, trans_motif)
+    _WORKER_DECODER = ViterbiDecoder(
+        motifs,
+        trans_motif,
+        bg_freqs=bg_freqs,
+        pwm_pseudocount=pwm_pseudocount,
+    )
     _WORKER_SIGMA2 = sigma2
     _WORKER_SIGMA2_BG = sigma2_bg
+    _WORKER_BG_FREQS = bg_freqs
     _WORKER_FILTER_NEGATIVE_ALPHA = filter_negative_alpha
+    _WORKER_SEQ_WEIGHT = seq_weight
+    _WORKER_PWM_PSEUDOCOUNT = pwm_pseudocount
 
 
 def _decode_chunk(
@@ -124,8 +133,11 @@ def _decode_chunk(
                 am,
                 sigma2=_WORKER_SIGMA2,
                 sigma2_bg=_WORKER_SIGMA2_BG,
+                bg_freqs=_WORKER_BG_FREQS,
                 filter_negative_alpha=_WORKER_FILTER_NEGATIVE_ALPHA,
                 min_alpha=0.0,
+                seq_weight=_WORKER_SEQ_WEIGHT,
+                pwm_pseudocount=_WORKER_PWM_PSEUDOCOUNT,
             ),
         )
         for seq_id, am in chunk
@@ -139,7 +151,10 @@ def _decode_chunk_with_decoder(
     decoder: ViterbiDecoder,
     sigma2: np.ndarray,
     sigma2_bg: float,
+    bg_freqs: np.ndarray,
     filter_negative_alpha: bool,
+    seq_weight: float,
+    pwm_pseudocount: float,
 ) -> tuple[list[tuple[str, list[Annotation]]], float]:
     """Decode a chunk in the current process."""
     start = time.perf_counter()
@@ -150,8 +165,11 @@ def _decode_chunk_with_decoder(
                 am,
                 sigma2=sigma2,
                 sigma2_bg=sigma2_bg,
+                bg_freqs=bg_freqs,
                 filter_negative_alpha=filter_negative_alpha,
                 min_alpha=0.0,
+                seq_weight=seq_weight,
+                pwm_pseudocount=pwm_pseudocount,
             ),
         )
         for seq_id, am in chunk
@@ -260,11 +278,14 @@ def _decode_sweep_run(
     motifs: list[Motif],
     sigma2: np.ndarray,
     sigma2_bg: float,
+    bg_freqs: np.ndarray,
     trans_motif: np.ndarray,
     alpha_sweep: list[float],
     workers: int,
     chunk_size: int,
     keep_negative_alpha: bool,
+    seq_weight: float,
+    pwm_pseudocount: float,
     output_dir: Path,
     write_annotations_for: set[int],
     progress: bool,
@@ -279,12 +300,26 @@ def _decode_sweep_run(
     n_sequences = 0
 
     filter_negative_alpha = not keep_negative_alpha
-    decoder = ViterbiDecoder(motifs, trans_motif)
+    decoder = ViterbiDecoder(
+        motifs,
+        trans_motif,
+        bg_freqs=bg_freqs,
+        pwm_pseudocount=pwm_pseudocount,
+    )
     pool = (
         ProcessPoolExecutor(
             max_workers=workers,
             initializer=_init_decode_worker,
-            initargs=(motifs, trans_motif, sigma2, sigma2_bg, filter_negative_alpha),
+            initargs=(
+                motifs,
+                trans_motif,
+                sigma2,
+                sigma2_bg,
+                bg_freqs,
+                filter_negative_alpha,
+                seq_weight,
+                pwm_pseudocount,
+            ),
         )
         if workers > 1
         else None
@@ -299,7 +334,10 @@ def _decode_sweep_run(
                 decoder,
                 sigma2,
                 sigma2_bg,
+                bg_freqs,
                 filter_negative_alpha,
+                seq_weight,
+                pwm_pseudocount,
             )
             for chunk in _chunks(seq_tasks, chunk_size)
         )
@@ -388,6 +426,30 @@ def main() -> None:
         help="Show per-run progress bars.",
     )
     parser.add_argument(
+        "--revcomp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include reverse-complement motif states (default: enabled).",
+    )
+    parser.add_argument(
+        "--uniform-bg-freqs",
+        action="store_true",
+        help="Use uniform 0.25 background base frequencies instead of empirical frequencies.",
+    )
+    parser.add_argument(
+        "--pwm-pseudocount",
+        type=float,
+        default=1.0,
+        help="Dirichlet pseudocount added to motif PWMs.",
+    )
+    parser.add_argument(
+        "--seq-weight-sweep",
+        nargs="+",
+        type=float,
+        default=[1.0],
+        help="Sequence log-probability weight(s) to sweep (0.0 = attribution only).",
+    )
+    parser.add_argument(
         "--keep-negative-alpha",
         action="store_true",
         help="Keep alpha <= 0 calls before min-alpha sweep summaries.",
@@ -400,8 +462,11 @@ def main() -> None:
         "--sigma2-cwm-trim-threshold-sweep",
         nargs="+",
         type=float,
-        default=[0.3],
-        help="Use 0.0 to include full-window sigma2 fitting.",
+        default=None,
+        help=(
+            "Optional override thresholds for sigma2 calibration cropping. When omitted, "
+            "uses the exact same spans as --decode-cwm-trim-threshold-sweep."
+        ),
     )
     parser.add_argument(
         "--decode-cwm-trim-threshold-sweep",
@@ -445,11 +510,16 @@ def main() -> None:
     alpha_sweep = _parse_float_list(args.alpha_sweep)
     expected_gap_sweep = _parse_float_list(args.expected_gap_sweep)
     floor_sweep = _parse_float_list(args.sigma2_floor_frac_sweep)
-    trim_sweep = _parse_float_list(args.sigma2_cwm_trim_threshold_sweep)
+    trim_sweep: list[float | None] = (
+        [None]
+        if args.sigma2_cwm_trim_threshold_sweep is None
+        else _parse_float_list(args.sigma2_cwm_trim_threshold_sweep)
+    )
     decode_trim_sweep = _parse_float_list(args.decode_cwm_trim_threshold_sweep)
     min_snr_sweep = _parse_float_list(args.min_snr_sweep)
     min_mean_ic_sweep = _parse_float_list(args.min_mean_ic_sweep)
     min_informative_cols_sweep = _parse_int_list(args.min_informative_cols_sweep)
+    seq_weight_sweep = _parse_float_list(args.seq_weight_sweep)
     write_annotations_for = set(args.write_annotations_for)
 
     total_start = time.perf_counter()
@@ -479,115 +549,161 @@ def main() -> None:
     bg_start = time.perf_counter()
     bg_windows = _sample_bg_windows(attr_maps, max_windows=args.max_bg_windows, seed=args.seed)
     sigma2_bg_raw = fit_sigma2_bg(bg_windows)
-    bg_seconds = time.perf_counter() - bg_start
-
-    ic_tracks = [information_content(m.pwm) for m in motifs_all]
-    mean_ic_all = np.array([ic.mean() for ic in ic_tracks])
-    informative_cols_all = np.array(
-        [(ic >= args.informative_ic_threshold).sum() for ic in ic_tracks]
+    bg_freqs = (
+        np.full(4, 0.25, dtype=np.float64)
+        if args.uniform_bg_freqs
+        else estimate_bg_freqs(attr_maps)
     )
+    bg_seconds = time.perf_counter() - bg_start
 
     summary_rows: list[dict[str, object]] = []
     per_motif_rows: list[dict[str, object]] = []
     recommendation_rows: list[dict[str, object]] = []
 
     run_id = 0
-    for trim_threshold in trim_sweep:
-        print(f"Fitting sigma2 with trim_threshold={trim_threshold:g}...", flush=True)
-        fit_start = time.perf_counter()
-        calib_motifs, calib_windows, calib_spans = make_sigma2_calibration_inputs(
-            motifs_all,
-            windows_all,
-            threshold=trim_threshold,
+    for decode_trim_threshold in decode_trim_sweep:
+        decode_motifs_all, decode_spans_all, decode_trim_sources_all = (
+            trim_motifs_by_contrib_scores(
+                args.motifs,
+                motifs_all,
+                threshold=decode_trim_threshold,
+                pattern_groups=pattern_groups,
+            )
         )
-        sigma2_raw = fit_sigma2(calib_motifs, calib_windows)
-        fit_seconds = time.perf_counter() - fit_start
-        calib_lengths_all = np.array(
-            [calib_spans[m.name][1] - calib_spans[m.name][0] for m in motifs_all]
+        n_decode_contrib_all = int(
+            sum(
+                1
+                for source in decode_trim_sources_all.values()
+                if source == "contrib_scores"
+            )
         )
-        n_calib_trimmed = int(
-            sum(calib_len < motif.length for calib_len, motif in zip(calib_lengths_all, motifs_all))
-        )
-
-        for floor_frac in floor_sweep:
-            sigma2_bg, sigma2_floored = apply_sigma2_floor(
-                sigma2_raw,
-                sigma2_bg_raw,
-                floor_frac=floor_frac,
+        n_decode_fallback_all = len(decode_motifs_all) - n_decode_contrib_all
+        if decode_trim_threshold > 0.0 and n_decode_fallback_all:
+            print(
+                "Warning: decoder motif trimming fell back to "
+                "hypothetical_contribs for "
+                f"{n_decode_fallback_all}/{len(decode_motifs_all)} motif(s) "
+                f"at decode_trim={decode_trim_threshold:g}.",
+                file=sys.stderr,
+                flush=True,
             )
 
-            filter_grid = itertools.product(
-                min_snr_sweep,
-                min_mean_ic_sweep,
-                min_informative_cols_sweep,
+        # Compute IC tracks on trimmed motif cores so short motifs are not
+        # diluted by padded TF-MoDISco flanks.
+        ic_tracks = [information_content(m.pwm) for m in decode_motifs_all]
+        mean_ic_all = np.array([ic.mean() for ic in ic_tracks])
+        informative_cols_all = np.array(
+            [(ic >= args.informative_ic_threshold).sum() for ic in ic_tracks]
+        )
+
+        for trim_threshold in trim_sweep:
+            effective_trim = decode_trim_threshold if trim_threshold is None else trim_threshold
+            print(
+                f"Fitting sigma2 with decode_trim={decode_trim_threshold:g}, "
+                f"sigma2_trim={effective_trim:g}...",
+                flush=True,
             )
-            for min_snr, min_mean_ic, min_informative_cols in filter_grid:
-                keep_mask, snr_all = _make_filter_mask(
+            fit_start = time.perf_counter()
+            if trim_threshold is None:
+                calib_motifs, calib_windows, calib_spans = make_sigma2_calibration_inputs(
                     motifs_all,
-                    sigma2_floored,
-                    mean_ic_all,
-                    informative_cols_all,
-                    min_snr=min_snr,
-                    min_mean_ic=min_mean_ic,
-                    min_informative_cols=min_informative_cols,
+                    windows_all,
+                    spans=decode_spans_all,
                 )
-                if not keep_mask.any():
-                    print(
-                        "Skipping filter combination that drops all motifs: "
-                        f"min_snr={min_snr:g}, min_mean_ic={min_mean_ic:g}, "
-                        f"min_informative_cols={min_informative_cols}",
-                        flush=True,
+            else:
+                calib_motifs, calib_windows, calib_spans = make_sigma2_calibration_inputs(
+                    motifs_all,
+                    windows_all,
+                    threshold=trim_threshold,
+                )
+            sigma2_raw = fit_sigma2(calib_motifs, calib_windows)
+            fit_seconds = time.perf_counter() - fit_start
+            calib_lengths_all = np.array(
+                [calib_spans[m.name][1] - calib_spans[m.name][0] for m in motifs_all]
+            )
+            n_calib_trimmed = int(
+                sum(
+                    calib_len < motif.length
+                    for calib_len, motif in zip(calib_lengths_all, motifs_all)
+                )
+            )
+
+            for floor_frac in floor_sweep:
+                sigma2_bg, sigma2_floored = apply_sigma2_floor(
+                    sigma2_raw,
+                    sigma2_bg_raw,
+                    floor_frac=floor_frac,
+                )
+
+                filter_grid = itertools.product(
+                    min_snr_sweep,
+                    min_mean_ic_sweep,
+                    min_informative_cols_sweep,
+                )
+                for min_snr, min_mean_ic, min_informative_cols in filter_grid:
+                    keep_mask, snr_all = _make_filter_mask(
+                        decode_motifs_all,
+                        sigma2_floored,
+                        mean_ic_all,
+                        informative_cols_all,
+                        min_snr=min_snr,
+                        min_mean_ic=min_mean_ic,
+                        min_informative_cols=min_informative_cols,
                     )
-                    continue
-
-                motifs = [m for m, keep in zip(motifs_all, keep_mask) if keep]
-                sigma2 = sigma2_floored[keep_mask]
-                mean_ic = mean_ic_all[keep_mask]
-                informative_cols = informative_cols_all[keep_mask]
-                snr = snr_all[keep_mask]
-                calib_lengths = calib_lengths_all[keep_mask]
-                seqlet_counts = {m.name: seqlet_counts_all.get(m.name, 0) for m in motifs}
-                seqlet_total = sum(seqlet_counts.values())
-
-                for decode_trim_threshold in decode_trim_sweep:
-                    decode_motifs, decode_spans, decode_trim_sources = (
-                        trim_motifs_by_contrib_scores(
-                            args.motifs,
-                            motifs,
-                            threshold=decode_trim_threshold,
-                            pattern_groups=pattern_groups,
+                    if not keep_mask.any():
+                        print(
+                            "Skipping filter combination that drops all motifs: "
+                            f"min_snr={min_snr:g}, min_mean_ic={min_mean_ic:g}, "
+                            f"min_informative_cols={min_informative_cols}",
+                            flush=True,
                         )
-                    )
-                    decode_lengths = np.array([m.length for m in decode_motifs])
+                        continue
+
+                    motifs_orig_kept = [m for m, keep in zip(motifs_all, keep_mask) if keep]
+                    decode_motifs_fwd = [
+                        m for m, keep in zip(decode_motifs_all, keep_mask) if keep
+                    ]
+                    sigma2_fwd = sigma2_floored[keep_mask]
+                    mean_ic = mean_ic_all[keep_mask]
+                    informative_cols = informative_cols_all[keep_mask]
+                    snr = snr_all[keep_mask]
+                    calib_lengths = calib_lengths_all[keep_mask]
+                    seqlet_counts = {
+                        m.name: seqlet_counts_all.get(m.name, 0) for m in decode_motifs_fwd
+                    }
+                    seqlet_total = sum(seqlet_counts.values())
+
+                    decode_lengths = np.array([m.length for m in decode_motifs_fwd])
                     n_decode_trimmed = int(
                         sum(
-                            (decode_spans[m.name][1] - decode_spans[m.name][0]) < m.length
-                            for m in motifs
+                            (decode_spans_all[m.name][1] - decode_spans_all[m.name][0]) < m.length
+                            for m in motifs_orig_kept
                         )
                     )
                     n_decode_contrib = int(
                         sum(
                             1
-                            for source in decode_trim_sources.values()
-                            if source == "contrib_scores"
+                            for m in decode_motifs_fwd
+                            if decode_trim_sources_all[m.name] == "contrib_scores"
                         )
                     )
-                    n_decode_fallback = len(decode_motifs) - n_decode_contrib
-                    if decode_trim_threshold > 0.0 and n_decode_fallback:
-                        print(
-                            "Warning: decoder motif trimming fell back to "
-                            "hypothetical_contribs for "
-                            f"{n_decode_fallback}/{len(decode_motifs)} motif(s) "
-                            f"at decode_trim={decode_trim_threshold:g}.",
-                            file=sys.stderr,
-                            flush=True,
-                        )
+                    n_decode_fallback = len(decode_motifs_fwd) - n_decode_contrib
 
-                    for expected_gap in expected_gap_sweep:
+                    if args.revcomp:
+                        decode_motifs = expand_revcomp_motifs(decode_motifs_fwd)
+                        sigma2 = np.repeat(sigma2_fwd, 2)
+                    else:
+                        decode_motifs = decode_motifs_fwd
+                        sigma2 = sigma2_fwd
+
+                    for expected_gap, seq_weight in itertools.product(
+                        expected_gap_sweep, seq_weight_sweep
+                    ):
                         run_id += 1
                         print(
                             f"Run {run_id}: K={len(decode_motifs)} expected_gap={expected_gap:g} "
-                            f"sigma2_trim={trim_threshold:g} "
+                            f"seq_weight={seq_weight:g} revcomp={args.revcomp} "
+                            f"sigma2_trim={effective_trim:g} "
                             f"decode_trim={decode_trim_threshold:g} "
                             f"decode_G={len(np.unique(decode_lengths))} "
                             f"floor={floor_frac:g} "
@@ -612,11 +728,14 @@ def main() -> None:
                                 motifs=decode_motifs,
                                 sigma2=sigma2,
                                 sigma2_bg=sigma2_bg,
+                                bg_freqs=bg_freqs,
                                 trans_motif=trans_motif,
                                 alpha_sweep=alpha_sweep,
                                 workers=args.workers,
                                 chunk_size=args.chunk_size,
                                 keep_negative_alpha=args.keep_negative_alpha,
+                                seq_weight=seq_weight,
+                                pwm_pseudocount=args.pwm_pseudocount,
                                 output_dir=output_dir,
                                 write_annotations_for=write_annotations_for,
                                 progress=args.progress,
@@ -651,8 +770,10 @@ def main() -> None:
                                 "K": len(decode_motifs),
                                 "motifs_dropped": int((~keep_mask).sum()),
                                 "expected_gap": expected_gap,
+                                "seq_weight": seq_weight,
+                                "revcomp": args.revcomp,
                                 "sum_pi": _format_float(float(trans_motif.sum())),
-                                "sigma2_cwm_trim_threshold": trim_threshold,
+                                "sigma2_cwm_trim_threshold": effective_trim,
                                 "decode_cwm_trim_threshold": decode_trim_threshold,
                                 "decode_trimmed": n_decode_trimmed,
                                 "decode_len_min": int(decode_lengths.min()),
@@ -724,7 +845,8 @@ def main() -> None:
                                         "hits_per_seqlet": _format_float(_ratio(hits, seqlets)),
                                         "mean_alpha": _format_float(motif_alpha_sum / hits),
                                         "expected_gap": expected_gap,
-                                        "sigma2_cwm_trim_threshold": trim_threshold,
+                                        "seq_weight": seq_weight,
+                                        "sigma2_cwm_trim_threshold": effective_trim,
                                         "decode_cwm_trim_threshold": decode_trim_threshold,
                                         "sigma2_floor_frac": floor_frac,
                                         "min_snr": min_snr,
@@ -753,6 +875,8 @@ def main() -> None:
         "K",
         "motifs_dropped",
         "expected_gap",
+        "seq_weight",
+        "revcomp",
         "sum_pi",
         "sigma2_cwm_trim_threshold",
         "decode_cwm_trim_threshold",
@@ -800,6 +924,7 @@ def main() -> None:
         "hits_per_seqlet",
         "mean_alpha",
         "expected_gap",
+        "seq_weight",
         "sigma2_cwm_trim_threshold",
         "decode_cwm_trim_threshold",
         "sigma2_floor_frac",
