@@ -6,8 +6,6 @@ import argparse
 import resource
 import sys
 import time
-from dataclasses import dataclass
-from typing import Iterable, TypeVar
 
 import numpy as np
 from tqdm import tqdm
@@ -34,37 +32,8 @@ from hmmmph.params import (
     sample_bg_windows,
     sample_projected_bg_windows,
 )
-from hmmmph.types import Annotation, AttributionMap, Motif, expand_revcomp_motifs
+from hmmmph.types import expand_revcomp_motifs
 from hmmmph.viterbi import VALID_BACKGROUND_MODELS, ViterbiDecoder
-
-T = TypeVar("T")
-
-
-@dataclass(frozen=True)
-class _DecodeConfig:
-    sigma2: float | np.ndarray
-    sigma2_bg: float
-    bg_freqs: np.ndarray
-    filter_negative_alpha: bool
-    min_alpha: float
-    seq_weight: float
-    pwm_pseudocount: float
-    emission_model: str
-    attr_mode: str
-    background_model: str
-    alpha_mu: np.ndarray | None
-    alpha_sigma: np.ndarray | None
-    student_t_df: float
-    hybrid_proj_weight: float
-    sigma2_bg_proj: float | None
-    sigma2_bg_quiet: float | None
-    sigma2_bg_quiet_proj: float | None
-    expected_quiet_len: float
-    expected_active_len: float
-
-
-_WORKER_DECODER: ViterbiDecoder | None = None
-_WORKER_CONFIG: _DecodeConfig | None = None
 
 
 def _positive_int(value: str) -> int:
@@ -72,80 +41,6 @@ def _positive_int(value: str) -> int:
     if parsed < 1:
         raise argparse.ArgumentTypeError("must be >= 1")
     return parsed
-
-
-def _chunks(items: Iterable[T], chunk_size: int) -> list[list[T]]:
-    """Split an iterable into non-empty chunks."""
-    chunk: list[T] = []
-    chunks: list[list[T]] = []
-    for item in items:
-        chunk.append(item)
-        if len(chunk) == chunk_size:
-            chunks.append(chunk)
-            chunk = []
-    if chunk:
-        chunks.append(chunk)
-    return chunks
-
-
-def _init_annotate_worker(
-    motifs: list[Motif],
-    trans_motif: float | np.ndarray,
-    config: _DecodeConfig,
-) -> None:
-    """Initialize decode state once per worker process."""
-    global _WORKER_DECODER
-    global _WORKER_CONFIG
-
-    _WORKER_DECODER = ViterbiDecoder(
-        motifs,
-        trans_motif,
-        bg_freqs=config.bg_freqs,
-        pwm_pseudocount=config.pwm_pseudocount,
-        background_model=config.background_model,
-        expected_quiet_len=config.expected_quiet_len,
-        expected_active_len=config.expected_active_len,
-    )
-    _WORKER_CONFIG = config
-
-
-def _decode_one_with_config(
-    decoder: ViterbiDecoder,
-    am: AttributionMap,
-    config: _DecodeConfig,
-) -> list[Annotation]:
-    return decoder.annotate(
-        am,
-        sigma2=config.sigma2,
-        sigma2_bg=config.sigma2_bg,
-        bg_freqs=config.bg_freqs,
-        filter_negative_alpha=config.filter_negative_alpha,
-        min_alpha=config.min_alpha,
-        seq_weight=config.seq_weight,
-        pwm_pseudocount=config.pwm_pseudocount,
-        emission_model=config.emission_model,
-        attr_mode=config.attr_mode,
-        alpha_mu=config.alpha_mu,
-        alpha_sigma=config.alpha_sigma,
-        student_t_df=config.student_t_df,
-        hybrid_proj_weight=config.hybrid_proj_weight,
-        sigma2_bg_proj=config.sigma2_bg_proj,
-        sigma2_bg_quiet=config.sigma2_bg_quiet,
-        sigma2_bg_quiet_proj=config.sigma2_bg_quiet_proj,
-    )
-
-
-def _annotate_chunk(
-    chunk: list[tuple[str, AttributionMap]],
-) -> list[tuple[str, list[Annotation]]]:
-    """Decode a chunk of sequences using process-local decoder state."""
-    if _WORKER_DECODER is None or _WORKER_CONFIG is None:
-        raise RuntimeError("annotation worker was not initialized")
-
-    return [
-        (seq_id, _decode_one_with_config(_WORKER_DECODER, am, _WORKER_CONFIG))
-        for seq_id, am in chunk
-    ]
 
 
 def _sample_bg_windows(
@@ -253,9 +148,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help=(
-            "Number of parallel worker processes. Each worker annotates a subset of "
-            "sequences independently. With numba, each worker compiles the Viterbi "
-            "kernel on first use (~1 s, cached to disk for subsequent runs). Default: 1."
+            "Number of parallel worker threads for GIL-free Numba/OpenBLAS decoding "
+            "over shared contiguous arrays (no pickling or forked RAM duplication). "
+            "Default: 1."
         ),
     )
     ann.add_argument(
@@ -264,8 +159,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help=(
-            "Number of sequences sent to each worker task when --workers > 1. Larger "
-            "chunks reduce multiprocessing overhead while preserving output order."
+            "Number of sequences per worker task when --workers > 1 (e.g. 250). "
+            "Larger chunks reduce scheduling overhead while preserving output order."
         ),
     )
 

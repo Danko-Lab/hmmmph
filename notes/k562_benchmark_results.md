@@ -77,3 +77,18 @@ All HMMMPH models run with `--revcomp --seq-weight 0.25 --prior-mode seqlet --ac
 4. **Incremental-hit audit (`st:2s(q90)` vs. `gb:2s(q80)` vs. Fi-NeMo `filtered`):**
    - Moving from `st:2s(q90)` → `gb:2s(q80)` recovers genuine moderate-amplitude hits (median refit $\alpha = 0.22\text{–}0.24$, `CWM_p = 0.94–0.98`, adding **+3.6 pts** $R^2_\text{proj}$ on both heads; mostly SP1, ETS, GATA, and 4-bp Inr).
    - The remaining isolated Fi-NeMo-only hits not overlapping `gb:2s(q80)` (`11,087` on count, `5,168` on profile) have median refit **$\alpha = 0.09\text{–}0.10$** and explain only **1.37%–2.56%** of projected variance combined. By contrast, `gb:2s(q80)`'s `1,857` isolated profile hits missed by Fi-NeMo have median $\alpha = 0.26$ and explain **6.70%** of projected variance.
+
+---
+
+## 4. Full-Dataset Runtime & Peak RSS (56,129 Peaks × 1,000 bp, 8 CPUs)
+
+Measured on Sherlock (`sh04-07n09` baseline vs. `sh04-06n09` optimized, `--workers 8 --chunk-size 250 --crop-width 1000`, default `gaussian_bayes:hybrid:two_state`, including `figwig` stranded PRO-cap BigWig metaplots + companion TSVs):
+
+| Command | Baseline (8 CPUs) | Optimized (8 CPUs) | Speedup | Peak Tree RSS | HTML Size |
+| --- | ---: | ---: | ---: | --- | --- |
+| `annotate` (Count, 44 states, 432,033 hits) | 58.3s (30.3s decode) | **39.5s** (**20.6s** decode, 2,729 seq/s) | **1.48×** | 4,241 MiB → **1,398 MiB** (3.0× ↓) | — |
+| `report` (Count, 22 motifs) | 70.9s (30.3s eval, 12.2s plots) | **22.3s** (**1.92s** eval, **1.12s** plots) | **3.18×** | 4,311 MiB → **1,431 MiB** (3.0× ↓) | 5.6 MB → **2.5 MB** |
+| `annotate` (Profile, 146 states, 380,054 hits) | 137.8s (109.3s decode) | **65.0s** (**46.6s** decode, 1,204 seq/s) | **2.12×** | 4,233 MiB → **1,454 MiB** (2.9× ↓) | — |
+| `report` (Profile, 82 motifs) | 106.8s (28.3s eval, 50.7s plots) | **25.1s** (**2.26s** eval, **3.11s** plots) | **4.26×** | 4,297 MiB → **1,413 MiB** (3.0× ↓) | 32 MB → **11 MB** |
+
+Equivalence vs. unoptimized baseline: **Count** coord Jaccard = `1.000000` (432,033 / 432,033 hits), **Profile** coord Jaccard = `0.999989` (380,054 / 380,054 hits).
