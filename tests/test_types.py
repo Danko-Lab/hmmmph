@@ -133,3 +133,27 @@ class TestAnnotation:
 def test_base_index_completeness():
     assert set(BASE_INDEX.keys()) == {"A", "C", "G", "T"}
     assert set(BASE_INDEX.values()) == {0, 1, 2, 3}
+
+
+def test_pack_unpack_and_count_bases_2bit():
+    from hmmmph.types import (
+        count_bases_2bit,
+        pack_bases_2bit,
+        unpack_bases_2bit,
+        unpack_bases_2bit_1d,
+    )
+
+    rng = np.random.default_rng(42)
+    for seq_len in (1, 2, 3, 4, 5, 7, 13, 100):
+        raw = rng.integers(0, 4, size=(6, seq_len), dtype=np.uint8)
+        packed = pack_bases_2bit(raw)
+        assert packed.dtype == np.uint8
+        assert packed.shape == (6, (seq_len + 3) // 4)
+        np.testing.assert_array_equal(unpack_bases_2bit(packed, seq_len), raw)
+
+        row_out = np.empty(seq_len, dtype=np.uint8)
+        unpack_bases_2bit_1d(packed[3], seq_len, row_out)
+        np.testing.assert_array_equal(row_out, raw[3])
+
+        expected_counts = np.bincount(raw.ravel(), minlength=4).astype(np.float64)
+        np.testing.assert_array_equal(count_bases_2bit(packed, seq_len), expected_counts)

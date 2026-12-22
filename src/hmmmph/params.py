@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from hmmmph.types import AttributionMap, Motif
+from hmmmph.types import AttributionBatch, AttributionMap, Motif, count_bases_2bit
 
 
 @dataclass
@@ -532,11 +532,30 @@ def fit_active_bg_scale(
 
 
 def sample_projected_bg_windows(
-    attr_maps: list[AttributionMap],
+    attr_maps: list[AttributionMap] | AttributionBatch,
     max_windows: int = 20_000,
     seed: int = 0,
 ) -> list[np.ndarray]:
     """Sample observed-base scalar attribution values for projected scale estimation."""
+    if isinstance(attr_maps, AttributionBatch):
+        n = attr_maps.n_sequences
+        L = attr_maps.seq_len
+        total = n * L
+        if total == 0:
+            return []
+        if total <= max_windows:
+            chosen = np.arange(total, dtype=np.int64)
+        else:
+            rng = np.random.default_rng(seed)
+            chosen = rng.choice(total, size=max_windows, replace=False)
+        map_idx = chosen // L
+        cols = chosen % L
+        bases = (
+            attr_maps.packed_bases[map_idx, cols >> 2] >> ((cols & 3) << 1).astype(np.uint8)
+        ) & np.uint8(3)
+        vals = attr_maps.attributions[map_idx, bases, cols].astype(np.float64, copy=False)
+        return [vals.reshape(1, -1)]
+
     if not attr_maps:
         return []
 
@@ -570,14 +589,14 @@ def sample_projected_bg_windows(
 
 
 def estimate_bg_freqs(
-    attr_maps: list[AttributionMap],
+    attr_maps: list[AttributionMap] | AttributionBatch,
     pseudocount: float = 1e-6,
 ) -> np.ndarray:
     """Estimate empirical A/C/G/T background frequencies from attribution maps.
 
     Parameters
     ----------
-    attr_maps : list[AttributionMap]
+    attr_maps : list[AttributionMap] or AttributionBatch
         Sequences from which to count base frequencies.
     pseudocount : float
         Small additive pseudocount per nucleotide to prevent zero probabilities.
@@ -589,11 +608,16 @@ def estimate_bg_freqs(
         ``[0.25, 0.25, 0.25, 0.25]`` if *attr_maps* is empty or all sequences
         have length 0.
     """
-    counts = np.zeros(4, dtype=np.float64)
-    for am in attr_maps:
-        if am.length == 0:
-            continue
-        counts += np.bincount(am.base_indices(), minlength=4)
+    if isinstance(attr_maps, AttributionBatch):
+        if attr_maps.n_sequences == 0 or attr_maps.seq_len == 0:
+            return np.full(4, 0.25, dtype=np.float64)
+        counts = count_bases_2bit(attr_maps.packed_bases, attr_maps.seq_len)
+    else:
+        counts = np.zeros(4, dtype=np.float64)
+        for am in attr_maps:
+            if am.length == 0:
+                continue
+            counts += np.bincount(am.base_indices(), minlength=4)
     if counts.sum() == 0.0:
         return np.full(4, 0.25, dtype=np.float64)
     counts += pseudocount
@@ -601,7 +625,7 @@ def estimate_bg_freqs(
 
 
 def sample_bg_windows(
-    attr_maps: list[AttributionMap],
+    attr_maps: list[AttributionMap] | AttributionBatch,
     max_windows: int = 20_000,
     seed: int = 0,
 ) -> list[np.ndarray]:
@@ -611,6 +635,23 @@ def sample_bg_windows(
     replacement across all positions in *attr_maps* in ``O(n_maps + max_windows)``
     memory (never materializing an ``O(n_maps * N)`` position list).
     """
+    if isinstance(attr_maps, AttributionBatch):
+        n = attr_maps.n_sequences
+        L = attr_maps.seq_len
+        total = n * L
+        if total == 0:
+            return []
+        if total <= max_windows:
+            chosen = np.arange(total, dtype=np.int64)
+        else:
+            rng = np.random.default_rng(seed)
+            chosen = rng.choice(total, size=max_windows, replace=False)
+        map_idx = chosen // L
+        cols = chosen % L
+        # Return a single (4, M) array accepted by fit_sigma2_bg / fit_*_scale
+        sampled = attr_maps.attributions[map_idx, :, cols].T.astype(np.float64, copy=False)
+        return [sampled]
+
     if not attr_maps:
         return []
 

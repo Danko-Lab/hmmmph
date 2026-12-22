@@ -372,3 +372,33 @@ class TestPhase3IOAndBenchmarkScript:
         assert len(maps) == 2
         assert maps[0].sequence == "G" * 10
         np.testing.assert_allclose(maps[1].attributions, attr[1, :, 5:15])
+
+        from hmmmph.io import load_attribution_batch
+
+        batch = load_attribution_batch(
+            attr_path, ohe_path, max_examples=2, crop_width=10, warn_projected=False, chunk_rows=1
+        )
+        assert batch.attributions.shape == (2, 4, 10)
+        assert batch.base_indices.shape == (2, 10)
+        assert np.all(batch.base_indices == 2)
+        np.testing.assert_allclose(batch.attributions[1], attr[1, :, 5:15])
+
+        # Verify evaluate_annotations matches identically on AttributionBatch
+        motif = _gata_motif()
+        hits = {
+            "0": [Annotation("pos_pattern_0", 2, 6, 1.0, 5.0, "+")],
+            "1": [Annotation("pos_pattern_0", 4, 8, 1.0, 4.0, "-")],
+        }
+        rep_maps = evaluate_annotations(hits, maps, [motif], refit_alpha=True)
+        rep_batch = evaluate_annotations(hits, batch, [motif], refit_alpha=True)
+        assert np.isclose(
+            rep_maps.reconstruction.global_r2_proj, rep_batch.reconstruction.global_r2_proj
+        )
+        assert np.isclose(
+            rep_maps.reconstruction.global_r2_hyp, rep_batch.reconstruction.global_r2_hyp
+        )
+        assert np.isclose(
+            rep_maps.cwm_similarity.weighted_cos_proj, rep_batch.cwm_similarity.weighted_cos_proj
+        )
+        assert rep_batch.cwm_similarity.empirical_hit_cwms_proj is not None
+        assert "pos_pattern_0" in rep_batch.cwm_similarity.empirical_hit_cwms_proj

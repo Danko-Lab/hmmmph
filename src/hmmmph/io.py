@@ -18,7 +18,99 @@ import h5py
 import numpy as np
 from numpy.lib import format as np_format
 
-from hmmmph.types import INDEX_BASE, Annotation, AttributionMap, Motif, SeqletInterval
+from hmmmph.types import (
+    _INDEX_TO_ASCII,
+    Annotation,
+    AttributionBatch,
+    AttributionMap,
+    Motif,
+    SeqletInterval,
+    pack_bases_2bit,
+)
+
+try:
+    import numba as _numba
+
+    _njit_io = _numba.njit(cache=True, nogil=True)
+except ImportError:
+
+    def _njit_io(fn):
+        return fn
+
+
+def _pack_ohe_chunk_2bit_scalar(
+    ohe_chunk: np.ndarray,
+    offset: int,
+    out_len: int,
+    out_packed: np.ndarray,
+    out_row_start: int,
+) -> None:
+    """Fused argmax + 2-bit DNA byte-packing directly from an OHE chunk ``(B, 4, N)``."""
+    B = ohe_chunk.shape[0]
+    n_bytes = (out_len + 3) >> 2
+    for i in range(B):
+        dst_row = out_row_start + i
+        for b_idx in range(n_bytes):
+            byte_val = 0
+            base_pos = offset + (b_idx << 2)
+            rem = out_len - (b_idx << 2)
+            if rem > 4:
+                rem = 4
+            for r in range(rem):
+                p = base_pos + r
+                v0 = ohe_chunk[i, 0, p]
+                v1 = ohe_chunk[i, 1, p]
+                v2 = ohe_chunk[i, 2, p]
+                v3 = ohe_chunk[i, 3, p]
+                best_b = 0
+                best_v = v0
+                if v1 > best_v:
+                    best_v = v1
+                    best_b = 1
+                if v2 > best_v:
+                    best_v = v2
+                    best_b = 2
+                if v3 > best_v:
+                    best_b = 3
+                byte_val |= best_b << (r << 1)
+            out_packed[dst_row, b_idx] = byte_val
+
+
+_pack_ohe_chunk_2bit = _njit_io(_pack_ohe_chunk_2bit_scalar)
+
+
+def _read_exact(fh, n_bytes: int) -> bytes:
+    """Read exactly *n_bytes* from a binary stream (handling short ZipExtFile reads)."""
+    if n_bytes <= 0:
+        return b""
+    buf = fh.read(n_bytes)
+    if len(buf) == n_bytes:
+        return buf
+    chunks = [buf]
+    got = len(buf)
+    while got < n_bytes:
+        piece = fh.read(n_bytes - got)
+        if not piece:
+            break
+        chunks.append(piece)
+        got += len(piece)
+    return b"".join(chunks)
+
+
+def _select_npz_member(zf: zipfile.ZipFile, path: str | Path, label: str) -> str:
+    """Select 'arr_0.npy' (or first .npy member with warning) from an open ZipFile."""
+    npy_names = [n for n in zf.namelist() if n.endswith(".npy")]
+    if not npy_names:
+        raise ValueError(f"{label} file '{path}' contains no arrays")
+    if "arr_0.npy" in npy_names:
+        return "arr_0.npy"
+    keys = [n[:-4] for n in npy_names]
+    print(
+        f"Warning: {label} file '{path}' has no 'arr_0' key; "
+        f"using first key '{keys[0]}'. Keys present: {keys}",
+        file=sys.stderr,
+    )
+    return npy_names[0]
 
 
 def _open_text(path: str | Path) -> TextIO:
@@ -543,10 +635,207 @@ def load_attribution_maps(
     maps: list[AttributionMap] = []
     for attr, ohe in zip(attr_data, ohe_data):
         base_idx = ohe.argmax(axis=0)  # (N,) int
-        seq = "".join(INDEX_BASE[int(i)] for i in base_idx)
+        seq = _INDEX_TO_ASCII[base_idx].tobytes().decode("ascii")
         maps.append(AttributionMap(sequence=seq, attributions=attr.astype(np.float64)))
 
     return maps
+
+
+def load_attribution_batch(
+    attr_path: str | Path,
+    ohe_path: str | Path,
+    indices: np.ndarray | None = None,
+    *,
+    max_examples: int | None = None,
+    crop_width: int | None = None,
+    warn_projected: bool = True,
+    dtype: np.dtype | type = np.float32,
+    chunk_rows: int = 2048,
+) -> AttributionBatch:
+    """Load attribution maps into a compact contiguous :class:`AttributionBatch`.
+
+    Streams chunks directly from ``.npz`` zip archives when *indices* is ``None``,
+    cropping on the fly into a single pre-allocated ``(n, 4, L)`` array (default
+    ``float32``) and ``(n, L)`` ``uint8`` base-index array. This avoids
+    materializing full uncropped arrays, ``float64`` copies, or per-sequence
+    Python objects/strings.
+    """
+    out_dtype = np.dtype(dtype)
+    p_attr = Path(attr_path)
+    p_ohe = Path(ohe_path)
+
+    # Fast streaming path when reading leading/all rows from standard .npz archives
+    if indices is None and zipfile.is_zipfile(p_attr) and zipfile.is_zipfile(p_ohe):
+        with zipfile.ZipFile(p_attr) as zf_attr, zipfile.ZipFile(p_ohe) as zf_ohe:
+            m_attr = _select_npz_member(zf_attr, attr_path, "attr")
+            m_ohe = _select_npz_member(zf_ohe, ohe_path, "ohe")
+            with zf_attr.open(m_attr) as fh_attr, zf_ohe.open(m_ohe) as fh_ohe:
+                v_a = np_format.read_magic(fh_attr)
+                shape_a, fortran_a, dtype_a = np_format._read_array_header(fh_attr, v_a)
+                v_o = np_format.read_magic(fh_ohe)
+                shape_o, fortran_o, dtype_o = np_format._read_array_header(fh_ohe, v_o)
+
+                if len(shape_a) != 3:
+                    raise ValueError(
+                        f"attr array must be 3-D (n, 4, N); got shape {shape_a}"
+                    )
+                if len(shape_o) != 3:
+                    raise ValueError(
+                        f"ohe array must be 3-D (n, 4, N); got shape {shape_o}"
+                    )
+                if shape_a[1] != 4:
+                    raise ValueError(
+                        f"attr array must have 4 channels (axis 1); got shape {shape_a}"
+                    )
+                if shape_o[1] != 4:
+                    raise ValueError(
+                        f"ohe array must have 4 channels (axis 1); got shape {shape_o}"
+                    )
+                if shape_a != shape_o:
+                    raise ValueError(
+                        f"attr and ohe arrays must have the same shape; "
+                        f"got {shape_a} and {shape_o}"
+                    )
+
+                if not fortran_a and not fortran_o:
+                    n_total, _, seq_len = shape_a
+                    n_out = (
+                        n_total
+                        if max_examples is None
+                        else min(n_total, max(0, int(max_examples)))
+                    )
+                    if crop_width is not None:
+                        if crop_width <= 0 or crop_width > seq_len:
+                            raise ValueError(
+                                f"crop_width must be in [1, {seq_len}]; got {crop_width}"
+                            )
+                        offset = (seq_len - crop_width) // 2
+                        out_len = crop_width
+                    else:
+                        offset = 0
+                        out_len = seq_len
+
+                    out_attr = np.empty((n_out, 4, out_len), dtype=out_dtype)
+                    out_packed = np.empty((n_out, (out_len + 3) >> 2), dtype=np.uint8)
+
+                    row_elems = 4 * seq_len
+                    a_row_bytes = row_elems * dtype_a.itemsize
+                    o_row_bytes = row_elems * dtype_o.itemsize
+                    step = max(1, int(chunk_rows))
+                    checked_proj = False
+
+                    pos = 0
+                    while pos < n_out:
+                        take = min(step, n_out - pos)
+                        raw_a = _read_exact(fh_attr, take * a_row_bytes)
+                        raw_o = _read_exact(fh_ohe, take * o_row_bytes)
+                        chunk_a = np.frombuffer(raw_a, dtype=dtype_a).reshape(
+                            (take, 4, seq_len)
+                        )
+                        chunk_o = np.frombuffer(raw_o, dtype=dtype_o).reshape(
+                            (take, 4, seq_len)
+                        )
+                        chunk_a_crop = (
+                            chunk_a[:, :, offset : offset + out_len]
+                            if (offset != 0 or out_len != seq_len)
+                            else chunk_a
+                        )
+
+                        if warn_projected and not checked_proj:
+                            checked_proj = True
+                            chunk_o_crop = (
+                                chunk_o[:, :, offset : offset + out_len]
+                                if (offset != 0 or out_len != seq_len)
+                                else chunk_o
+                            )
+                            if is_projected_attribution_array(chunk_a_crop, chunk_o_crop):
+                                print(
+                                    f"Warning: attr file '{attr_path}' appears to contain "
+                                    "OHE-masked projected contribution scores (unobserved "
+                                    "channels are >99% zero). Use --attr-mode projected "
+                                    "(or supply dense hypothetical attributions for "
+                                    "hypothetical/hybrid modes).",
+                                    file=sys.stderr,
+                                )
+
+                        out_attr[pos : pos + take] = chunk_a_crop
+                        _pack_ohe_chunk_2bit(chunk_o, offset, out_len, out_packed, pos)
+                        pos += take
+
+                    seq_ids = [str(i) for i in range(n_out)]
+                    return AttributionBatch(
+                        attributions=out_attr,
+                        packed_bases=out_packed,
+                        sequence_ids=seq_ids,
+                    )
+
+    # General path (explicit indices or Fortran-ordered / non-zip inputs)
+    max_rows: int | None = None
+    if indices is None and max_examples is not None:
+        max_rows = int(max_examples)
+    elif indices is not None:
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        if idx_arr.size > 0 and int(idx_arr.min()) >= 0:
+            max_rows = int(idx_arr.max()) + 1
+
+    attr_data = _load_npz_array(attr_path, "attr", max_rows=max_rows)
+    ohe_data = _load_npz_array(ohe_path, "ohe", max_rows=max_rows)
+
+    if attr_data.ndim != 3:
+        raise ValueError(f"attr array must be 3-D (n, 4, N); got shape {attr_data.shape}")
+    if ohe_data.ndim != 3:
+        raise ValueError(f"ohe array must be 3-D (n, 4, N); got shape {ohe_data.shape}")
+    if attr_data.shape[1] != 4:
+        raise ValueError(
+            f"attr array must have 4 channels (axis 1); got shape {attr_data.shape}"
+        )
+    if ohe_data.shape[1] != 4:
+        raise ValueError(
+            f"ohe array must have 4 channels (axis 1); got shape {ohe_data.shape}"
+        )
+    if attr_data.shape != ohe_data.shape:
+        raise ValueError(
+            f"attr and ohe arrays must have the same shape; "
+            f"got {attr_data.shape} and {ohe_data.shape}"
+        )
+
+    if indices is not None:
+        idx_list = np.asarray(indices, dtype=np.int64)
+        attr_data = attr_data[idx_list]
+        ohe_data = ohe_data[idx_list]
+        seq_ids = [str(int(i)) for i in idx_list]
+    else:
+        seq_ids = [str(i) for i in range(attr_data.shape[0])]
+
+    if max_examples is not None:
+        attr_data = attr_data[:max_examples]
+        ohe_data = ohe_data[:max_examples]
+        seq_ids = seq_ids[:max_examples]
+
+    if crop_width is not None:
+        seq_len = attr_data.shape[2]
+        if crop_width <= 0 or crop_width > seq_len:
+            raise ValueError(f"crop_width must be in [1, {seq_len}]; got {crop_width}")
+        offset = (seq_len - crop_width) // 2
+        attr_data = attr_data[:, :, offset : offset + crop_width]
+        ohe_data = ohe_data[:, :, offset : offset + crop_width]
+
+    if warn_projected and is_projected_attribution_array(attr_data, ohe_data):
+        print(
+            f"Warning: attr file '{attr_path}' appears to contain OHE-masked "
+            "projected contribution scores (unobserved channels are >99% zero). "
+            "Use --attr-mode projected (or supply dense hypothetical attributions "
+            "for hypothetical/hybrid modes).",
+            file=sys.stderr,
+        )
+
+    out_attr = np.ascontiguousarray(attr_data, dtype=out_dtype)
+    out_packed = pack_bases_2bit(ohe_data.argmax(axis=1).astype(np.uint8, copy=False))
+    return AttributionBatch(
+        attributions=out_attr,
+        packed_bases=out_packed,
+        sequence_ids=seq_ids,
+    )
 
 
 def write_annotations(
