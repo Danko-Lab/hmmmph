@@ -259,12 +259,21 @@ def apply_sigma2_floor(
 def make_trans_motif(
     motifs: list[Motif],
     expected_gap: float = 20.0,
+    *,
+    prior_mode: str = "uniform",
+    seqlet_pseudocount: float = 10.0,
+    seqlet_exponent: float = 1.0,
 ) -> np.ndarray:
-    """Compute heuristic background-to-motif transition probabilities.
+    """Compute background-to-motif transition probabilities.
 
-    Each motif gets equal probability:
+    With ``prior_mode="uniform"`` (default), each motif gets equal probability:
 
         pi_m = 1 / (K * expected_gap)   →   sum(pi_m) = 1 / expected_gap
+
+    With ``prior_mode="seqlet"``, motif probabilities are weighted by smoothed
+    TFModisco seqlet counts ``(n_m + seqlet_pseudocount) ** seqlet_exponent``
+    (falling back to the median count for motifs without ``n_seqlets``), still
+    normalized so ``sum(pi_m) = 1 / expected_gap``.
 
     ``expected_gap`` is the expected number of background positions between
     any two consecutive motif instances (regardless of type).  With this
@@ -277,12 +286,6 @@ def make_trans_motif(
     For expected_gap=20, K=150, and L=10 this is ~7.5 nats — longer motifs
     avoid L background stay steps while still paying the motif entry cost.
 
-    With the old formula ``pi_m = L_m / (K * expected_gap)`` the sum was
-    ``mean(L) / expected_gap``.  For K=150 motifs of L=30 and expected_gap=20
-    that gave sum=1.5 → rescaled to 0.99, making log_stay = log(0.01) = -4.6
-    per position and granting a -133 nat net advantage to calling any motif
-    over background.  Every zero-attribution window was called as a motif.
-
     If the raw values sum to >= 1 they are rescaled so that sum = 0.99,
     preserving relative weights.
 
@@ -293,6 +296,13 @@ def make_trans_motif(
     expected_gap : float
         Expected number of background base pairs between any two consecutive
         motif instances. Default: 20.
+    prior_mode : str
+        ``"uniform"`` (default) or ``"seqlet"``.
+    seqlet_pseudocount : float
+        Additive pseudocount for ``prior_mode="seqlet"``. Default: 10.0.
+    seqlet_exponent : float
+        Power exponent on smoothed seqlet counts for ``prior_mode="seqlet"``.
+        Default: 1.0.
 
     Returns
     -------
@@ -302,21 +312,216 @@ def make_trans_motif(
     Raises
     ------
     ValueError
-        If ``motifs`` is empty or ``expected_gap`` <= 0.
+        If ``motifs`` is empty, ``expected_gap`` <= 0, or ``prior_mode`` is
+        unknown.
     """
     if not motifs:
         raise ValueError("motifs list must be non-empty")
     if expected_gap <= 0:
         raise ValueError(f"expected_gap must be positive; got {expected_gap}")
+    if prior_mode not in ("uniform", "seqlet"):
+        raise ValueError(f"prior_mode must be 'uniform' or 'seqlet'; got {prior_mode!r}")
 
     K = len(motifs)
-    pi = np.ones(K, dtype=float) / (K * expected_gap)
+    if prior_mode == "uniform":
+        weights = np.ones(K, dtype=np.float64)
+    else:
+        known = [float(m.n_seqlets) for m in motifs if m.n_seqlets is not None]
+        fallback = float(np.median(known)) if known else 1.0
+        counts = np.array(
+            [float(m.n_seqlets) if m.n_seqlets is not None else fallback for m in motifs],
+            dtype=np.float64,
+        )
+        weights = np.maximum(counts + seqlet_pseudocount, 1e-6) ** seqlet_exponent
+
+    pi = (weights / weights.sum()) / expected_gap
 
     total = float(pi.sum())
     if total >= 1.0:
         pi = pi * (0.99 / total)
 
     return pi
+
+
+def fit_alpha_priors(
+    motifs: list[Motif],
+    windows: list[tuple[Motif, np.ndarray]],
+    *,
+    mode: str = "log_normal",
+    min_sigma: float | None = None,
+    max_sigma: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate per-motif empirical amplitude priors from TFModisco seqlet windows.
+
+    Parameters
+    ----------
+    motifs : list[Motif]
+        Ordered list of K motifs defining output index alignment.
+    windows : list[tuple[Motif, np.ndarray]]
+        Pairs of ``(motif_instance, window_array)`` from seqlets (typically
+        cropped to the same calibration/decode span as *motifs*).
+    mode : str
+        ``"log_normal"`` (default, for Student-t emission: returns ``mu_u`` and
+        ``sigma_u`` of ``log(alpha) ~ N(mu_u, sigma_u^2)``) or ``"normal"``
+        (for ``gaussian_bayes``: returns ``mu_m`` and ``tau_m`` of
+        ``alpha ~ N_+(mu_m, tau_m^2)``).
+    min_sigma, max_sigma : float or None
+        Optional bounds on the estimated prior standard deviation. Defaults to
+        ``(0.4, 1.0)`` for ``"log_normal"`` and ``(0.25, 1.5)`` for ``"normal"``.
+
+    Returns
+    -------
+    (alpha_mu, alpha_sigma) : tuple[np.ndarray, np.ndarray]
+        Both shaped ``(K,)``.
+    """
+    if mode not in ("log_normal", "normal"):
+        raise ValueError(f"mode must be 'log_normal' or 'normal'; got {mode!r}")
+
+    if mode == "log_normal":
+        lo_sig = 0.4 if min_sigma is None else float(min_sigma)
+        hi_sig = 1.0 if max_sigma is None else float(max_sigma)
+        default_mu, default_sig = 0.0, 0.6
+    else:
+        lo_sig = 0.25 if min_sigma is None else float(min_sigma)
+        hi_sig = 1.5 if max_sigma is None else float(max_sigma)
+        default_mu, default_sig = 1.0, 0.5
+
+    name_to_idx = {m.name: i for i, m in enumerate(motifs)}
+    K = len(motifs)
+    alpha_lists: list[list[float]] = [[] for _ in range(K)]
+
+    for motif_inst, window in windows:
+        idx = name_to_idx.get(motif_inst.name)
+        if idx is None:
+            continue
+        template = motif_inst.mean_hyp_contrib
+        if window.shape != template.shape:
+            raise ValueError(
+                f"Window shape {window.shape} does not match motif '{motif_inst.name}' "
+                f"shape {template.shape}"
+            )
+        f_sq = float((template**2).sum())
+        if f_sq <= 0.0:
+            continue
+        alpha = float((window * template).sum()) / f_sq
+        if alpha > 0.0 and np.isfinite(alpha):
+            alpha_lists[idx].append(alpha)
+
+    alpha_mu = np.full(K, default_mu, dtype=np.float64)
+    alpha_sigma = np.full(K, default_sig, dtype=np.float64)
+
+    for i, vals in enumerate(alpha_lists):
+        if not vals:
+            continue
+        arr = np.asarray(vals, dtype=np.float64)
+        if mode == "log_normal":
+            log_a = np.log(arr)
+            alpha_mu[i] = float(np.median(log_a))
+            if log_a.size >= 2:
+                # Robust MAD-based scale blended with std, clamped to [lo_sig, hi_sig]
+                std_est = float(np.std(log_a, ddof=1))
+                alpha_sigma[i] = float(np.clip(std_est, lo_sig, hi_sig))
+        else:
+            alpha_mu[i] = max(0.2, float(np.median(arr)))
+            if arr.size >= 2:
+                std_est = float(np.std(arr, ddof=1))
+                alpha_sigma[i] = float(np.clip(std_est, lo_sig, hi_sig))
+
+    return alpha_mu, alpha_sigma
+
+
+# Theoretical median(chi^2_d / d) for robust Gaussian-consistent scale estimation.
+_CHI2_MEDIAN_PER_DOF: dict[int, float] = {
+    1: 0.454936423119572,
+    2: 0.693147180559945,
+    3: 0.788657964751128,
+    4: 0.839173495008330,
+}
+
+
+def fit_student_t_scale(
+    bg_windows: list[np.ndarray],
+    sigma2_seqlets: np.ndarray | None = None,
+    *,
+    dof: float = 3.0,
+    floor_frac: float = 0.05,
+) -> float:
+    """Estimate a robust per-DOF background noise scale ``s0^2`` for Student-t emissions.
+
+    Uses the median of per-position squared norms ``||w||^2 / dof`` divided by
+    the theoretical ``median(chi^2_dof / dof)`` so the estimate is unbiased for
+    Gaussian noise while remaining immune to outlier peaks. When
+    ``sigma2_seqlets`` is supplied, floors ``s0^2`` at
+    ``floor_frac * median(sigma2_seqlets)`` so zero-padded attribution maps do
+    not collapse the scale to 0.
+    """
+    if dof <= 0.0:
+        raise ValueError(f"dof must be positive; got {dof}")
+
+    per_pos_sq: list[float] = []
+    for w in bg_windows:
+        arr = np.asarray(w, dtype=np.float64)
+        if arr.ndim == 1:
+            per_pos_sq.append(float((arr**2).sum()) / dof)
+        elif arr.ndim == 2:
+            col_sq = (arr**2).sum(axis=0) / dof
+            per_pos_sq.extend(col_sq.tolist())
+        else:
+            raise ValueError(f"Background window must be 1-D or 2-D; got shape {arr.shape}")
+
+    scale = 0.0
+    if per_pos_sq:
+        vals = np.asarray(per_pos_sq, dtype=np.float64)
+        nz = vals[vals > 0.0]
+        if nz.size > 0:
+            chi2_ratio = _CHI2_MEDIAN_PER_DOF.get(int(round(dof)), 1.0 - 2.0 / (9.0 * dof))
+            scale = float(np.median(nz)) / chi2_ratio
+
+    if sigma2_seqlets is not None and len(sigma2_seqlets) > 0:
+        seqlet_floor = float(floor_frac) * float(np.median(sigma2_seqlets))
+        scale = max(scale, seqlet_floor)
+
+    if scale <= 0.0:
+        return 1.0
+    return scale
+
+
+def sample_projected_bg_windows(
+    attr_maps: list[AttributionMap],
+    max_windows: int = 20_000,
+    seed: int = 0,
+) -> list[np.ndarray]:
+    """Sample observed-base scalar attribution values for projected scale estimation."""
+    if not attr_maps:
+        return []
+
+    lengths = np.array([am.length for am in attr_maps], dtype=np.int64)
+    total = int(lengths.sum())
+    if total == 0:
+        return []
+
+    offsets = np.cumsum(lengths)
+    if total <= max_windows:
+        chosen = np.arange(total, dtype=np.int64)
+    else:
+        rng = np.random.default_rng(seed)
+        chosen = rng.choice(total, size=max_windows, replace=False)
+
+    map_idx = np.searchsorted(offsets, chosen, side="right")
+    starts = np.concatenate([[0], offsets[:-1]])
+    cols = chosen - starts[map_idx]
+
+    base_cache: dict[int, np.ndarray] = {}
+    out: list[np.ndarray] = []
+    for m, c in zip(map_idx, cols):
+        mi = int(m)
+        ci = int(c)
+        b_idx = base_cache.get(mi)
+        if b_idx is None:
+            b_idx = attr_maps[mi].base_indices()
+            base_cache[mi] = b_idx
+        out.append(np.array([attr_maps[mi].attributions[b_idx[ci], ci]], dtype=np.float64))
+    return out
 
 
 def estimate_bg_freqs(
