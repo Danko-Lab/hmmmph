@@ -5,32 +5,79 @@ attribution maps from npz files, and write annotations to TSV.
 
 from __future__ import annotations
 
+import bisect
 import csv
+import gzip
 import sys
+import zipfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, TextIO
 
 import h5py
 import numpy as np
+from numpy.lib import format as np_format
 
 from hmmmph.types import INDEX_BASE, Annotation, AttributionMap, Motif, SeqletInterval
 
 
-def _load_npz_array(path: str | Path, label: str) -> np.ndarray:
-    """Load an array from an npz file, preferring 'arr_0' and falling back to the first key."""
-    data = np.load(path)
-    keys = list(data.keys())
-    if not keys:
-        raise ValueError(f"{label} file '{path}' contains no arrays")
-    if "arr_0" in data:
-        return data["arr_0"]
-    print(
-        f"Warning: {label} file '{path}' has no 'arr_0' key; "
-        f"using first key '{keys[0]}'. Keys present: {keys}",
-        file=sys.stderr,
-    )
-    return data[keys[0]]
+def _open_text(path: str | Path) -> TextIO:
+    """Open a plain or gzip-compressed text file for reading."""
+    p = Path(path)
+    if p.suffix == ".gz":
+        return gzip.open(p, "rt", newline="")
+    return p.open(newline="")
+
+
+def _load_npz_array(
+    path: str | Path,
+    label: str,
+    *,
+    max_rows: int | None = None,
+) -> np.ndarray:
+    """Load an array from an npz file, preferring 'arr_0' and falling back to the first key.
+
+    When *max_rows* is provided and smaller than the leading dimension of a
+    C-contiguous array, only the first *max_rows* rows are read from the zip
+    stream to avoid decompressing multi-gigabyte archives into RAM.
+    """
+    p = Path(path)
+    if max_rows is not None and max_rows >= 0 and zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p) as zf:
+            npy_names = [n for n in zf.namelist() if n.endswith(".npy")]
+            if not npy_names:
+                raise ValueError(f"{label} file '{path}' contains no arrays")
+            if "arr_0.npy" in npy_names:
+                member = "arr_0.npy"
+            else:
+                member = npy_names[0]
+                keys = [n[:-4] for n in npy_names]
+                print(
+                    f"Warning: {label} file '{path}' has no 'arr_0' key; "
+                    f"using first key '{keys[0]}'. Keys present: {keys}",
+                    file=sys.stderr,
+                )
+            with zf.open(member) as fh:
+                version = np_format.read_magic(fh)
+                shape, fortran, dtype = np_format._read_array_header(fh, version)
+                if not fortran and len(shape) >= 1 and max_rows < shape[0]:
+                    row_elems = int(np.prod(shape[1:], dtype=np.int64))
+                    n_bytes = int(max_rows) * row_elems * dtype.itemsize
+                    raw = fh.read(n_bytes)
+                    return np.frombuffer(raw, dtype=dtype).reshape((max_rows, *shape[1:])).copy()
+
+    with np.load(path) as data:
+        keys = list(data.keys())
+        if not keys:
+            raise ValueError(f"{label} file '{path}' contains no arrays")
+        if "arr_0" in data:
+            return data["arr_0"]
+        print(
+            f"Warning: {label} file '{path}' has no 'arr_0' key; "
+            f"using first key '{keys[0]}'. Keys present: {keys}",
+            file=sys.stderr,
+        )
+        return data[keys[0]]
 
 
 def _sorted_pattern_keys(group: h5py.Group) -> list[str]:
@@ -404,6 +451,8 @@ def load_attribution_maps(
     ohe_path: str | Path,
     indices: np.ndarray | None = None,
     *,
+    max_examples: int | None = None,
+    crop_width: int | None = None,
     warn_projected: bool = True,
 ) -> list[AttributionMap]:
     """Load AttributionMap objects from npz files.
@@ -422,7 +471,15 @@ def load_attribution_maps(
         Array shape: ``(n, 4, N)`` int or float. Base order: A=0, C=1, G=2, T=3.
     indices : np.ndarray or None
         Optional 1-D integer array selecting a subset of examples. If None,
-        all examples are loaded.
+        all examples (or up to *max_examples*) are loaded.
+    max_examples : int or None
+        Optional maximum number of leading examples to read from the archives
+        when *indices* is None (or after selecting *indices*). Streams only the
+        needed prefix from compressed ``.npz`` files to save RAM.
+    crop_width : int or None
+        Optional central crop width along the sequence axis (e.g. ``1000`` to
+        extract the central 1000 bp matching TFModisco seqlet coordinates from
+        a 2114 bp attribution array).
     warn_projected : bool
         If True (default), warn on stderr when *attr_path* appears to be
         OHE-masked projected contribution scores.
@@ -432,8 +489,16 @@ def load_attribution_maps(
     list[AttributionMap]
         One AttributionMap per example, in order.
     """
-    attr_data = _load_npz_array(attr_path, "attr")  # (n, 4, N)
-    ohe_data = _load_npz_array(ohe_path, "ohe")  # (n, 4, N)
+    max_rows: int | None = None
+    if indices is None and max_examples is not None:
+        max_rows = int(max_examples)
+    elif indices is not None:
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        if idx_arr.size > 0 and int(idx_arr.min()) >= 0:
+            max_rows = int(idx_arr.max()) + 1
+
+    attr_data = _load_npz_array(attr_path, "attr", max_rows=max_rows)  # (n, 4, N)
+    ohe_data = _load_npz_array(ohe_path, "ohe", max_rows=max_rows)  # (n, 4, N)
 
     if attr_data.ndim != 3:
         raise ValueError(f"attr array must be 3-D (n, 4, N); got shape {attr_data.shape}")
@@ -452,6 +517,19 @@ def load_attribution_maps(
     if indices is not None:
         attr_data = attr_data[indices]
         ohe_data = ohe_data[indices]
+    if max_examples is not None:
+        attr_data = attr_data[:max_examples]
+        ohe_data = ohe_data[:max_examples]
+
+    if crop_width is not None:
+        seq_len = attr_data.shape[2]
+        if crop_width <= 0 or crop_width > seq_len:
+            raise ValueError(
+                f"crop_width must be in [1, {seq_len}]; got {crop_width}"
+            )
+        offset = (seq_len - crop_width) // 2
+        attr_data = attr_data[:, :, offset : offset + crop_width]
+        ohe_data = ohe_data[:, :, offset : offset + crop_width]
 
     if warn_projected and is_projected_attribution_array(attr_data, ohe_data):
         print(
@@ -505,9 +583,9 @@ def write_annotations(
 
 
 def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
-    """Load an hmmmph annotations TSV (7-column or legacy 6-column) grouped by sequence_id."""
+    """Load an hmmmph annotations TSV (plain or ``.gz``, 7-col or 6-col) grouped by sequence_id."""
     by_seq: dict[str, list[Annotation]] = defaultdict(list)
-    with Path(path).open(newline="") as fh:
+    with _open_text(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         for row in reader:
             seq_id = row.get("sequence_id")
@@ -532,24 +610,103 @@ def normalize_finemo_motif_name(name: str) -> str:
     return name.replace("_patterns.", "_").replace("patterns.", "_")
 
 
+def load_region_starts(path: str | Path) -> dict[str, int]:
+    """Load per-region genomic start coordinates from a Fi-NeMo ``regions.npz`` archive.
+
+    Returns a mapping from ``str(peak_id)`` (or stringified 0-based index when
+    ``peak_id`` is absent) to integer genomic window start.
+    """
+    with np.load(path) as data:
+        if "start" not in data:
+            raise ValueError(
+                f"Region metadata file '{path}' does not contain a 'start' array; "
+                f"available keys: {list(data.keys())}"
+            )
+        starts = np.asarray(data["start"], dtype=np.int64)
+        if "peak_id" in data:
+            peak_ids = np.asarray(data["peak_id"], dtype=np.int64)
+            return {str(int(pid)): int(st) for pid, st in zip(peak_ids, starts)}
+        return {str(i): int(st) for i, st in enumerate(starts)}
+
+
+def load_region_intervals(path: str | Path) -> dict[str, tuple[str, int]]:
+    """Load per-region ``(chrom, start)`` genomic anchors from a Fi-NeMo ``regions.npz``.
+
+    Useful when mapping genomic hits from ``hits_unique.tsv.gz`` (which
+    deduplicates hits across overlapping peaks) back onto every evaluated peak
+    window that contains the genomic hit.
+    """
+    with np.load(path) as data:
+        if "start" not in data or "chr" not in data:
+            raise ValueError(
+                f"Region metadata file '{path}' must contain 'chr' and 'start' arrays; "
+                f"available keys: {list(data.keys())}"
+            )
+        starts = np.asarray(data["start"], dtype=np.int64)
+        chroms = [str(c) for c in data["chr"]]
+        if "peak_id" in data:
+            peak_ids = np.asarray(data["peak_id"], dtype=np.int64)
+            return {
+                str(int(pid)): (chrom, int(st))
+                for pid, chrom, st in zip(peak_ids, chroms, starts)
+            }
+        return {str(i): (chrom, int(st)) for i, (chrom, st) in enumerate(zip(chroms, starts))}
+
+
 def load_finemo_hits(
     path: str | Path,
     *,
     seq_id_col: str | None = None,
+    region_starts: dict[str, int] | np.ndarray | None = None,
+    region_intervals: dict[str, tuple[str, int]] | None = None,
+    crop_offset: int = 0,
+    window_width: int | None = None,
+    allowed_seq_ids: set[str] | None = None,
 ) -> dict[str, list[Annotation]]:
-    """Load a Fi-NeMo ``hits.tsv`` file into ``dict[sequence_id, list[Annotation]]``.
+    """Load a Fi-NeMo ``hits.tsv(.gz)`` file into ``dict[sequence_id, list[Annotation]]``.
 
     Supports standard Fi-NeMo column conventions:
     - sequence ID: ``peak_id``, ``example_idx``, ``seq_idx``, or ``sequence_id``
       (or explicit *seq_id_col*)
-    - coordinates: ``start_untrimmed``/``end_untrimmed`` or ``start``/``end``
-      (prefers ``start``/``end``)
+    - coordinates: ``start``/``end`` (fallback ``start_untrimmed``/``end_untrimmed``)
     - motif name: ``motif_name`` (normalized via :func:`normalize_finemo_motif_name`)
     - strand: ``strand`` (defaults to ``"+"``)
     - amplitude/score: ``hit_coefficient`` (fallback ``hit_importance`` / ``alpha``)
+
+    When Fi-NeMo hits use genomic coordinates:
+    - Supply *region_intervals* (from :func:`load_region_intervals`) together
+      with *window_width* (and optional *crop_offset*) to project every genomic
+      hit onto **all** target regions whose cropped window contains it. This is
+      essential for ``hits_unique.tsv.gz`` where Fi-NeMo deduplicates hits
+      across overlapping peaks!
+    - Alternatively, supply *region_starts* (from :func:`load_region_starts`)
+      to convert each row using only its own ``peak_id``.
     """
     by_seq: dict[str, list[Annotation]] = defaultdict(list)
-    with Path(path).open(newline="") as fh:
+    region_starts_arr = (
+        np.asarray(region_starts, dtype=np.int64)
+        if region_starts is not None and not isinstance(region_starts, dict)
+        else None
+    )
+    region_starts_dict = region_starts if isinstance(region_starts, dict) else None
+
+    # Pre-index target regions by chromosome for O(log R) genomic interval projection
+    by_chrom_starts: dict[str, list[int]] = {}
+    by_chrom_sids: dict[str, list[str]] = {}
+    if region_intervals is not None:
+        if window_width is None:
+            raise ValueError("window_width is required when region_intervals is provided")
+        grouped: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        for sid, (chrom, reg_start) in region_intervals.items():
+            if allowed_seq_ids is not None and sid not in allowed_seq_ids:
+                continue
+            grouped[chrom].append((reg_start + crop_offset, sid))
+        for chrom, pairs in grouped.items():
+            pairs.sort(key=lambda x: x[0])
+            by_chrom_starts[chrom] = [p[0] for p in pairs]
+            by_chrom_sids[chrom] = [p[1] for p in pairs]
+
+    with _open_text(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         fieldnames = reader.fieldnames or []
         id_candidates = (
@@ -558,10 +715,16 @@ def load_finemo_hits(
             else ["peak_id", "example_idx", "seq_idx", "sequence_id"]
         )
         id_col = next((c for c in id_candidates if c in fieldnames), None)
-        if id_col is None:
+        if id_col is None and region_intervals is None:
             raise ValueError(
                 f"Could not find sequence ID column in Fi-NeMo hits file '{path}'; "
                 f"available columns: {fieldnames}"
+            )
+        chr_col = "chr" if "chr" in fieldnames else ("chrom" if "chrom" in fieldnames else None)
+        if region_intervals is not None and chr_col is None:
+            raise ValueError(
+                f"Could not find 'chr'/'chrom' column in Fi-NeMo hits file '{path}' "
+                f"for region_intervals projection; available columns: {fieldnames}"
             )
         start_col = "start" if "start" in fieldnames else "start_untrimmed"
         end_col = "end" if "end" in fieldnames else "end_untrimmed"
@@ -574,9 +737,8 @@ def load_finemo_hits(
             None,
         )
 
+        seen_per_seq: dict[str, set[tuple[str, int, int, str]]] = defaultdict(set)
         for row in reader:
-            seq_id = str(row[id_col])
-            motif_name = normalize_finemo_motif_name(row["motif_name"])
             start = int(row[start_col])
             end = int(row[end_col])
             if end <= start:
@@ -584,6 +746,71 @@ def load_finemo_hits(
             strand = row.get("strand", "+") or "+"
             if strand not in ("+", "-"):
                 strand = "+"
+
+            if region_intervals is not None:
+                assert chr_col is not None and window_width is not None
+                chrom = row[chr_col]
+                w_starts = by_chrom_starts.get(chrom)
+                if not w_starts:
+                    continue
+                # Hit [start, end) lies inside [ws, ws + window_width) iff
+                # end - window_width <= ws <= start.
+                lo = bisect.bisect_left(w_starts, end - window_width)
+                hi = bisect.bisect_right(w_starts, start)
+                if lo >= hi:
+                    continue
+                motif_name = normalize_finemo_motif_name(row["motif_name"])
+                alpha = float(row[alpha_col]) if alpha_col is not None and row[alpha_col] else 1.0
+                score = float(row[score_col]) if score_col is not None and row[score_col] else 0.0
+                sids = by_chrom_sids[chrom]
+                for idx in range(lo, hi):
+                    ws = w_starts[idx]
+                    rel_s = start - ws
+                    rel_e = end - ws
+                    if rel_s < 0 or rel_e > window_width:
+                        continue
+                    sid = sids[idx]
+                    key = (motif_name, rel_s, rel_e, strand)
+                    if key in seen_per_seq[sid]:
+                        continue
+                    seen_per_seq[sid].add(key)
+                    by_seq[sid].append(
+                        Annotation(
+                            motif_name=motif_name,
+                            start=rel_s,
+                            end=rel_e,
+                            alpha=alpha,
+                            log_score=score,
+                            strand=strand,
+                        )
+                    )
+                continue
+
+            assert id_col is not None
+            seq_id = str(row[id_col])
+            if allowed_seq_ids is not None and seq_id not in allowed_seq_ids:
+                continue
+            motif_name = normalize_finemo_motif_name(row["motif_name"])
+            if region_starts_dict is not None:
+                reg_start = region_starts_dict.get(seq_id)
+                if reg_start is None:
+                    continue
+                start -= reg_start
+                end -= reg_start
+            elif region_starts_arr is not None:
+                idx = int(seq_id)
+                if idx < 0 or idx >= region_starts_arr.shape[0]:
+                    continue
+                reg_start = int(region_starts_arr[idx])
+                start -= reg_start
+                end -= reg_start
+            if crop_offset:
+                start -= crop_offset
+                end -= crop_offset
+            if end <= start:
+                continue
+            if window_width is not None and (start < 0 or end > window_width):
+                continue
             alpha = float(row[alpha_col]) if alpha_col is not None and row[alpha_col] else 1.0
             score = float(row[score_col]) if score_col is not None and row[score_col] else 0.0
             by_seq[seq_id].append(

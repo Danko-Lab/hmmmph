@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +20,10 @@ from hmmmph.eval import (
 )
 from hmmmph.io import (
     load_annotations,
+    load_attribution_maps,
     load_finemo_hits,
+    load_region_intervals,
+    load_region_starts,
     load_seqlet_intervals,
     normalize_finemo_motif_name,
     write_annotations,
@@ -291,3 +295,80 @@ class TestPhase3IOAndBenchmarkScript:
         summary = (out_dir / "benchmark_summary.tsv").read_text().splitlines()
         assert len(summary) == 4  # header + 2 HMMMPH models + finemo
         assert (out_dir / "per_motif_eval.tsv").exists()
+
+    def test_load_finemo_hits_gzip_and_genomic_crop_conversion(self, tmp_path):
+        regions_npz = tmp_path / "regions.npz"
+        np.savez(
+            regions_npz,
+            peak_id=np.array([0, 1], dtype=np.uint32),
+            start=np.array([10000, 20000], dtype=np.int32),
+        )
+        reg_starts = load_region_starts(regions_npz)
+        assert reg_starts == {"0": 10000, "1": 20000}
+
+        gz_path = tmp_path / "hits.tsv.gz"
+        with gzip.open(gz_path, "wt") as fh:
+            fh.write(
+                "peak_id\tstart\tend\tmotif_name\tstrand\thit_coefficient\n"
+                "0\t10110\t10116\tpos_patterns.pattern_0\t+\t1.5\n"  # -> 60..66 after crop(50)
+                "0\t10010\t10016\tpos_patterns.pattern_0\t+\t1.0\n"  # outside crop -> dropped
+                "1\t20080\t20084\tneg_patterns.pattern_1\t-\t2.0\n"  # filtered by seq_id
+            )
+        hits = load_finemo_hits(
+            gz_path,
+            region_starts=reg_starts,
+            crop_offset=50,
+            window_width=100,
+            allowed_seq_ids={"0"},
+        )
+        assert list(hits.keys()) == ["0"]
+        assert len(hits["0"]) == 1
+        assert (hits["0"][0].start, hits["0"][0].end) == (60, 66)
+        assert hits["0"][0].motif_name == "pos_pattern_0"
+
+    def test_load_finemo_hits_region_intervals_projects_overlapping_peaks(self, tmp_path):
+        regions_npz = tmp_path / "regions.npz"
+        np.savez(
+            regions_npz,
+            peak_id=np.array([0, 1], dtype=np.uint32),
+            chr=np.array(["chr1", "chr1"]),
+            start=np.array([10000, 10040], dtype=np.int32),
+        )
+        reg_intervals = load_region_intervals(regions_npz)
+        assert reg_intervals == {"0": ("chr1", 10000), "1": ("chr1", 10040)}
+
+        # Hit in hits_unique.tsv.gz is assigned only to peak_id=0,
+        # but falls inside both peak 0 [10050, 10150) and peak 1 [10090, 10190).
+        gz_path = tmp_path / "hits_unique.tsv.gz"
+        with gzip.open(gz_path, "wt") as fh:
+            fh.write(
+                "chr\tstart\tend\tmotif_name\tstrand\thit_coefficient\tpeak_id\n"
+                "chr1\t10100\t10108\tpos_patterns.pattern_1\t+\t2.5\t0\n"
+            )
+        hits = load_finemo_hits(
+            gz_path,
+            region_intervals=reg_intervals,
+            crop_offset=50,
+            window_width=100,
+            allowed_seq_ids={"0", "1"},
+        )
+        assert (hits["0"][0].start, hits["0"][0].end) == (50, 58)
+        assert (hits["1"][0].start, hits["1"][0].end) == (10, 18)
+
+    def test_load_attribution_maps_streaming_max_examples_and_crop_width(self, tmp_path):
+        attr = np.arange(5 * 4 * 20, dtype=np.float32).reshape(5, 4, 20)
+        ohe = np.zeros((5, 4, 20), dtype=np.int8)
+        ohe[:, 0, :] = 1
+        ohe[:, 0, 5:15] = 0
+        ohe[:, 2, 5:15] = 1  # central 10 bp are 'G'
+        attr_path = tmp_path / "attr.npz"
+        ohe_path = tmp_path / "ohe.npz"
+        np.savez_compressed(attr_path, attr)
+        np.savez_compressed(ohe_path, ohe)
+
+        maps = load_attribution_maps(
+            attr_path, ohe_path, max_examples=2, crop_width=10, warn_projected=False
+        )
+        assert len(maps) == 2
+        assert maps[0].sequence == "G" * 10
+        np.testing.assert_allclose(maps[1].attributions, attr[1, :, 5:15])

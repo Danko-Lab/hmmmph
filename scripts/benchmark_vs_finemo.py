@@ -16,10 +16,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import multiprocessing as mp
 import time
+import zipfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
+from numpy.lib import format as np_format
 
 from hmmmph.calibration import make_sigma2_calibration_inputs
 from hmmmph.emission import VALID_ATTR_MODES, VALID_EMISSION_MODELS, information_content
@@ -29,13 +33,17 @@ from hmmmph.io import (
     load_attribution_maps,
     load_finemo_hits,
     load_motifs,
+    load_region_intervals,
+    load_region_starts,
     load_seqlet_intervals,
     load_seqlet_windows,
     trim_motifs_by_contrib_scores,
+    write_annotations,
 )
 from hmmmph.params import (
     apply_sigma2_floor,
     estimate_bg_freqs,
+    fit_active_bg_scale,
     fit_alpha_priors,
     fit_sigma2,
     fit_sigma2_bg,
@@ -78,6 +86,57 @@ def _parse_model_spec(spec: str) -> tuple[str, str, str]:
     return em, am, bg
 
 
+_WORKER_DECODER: ViterbiDecoder | None = None
+_WORKER_KWARGS: dict[str, object] | None = None
+_WORKER_MAPS: list[AttributionMap] | None = None
+
+
+def _decode_chunk_worker(indices_slice: tuple[int, int]) -> list[list[Annotation]]:
+    assert _WORKER_DECODER is not None and _WORKER_KWARGS is not None and _WORKER_MAPS is not None
+    lo, hi = indices_slice
+    return [_WORKER_DECODER.annotate(_WORKER_MAPS[i], **_WORKER_KWARGS) for i in range(lo, hi)]
+
+
+def _decode_maps(
+    decoder: ViterbiDecoder,
+    decode_kwargs: dict[str, object],
+    attr_maps: list[AttributionMap],
+    workers: int = 1,
+) -> list[list[Annotation]]:
+    if not attr_maps:
+        return []
+    if workers <= 1 or len(attr_maps) < 4:
+        return [decoder.annotate(am, **decode_kwargs) for am in attr_maps]
+
+    # Warm up Numba JIT in parent before forking so child processes reuse compiled code.
+    first_res = decoder.annotate(attr_maps[0], **decode_kwargs)
+    rem = len(attr_maps) - 1
+    n_workers = min(workers, rem)
+    chunk_size = max(1, (rem + n_workers * 4 - 1) // (n_workers * 4))
+    slices = [
+        (1 + i, min(len(attr_maps), 1 + i + chunk_size))
+        for i in range(0, rem, chunk_size)
+    ]
+
+    global _WORKER_DECODER, _WORKER_KWARGS, _WORKER_MAPS
+    _WORKER_DECODER = decoder
+    _WORKER_KWARGS = decode_kwargs
+    _WORKER_MAPS = attr_maps
+    try:
+        ctx = mp.get_context("fork")
+        with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
+            chunks = list(ex.map(_decode_chunk_worker, slices))
+    finally:
+        _WORKER_DECODER = None
+        _WORKER_KWARGS = None
+        _WORKER_MAPS = None
+
+    out: list[list[Annotation]] = [first_res]
+    for ch in chunks:
+        out.extend(ch)
+    return out
+
+
 def _run_hmmmph_model(
     *,
     emission_model: str,
@@ -104,6 +163,8 @@ def _run_hmmmph_model(
     hybrid_proj_weight: float,
     expected_quiet_len: float,
     expected_active_len: float,
+    active_bg_quantile: float = 80.0,
+    workers: int = 1,
 ) -> tuple[dict[str, list[Annotation]], ViterbiDecoder, dict[str, object], float]:
     """Calibrate and decode one HMMMPH model configuration."""
     alpha_mu = None
@@ -129,16 +190,40 @@ def _run_hmmmph_model(
             if background_model == "two_state":
                 qh = fit_student_t_scale(bg_windows, dof=3.0)
                 qp = fit_student_t_scale(bg_proj_windows, dof=1.0)
-                run_sigma2_bg = max(run_sigma2_bg, float(np.median(s2_dof3)))
-                s2_bg_proj = max(s2_bg_proj, float(np.median(sigma2_raw_kept)))
+                run_sigma2_bg = fit_active_bg_scale(
+                    bg_windows,
+                    s2_dof3,
+                    dof=3.0,
+                    quantile=active_bg_quantile,
+                    floor_frac=0.05,
+                )
+                s2_bg_proj = fit_active_bg_scale(
+                    bg_proj_windows,
+                    sigma2_raw_kept,
+                    dof=1.0,
+                    quantile=active_bg_quantile,
+                    floor_frac=0.05,
+                )
                 s2_bg_quiet = max(min(qh, run_sigma2_bg), 1e-12)
                 s2_bg_quiet_proj = max(min(qp, s2_bg_proj), 1e-12)
         else:
-            run_sigma2_bg = max(sigma2_bg_raw * (4.0 / 3.0), float(np.median(s2_dof3)))
-            qp = fit_student_t_scale(bg_proj_windows, dof=1.0)
-            s2_bg_proj = max(qp, float(np.median(sigma2_raw_kept)))
+            run_sigma2_bg = fit_active_bg_scale(
+                bg_windows,
+                s2_dof3,
+                dof=3.0,
+                quantile=active_bg_quantile,
+                floor_frac=0.05,
+            )
+            s2_bg_proj = fit_active_bg_scale(
+                bg_proj_windows,
+                sigma2_raw_kept,
+                dof=1.0,
+                quantile=active_bg_quantile,
+                floor_frac=0.05,
+            )
             if background_model == "two_state":
                 qh = fit_student_t_scale(bg_windows, dof=3.0)
+                qp = fit_student_t_scale(bg_proj_windows, dof=1.0)
                 s2_bg_quiet = max(min(qh, run_sigma2_bg), 1e-12)
                 s2_bg_quiet_proj = max(min(qp, s2_bg_proj), 1e-12)
         run_sigma2_fwd = np.full(len(decode_motifs_fwd), run_sigma2_bg, dtype=np.float64)
@@ -183,9 +268,8 @@ def _run_hmmmph_model(
     )
 
     t0 = time.perf_counter()
-    hits_by_seq: dict[str, list[Annotation]] = {}
-    for sid, am in zip(sequence_ids, attr_maps):
-        hits_by_seq[sid] = decoder.annotate(am, **decode_kwargs)
+    decoded = _decode_maps(decoder, decode_kwargs, attr_maps, workers=workers)
+    hits_by_seq = {sid: anns for sid, anns in zip(sequence_ids, decoded)}
     elapsed = time.perf_counter() - t0
     return hits_by_seq, decoder, decode_kwargs, elapsed
 
@@ -233,6 +317,21 @@ def _summary_row(
     }
 
 
+def _peek_npz_seq_len(path: Path) -> int:
+    """Return the sequence length (axis 2) of the leading array in an npz without reading data."""
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as zf:
+            npy_names = [n for n in zf.namelist() if n.endswith(".npy")]
+            member = "arr_0.npy" if "arr_0.npy" in npy_names else npy_names[0]
+            with zf.open(member) as fh:
+                version = np_format.read_magic(fh)
+                shape, _, _ = np_format._read_array_header(fh, version)
+                return int(shape[2])
+    with np.load(path) as data:
+        key = "arr_0" if "arr_0" in data else list(data.keys())[0]
+        return int(data[key].shape[2])
+
+
 def _write_tsv(path: Path, rows: list[dict[str, object]]) -> None:
     if not rows:
         return
@@ -260,6 +359,15 @@ def main() -> None:
     parser.add_argument("--indices", nargs="+", type=int, default=None)
     parser.add_argument("--max-sequences", type=int, default=None)
     parser.add_argument(
+        "--crop-width",
+        type=int,
+        default=None,
+        help=(
+            "Optional central crop width (e.g. 1000 to match TFModisco seqlets "
+            "inside 2114 bp regions)."
+        ),
+    )
+    parser.add_argument(
         "--models",
         nargs="*",
         default=[
@@ -278,11 +386,26 @@ def main() -> None:
     )
     parser.add_argument(
         "--finemo-hits",
+        nargs="*",
+        default=[],
+        metavar="[LABEL=]PATH",
+        help="Optional Fi-NeMo hits.tsv(.gz) files to evaluate on the exact same metrics.",
+    )
+    parser.add_argument(
+        "--regions-npz",
         type=Path,
         default=None,
-        help="Optional Fi-NeMo hits.tsv to evaluate on the exact same metrics.",
+        help=(
+            "Optional Fi-NeMo regions.npz providing per-region genomic 'start' "
+            "coordinates for converting genomic Fi-NeMo hits to window-relative coordinates."
+        ),
     )
     parser.add_argument("--finemo-seq-id-col", default=None)
+    parser.add_argument(
+        "--save-hits",
+        action="store_true",
+        help="Write per-model HMMMPH annotation TSVs inside --output-dir.",
+    )
     parser.add_argument(
         "--refit-alpha-for-r2",
         action=argparse.BooleanOptionalAction,
@@ -300,13 +423,14 @@ def main() -> None:
     parser.add_argument("--null-max-sequences", type=int, default=200)
     parser.add_argument("--decode-cwm-trim-threshold", type=float, default=0.3)
     parser.add_argument("--expected-gap", type=float, default=20.0)
-    parser.add_argument("--prior-mode", choices=("uniform", "seqlet"), default="uniform")
-    parser.add_argument("--seq-weight", type=float, default=1.0)
+    parser.add_argument("--prior-mode", choices=("uniform", "seqlet"), default="seqlet")
+    parser.add_argument("--seq-weight", type=float, default=0.25)
     parser.add_argument("--pwm-pseudocount", type=float, default=1.0)
     parser.add_argument("--student-t-df", type=float, default=4.0)
     parser.add_argument("--hybrid-proj-weight", type=float, default=0.5)
     parser.add_argument("--expected-quiet-len", type=float, default=200.0)
     parser.add_argument("--expected-active-len", type=float, default=150.0)
+    parser.add_argument("--active-bg-quantile", type=float, default=80.0)
     parser.add_argument("--revcomp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--uniform-bg-freqs", action="store_true")
     parser.add_argument("--min-snr", type=float, default=0.05)
@@ -314,17 +438,29 @@ def main() -> None:
     parser.add_argument("--min-informative-cols", type=int, default=0)
     parser.add_argument("--informative-ic-threshold", type=float, default=0.5)
     parser.add_argument("--min-overlap-frac", type=float, default=0.5)
+    parser.add_argument("--workers", type=int, default=1, help="Number of worker processes.")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
     pattern_groups = tuple(args.pattern_groups)
     indices = np.array(args.indices) if args.indices is not None else None
 
+    full_seq_len = _peek_npz_seq_len(args.attr)
+    crop_offset = (
+        (full_seq_len - args.crop_width) // 2 if args.crop_width is not None else 0
+    )
+
     motifs_all = load_motifs(args.motifs, pattern_groups=pattern_groups)
     windows_all = load_seqlet_windows(args.motifs, motifs=motifs_all, pattern_groups=pattern_groups)
-    attr_maps = load_attribution_maps(args.attr, args.ohe, indices=indices, warn_projected=False)
-    if args.max_sequences is not None:
-        attr_maps = attr_maps[: args.max_sequences]
+    attr_maps = load_attribution_maps(
+        args.attr,
+        args.ohe,
+        indices=indices,
+        max_examples=args.max_sequences,
+        crop_width=args.crop_width,
+        warn_projected=False,
+    )
+    window_width = attr_maps[0].length if attr_maps else None
     sequence_ids = [
         str(int(indices[i])) if indices is not None else str(i) for i in range(len(attr_maps))
     ]
@@ -366,6 +502,12 @@ def main() -> None:
     sigma2_raw_kept = sigma2_raw_all[keep_mask]
     sigma2_floored_kept = sigma2_floored_all[keep_mask]
 
+    print(
+        f"Loaded {len(attr_maps)} sequences (len={window_width}, crop_offset={crop_offset}); "
+        f"kept {len(decode_motifs_fwd)}/{len(decode_motifs_all)} motifs "
+        f"(sigma2_bg_raw={sigma2_bg_raw:.3e}, sigma2_bg_floored={sigma2_bg_floored:.3e})."
+    )
+
     bg_freqs = (
         np.full(4, 0.25, dtype=np.float64)
         if args.uniform_bg_freqs
@@ -377,6 +519,7 @@ def main() -> None:
         trim_spans=decode_spans_all,
         allowed_seq_ids=seq_id_set,
     )
+    print(f"Loaded {len(seqlets)} TFModisco seqlets across {len(attr_maps)} sequences.")
 
     null_zero_maps = (
         make_null_attr_maps(attr_maps[: args.null_max_sequences], mode="zero", seed=args.seed)
@@ -415,6 +558,8 @@ def main() -> None:
                 }
             )
 
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
     for spec in args.models:
         em, am_mode, bg_mode = _parse_model_spec(spec)
         label = f"{em}:{am_mode}:{bg_mode}"
@@ -443,19 +588,31 @@ def main() -> None:
             hybrid_proj_weight=args.hybrid_proj_weight,
             expected_quiet_len=args.expected_quiet_len,
             expected_active_len=args.expected_active_len,
+            active_bg_quantile=args.active_bg_quantile,
+            workers=args.workers,
         )
+        if args.save_hits:
+            safe_label = label.replace(":", "__")
+            write_annotations(
+                args.output_dir / f"hits_{safe_label}.tsv",
+                ((sid, hits_by_seq.get(sid, [])) for sid in sequence_ids),
+            )
         zero_fpr = float("nan")
         shuf_fpr = float("nan")
         if args.run_null_fpr and null_bp > 0:
-            z_hits = sum(len(decoder.annotate(m, **dec_kwargs)) for m in null_zero_maps)
-            s_hits = sum(len(decoder.annotate(m, **dec_kwargs)) for m in null_shuf_maps)
+            z_hits = sum(
+                len(a) for a in _decode_maps(decoder, dec_kwargs, null_zero_maps, args.workers)
+            )
+            s_hits = sum(
+                len(a) for a in _decode_maps(decoder, dec_kwargs, null_shuf_maps, args.workers)
+            )
             zero_fpr = 1000.0 * z_hits / null_bp
             shuf_fpr = 1000.0 * s_hits / null_bp
 
         rep = evaluate_annotations(
             hits_by_seq,
             attr_maps,
-            decode_motifs_fwd,
+            decode_motifs_all,
             seqlets,
             sequence_ids=sequence_ids,
             min_overlap_frac=args.min_overlap_frac,
@@ -475,7 +632,7 @@ def main() -> None:
         rep = evaluate_annotations(
             hits,
             attr_maps,
-            decode_motifs_fwd,
+            decode_motifs_all,
             seqlets,
             sequence_ids=sequence_ids,
             min_overlap_frac=args.min_overlap_frac,
@@ -483,34 +640,54 @@ def main() -> None:
         )
         _record(label, rep)
 
-    if args.finemo_hits is not None:
-        fn_hits = load_finemo_hits(args.finemo_hits, seq_id_col=args.finemo_seq_id_col)
+    region_intervals = None
+    region_starts = None
+    if args.regions_npz is not None:
+        try:
+            region_intervals = load_region_intervals(args.regions_npz)
+        except ValueError:
+            region_starts = load_region_starts(args.regions_npz)
+    for entry in args.finemo_hits:
+        if "=" in entry:
+            label, path_str = entry.split("=", 1)
+        else:
+            label = "finemo" if len(args.finemo_hits) == 1 else Path(entry).stem
+            path_str = entry
+        fn_hits = load_finemo_hits(
+            path_str,
+            seq_id_col=args.finemo_seq_id_col,
+            region_starts=region_starts,
+            region_intervals=region_intervals,
+            crop_offset=crop_offset,
+            window_width=window_width,
+            allowed_seq_ids=seq_id_set,
+        )
         rep = evaluate_annotations(
             fn_hits,
             attr_maps,
-            decode_motifs_fwd,
+            decode_motifs_all,
             seqlets,
             sequence_ids=sequence_ids,
             min_overlap_frac=args.min_overlap_frac,
             refit_alpha=True,
         )
-        _record("finemo", rep)
+        _record(label, rep)
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     _write_tsv(args.output_dir / "benchmark_summary.tsv", summary_rows)
     _write_tsv(args.output_dir / "per_motif_eval.tsv", per_motif_rows)
 
     print(
         f"{'method':<32} {'hits':>8} {'rec':>7} {'s_rec':>7} "
-        f"{'R2_p':>7} {'CWM_p':>7} {'ov%':>6} {'zFPR/kb':>8}"
+        f"{'R2_p':>7} {'CWM_p':>7} {'sRec':>7} {'ov%':>6} {'zFPR/kb':>8}"
     )
-    print("-" * 92)
+    print("-" * 100)
     for r in summary_rows:
         print(
             f"{str(r['method']):<32} {int(r['total_hits']):>8} "
             f"{str(r['seqlet_recall']):>7} {str(r['strand_recall']):>7} "
             f"{str(r['r2_proj']):>7} {str(r['cwm_cos_proj_weighted']):>7} "
-            f"{str(r['frac_hits_overlapping']):>6} {str(r['null_zero_hits_per_kb']):>8}"
+            f"{str(r['short_recall']):>7} {str(r['frac_hits_overlapping']):>6} "
+            f"{str(r['null_zero_hits_per_kb']):>8}"
         )
 
 
