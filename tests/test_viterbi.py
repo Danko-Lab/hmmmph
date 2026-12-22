@@ -2,7 +2,7 @@ import numpy as np
 import pytest  # noqa
 
 from hmmmph.emission import score_matrix
-from hmmmph.types import AttributionMap, Motif
+from hmmmph.types import AttributionMap, Motif, expand_revcomp_motifs
 from hmmmph.viterbi import (
     ViterbiDecoder,
     _length_grouping_is_worthwhile,
@@ -248,6 +248,51 @@ class TestAnnotate:
         attr_map = AttributionMap(sequence="ACGTACGT", attributions=np.zeros((4, 8)))
         assert annotate(attr_map, [], trans_motif=0.1) == []
 
+    def test_revcomp_motif_recovered_with_minus_strand(self):
+        motif = make_motif(L=6, seed=21)
+        rc = motif.reverse_complement()
+        planted = 10
+        am = make_planted_attr_map(rc, planted=planted, N=35, true_alpha=3.0, seed=21)
+        expanded = expand_revcomp_motifs([motif])
+        anns = annotate(am, expanded, trans_motif=0.05, sigma2=0.01, sigma2_bg=1.0)
+        hits = [a for a in anns if a.start == planted]
+        assert len(hits) == 1
+        assert hits[0].motif_name == motif.name
+        assert hits[0].strand == "-"
+
+    def test_negative_alpha_does_not_shadow_overlapping_positive_motif(self):
+        """A stronger anti-correlated motif must not block an overlapping positive motif."""
+        rng = np.random.default_rng(77)
+        m_pos = make_motif(L=6, seed=31)
+        m_anti = Motif(
+            name="anti_blocker",
+            pwm=m_pos.pwm.copy(),
+            mean_hyp_contrib=-m_pos.mean_hyp_contrib.copy(),
+        )
+        # Make anti_blocker overlap by shifting 1 bp and having huge negative correlation
+        N = 30
+        planted = 10
+        seq_arr = rng.choice(list("ACGT"), size=N)
+        for j in range(m_pos.length):
+            seq_arr[planted + j] = "ACGT"[m_pos.pwm.argmax(axis=0)[j]]
+        attr = np.zeros((4, N))
+        attr[:, planted : planted + m_pos.length] = 2.0 * m_pos.mean_hyp_contrib
+        am = AttributionMap(sequence="".join(seq_arr), attributions=attr)
+
+        # Put m_anti FIRST so ties or stronger anti-match would win if negative alpha were allowed
+        anns = annotate(
+            am,
+            [m_anti, m_pos],
+            trans_motif=0.05,
+            sigma2=np.array([0.005, 0.05]),  # m_anti even has tighter sigma2!
+            sigma2_bg=1.0,
+            filter_negative_alpha=True,
+        )
+        hits = [a for a in anns if a.start == planted]
+        assert len(hits) == 1
+        assert hits[0].motif_name == m_pos.name
+        assert hits[0].alpha > 0.0
+
 
 # ---------------------------------------------------------------------------
 # Kernel equivalence: scalar, numpy, numba
@@ -328,12 +373,8 @@ class TestKernelEquivalence:
             params.log_stay,
         )
         s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp_scalar(*args_scalar)
-        g_starts, g_ends, g_idx, g_alphas, g_scores, g_n = _viterbi_dp_grouped_scalar(
-            *args_grouped
-        )
-        c_starts, c_ends, c_idx, c_alphas, c_scores, c_n = _viterbi_dp_grouped(
-            *args_grouped
-        )
+        g_starts, g_ends, g_idx, g_alphas, g_scores, g_n = _viterbi_dp_grouped_scalar(*args_grouped)
+        c_starts, c_ends, c_idx, c_alphas, c_scores, c_n = _viterbi_dp_grouped(*args_grouped)
 
         assert s_n == g_n == c_n
         np.testing.assert_array_equal(s_starts[:s_n], g_starts[:g_n])
@@ -407,3 +448,79 @@ class TestKernelEquivalence:
         assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=26)
         assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=49)
         assert not _length_grouping_is_worthwhile(K=10, n_unique_lengths=10)
+
+    def test_annotate_batch_matches_sequential_two_state_hybrid(self):
+        from hmmmph.types import AttributionBatch, expand_revcomp_motifs
+
+        motifs = expand_revcomp_motifs([make_motif(L=5, seed=0), make_motif(L=8, seed=1)])
+        maps = [make_planted_attr_map(motifs[0], planted=12, N=60, seed=s) for s in range(6)]
+        attr_arr = np.stack([m.attributions for m in maps]).astype(np.float32)
+        base_arr = np.stack([m.base_indices() for m in maps]).astype(np.uint8)
+        batch = AttributionBatch(attributions=attr_arr, base_indices=base_arr)
+
+        trans = np.full(len(motifs), 0.05 / len(motifs))
+        decoder = ViterbiDecoder(
+            motifs,
+            trans,
+            background_model="two_state",
+            expected_quiet_len=200.0,
+            expected_active_len=150.0,
+        )
+        seq_res = [
+            (
+                str(i),
+                decoder.annotate(
+                    AttributionMap(
+                        sequence=m.sequence,
+                        attributions=m.attributions.astype(np.float32).astype(np.float64),
+                    ),
+                    sigma2=0.05,
+                    sigma2_bg=0.05,
+                    seq_weight=0.25,
+                    emission_model="gaussian_bayes",
+                    attr_mode="hybrid",
+                    sigma2_bg_proj=0.05,
+                    sigma2_bg_quiet=0.01,
+                    sigma2_bg_quiet_proj=0.01,
+                ),
+            )
+            for i, m in enumerate(maps)
+        ]
+        batch_1 = decoder.annotate_batch(
+            batch,
+            sigma2=0.05,
+            sigma2_bg=0.05,
+            seq_weight=0.25,
+            emission_model="gaussian_bayes",
+            attr_mode="hybrid",
+            sigma2_bg_proj=0.05,
+            sigma2_bg_quiet=0.01,
+            sigma2_bg_quiet_proj=0.01,
+            n_workers=1,
+            chunk_size=2,
+        )
+        batch_2 = decoder.annotate_batch(
+            batch,
+            sigma2=0.05,
+            sigma2_bg=0.05,
+            seq_weight=0.25,
+            emission_model="gaussian_bayes",
+            attr_mode="hybrid",
+            sigma2_bg_proj=0.05,
+            sigma2_bg_quiet=0.01,
+            sigma2_bg_quiet_proj=0.01,
+            n_workers=2,
+            chunk_size=2,
+        )
+        assert len(batch_1) == len(batch_2) == len(seq_res)
+        for (sid_s, a_s), (sid_1, a_1), (sid_2, a_2) in zip(seq_res, batch_1, batch_2):
+            assert sid_s == sid_1 == sid_2
+            assert [(x.motif_name, x.strand, x.start, x.end) for x in a_s] == [
+                (x.motif_name, x.strand, x.start, x.end) for x in a_1
+            ]
+            assert [(x.motif_name, x.strand, x.start, x.end) for x in a_s] == [
+                (x.motif_name, x.strand, x.start, x.end) for x in a_2
+            ]
+            for x, y in zip(a_s, a_2):
+                assert np.isclose(x.alpha, y.alpha, rtol=1e-6, atol=1e-6)
+                assert np.isclose(x.log_score, y.log_score, rtol=1e-6, atol=1e-6)

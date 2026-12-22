@@ -1,287 +1,112 @@
 # Implementation Notes
 
-This document is now a current architecture and maintenance note rather than the original
-phase-by-phase build plan. See `notes/idea_log.md` for the broader mathematical design
-discussion and `notes/calibration_handoff.md` for the real-data calibration handoff.
+This document is a current architecture and maintenance note for HMMMPH. See:
+
+- `notes/architecture_review_and_redesign.md` for the mathematical derivation and design decisions behind the redesigned emission, attribution-mode, and two-state background model;
+- `notes/k562_benchmark_results.md` for K562 PRO-cap BPNet benchmarks vs. Fi-NeMo and full-dataset speed/memory measurements;
+- `notes/idea_log.md` for the original design log;
+- `notes/calibration_handoff.md` for the historical (superseded) legacy calibration handoff.
 
 ## Local environment
 
-Use a repo-local uv virtual environment for all development, tests, and benchmarks:
+Use a repo-local uv virtual environment for all development, tests, and benchmarks. `numba` and `figwig` are required dependencies; `pytest` and `ruff` live in the PEP 735 `[dependency-groups] dev` group in `pyproject.toml`:
 
 ```bash
-uv venv .venv
-uv pip install -e ".[dev]"
+uv sync                          # create/sync .venv with editable package + dev tools
 ```
 
-For optional numba acceleration used by longer decode benchmarks:
+In environments where the default uv cache is not writable, keep the cache in the repo:
 
 ```bash
-uv pip install -e ".[dev,fast]"
+UV_CACHE_DIR=.uv-cache uv sync
 ```
 
-In sandboxed environments where the default uv cache is not writable, prefix setup and
-verification commands with `UV_CACHE_DIR=.uv-cache`. Run every test, lint, diagnostic,
-and benchmark through the environment with `uv run`.
+Run tests, linting, and benchmarks through the local environment via `uv run`:
+
+```bash
+uv run pytest
+uv run ruff check src/ scripts/ tests/
+uv run ruff format --check src/ scripts/ tests/
+uv run ty check src/
+uv run python scripts/benchmark_decode_throughput.py --help
+```
 
 ## Current architecture
 
-HMMMPH is a semi-Markov HMM over sequence bases and 4-channel hypothetical attribution
-maps. The key modules are:
+HMMMPH is a semi-Markov HMM over joint `(sequence, attribution)` observations. Key modules:
 
-- `src/hmmmph/types.py`: `Motif`, `AttributionMap`, and `Annotation` dataclasses.
-- `src/hmmmph/emission.py`: vectorized motif/background emission scoring and closed-form
-  amplitude estimation.
-- `src/hmmmph/viterbi.py`: semi-Markov Viterbi decoder plus the public `annotate` API.
-- `src/hmmmph/params.py`: sigma2 fitting, background variance fitting, sigma2 floors,
-  and transition-prior construction.
-- `src/hmmmph/calibration.py`: calibration-only CWM support spans and sigma2 input
-  cropping.
-- `src/hmmmph/io.py`: TF-MoDISco HDF5 loading, NPZ loading, seqlet-window extraction,
-  and annotation TSV writing.
-- `src/hmmmph/cli.py`: `hmmmph annotate` and `hmmmph report`.
-- `src/hmmmph/report.py`: self-contained HTML reports with CWM logos, alpha
-  distributions, and co-occurrence summaries.
-- `scripts/sweep_calibration_profile.py`: remote-friendly calibration/filter sweeps and
-  decode profiling.
-- `scripts/audit_motif_filters.py`: motif-level filter audit table.
-- `scripts/diagnose_decoder_calibration.py`: legacy decoder-comparison regression check.
-- `scripts/benchmark_decode_throughput.py`: focused emission, decoder, multiprocessing,
-  and chunk-size benchmark on real data.
+- `src/hmmmph/types.py`: `Motif`, `AttributionMap`, `AttributionBatch` (2-bit DNA byte-packing: `pack_bases_2bit`, `unpack_bases_2bit`, `count_bases_2bit`), `Annotation`, `SeqletInterval`, and reverse-complement helpers (`reverse_complement_motif`, `expand_revcomp_motifs`).
+- `src/hmmmph/emission.py`: emission score precomputation (`score_matrix`), `EmissionParams`, DP length-bucket packing (`_pack_length_buckets`) for batched `float32` `SGEMM`, Dirichlet PWM smoothing (`smooth_pwm`), and `gaussian_bayes` / `student_t` / `gaussian` kernels across `hybrid`, `projected`, and `hypothetical` attribution modes.
+- `src/hmmmph/viterbi.py`: semi-Markov Viterbi decoder (`ViterbiDecoder`, `annotate`, `annotate_batch`, `make_decoder_params`), supporting single-state and sticky two-state (`bg_quiet` + `bg_active`) background models with `nogil` Numba + bucketed OpenBLAS `SGEMM` + exact branch-and-bound lazy PWM scoring.
+- `src/hmmmph/params.py`: `HMMParams`, empirical base frequencies (`estimate_bg_freqs`), shared/active background scale fitting (`fit_student_t_scale`, `fit_active_bg_scale`), empirical seqlet alpha priors (`fit_alpha_priors`), seqlet-count or uniform transition priors (`make_trans_motif`), and legacy Gaussian calibration (`fit_sigma2`, `fit_sigma2_bg`, `apply_sigma2_floor`).
+- `src/hmmmph/calibration.py`: CWM-supported `sigma2` calibration spans (`make_sigma2_calibration_inputs`).
+- `src/hmmmph/io.py`: TF-MoDISco HDF5 loading (`load_motifs`, `load_seqlet_intervals`, `load_seqlet_windows`, `trim_motifs_by_contrib_scores`), concurrent chunked `.npz` streaming (`load_attribution_batch`, `load_attribution_maps`), annotation TSV I/O, Fi-NeMo hit loading (`load_finemo_hits`), and genomic region loading (`load_region_intervals`, `load_region_intervals_bed`).
+- `src/hmmmph/eval.py`: single-pass Numba QC evaluation (`evaluate_annotations`, seqlet & strand recall, projected & hypothetical $R^2$, empirical Hit–Seqlet CWM cosine similarity, overlap/fragmentation, and zero/shuffled null generators).
+- `src/hmmmph/metaplot.py`: stranded & unstranded hit-centered signal metaplots oriented 5'→3' via multi-threaded `figwig` BigWig I/O or `.npz` signal tracks.
+- `src/hmmmph/report.py`: self-contained Fi-NeMo-style HTML report (`write_report`) with pure-Python vector SVG CWM logos, metaplots, histograms, global QC scatters, co-occurrence heatmap, and optional companion `motif_report.tsv` / `motif_occurrences.tsv`.
+- `src/hmmmph/cli.py`: `hmmmph annotate` and `hmmmph report` subcommands.
+- `scripts/`:
+  - `scripts/benchmark_vs_finemo.py`: full benchmark harness comparing HMMMPH configurations vs. TF-MoDISco seqlets and Fi-NeMo `hits.tsv`.
+  - `scripts/benchmark_decode_throughput.py`: focused emission, decoder, threading, and chunk-size throughput benchmark.
+  - `scripts/sweep_calibration_profile.py`: remote-friendly calibration/filter sweeps.
+  - `scripts/audit_motif_filters.py`: motif-level IC, SNR, and CWM calibration-span audit table.
+  - `scripts/diagnose_decoder_calibration.py`: legacy decoder-comparison regression check.
 
 ## Data model
 
-`Motif` stores a PWM and a mean hypothetical contribution template, both shaped `(4, L)`.
-The CWM template is the attribution emission target. The PWM supplies the observed-base
-sequence likelihood.
+- `Motif` stores a PWM (`pwm`), mean hypothetical contribution template (`mean_hyp_contrib`), optional observed-base CWM (`contrib_scores`), both shaped `(4, L)`, plus `seqlet_count`, `strand` (`"+"` / `"-"`), and `canonical_name`.
+- `AttributionMap` represents a single sequence (`sequence`, `attributions` shaped `(4, N)`).
+- `AttributionBatch` represents a large dataset compactly in memory: `packed_bases` (2-bit DNA packed 4 bases/byte, ~14 MiB for 56k × 1 kb), `valid_mask`, and contiguous `float32` `attributions` shaped `(M, 4, N)` streamed directly in chunks from `.npz` without materializing full uncropped arrays or Python strings.
+- `Annotation` stores `motif_name`, `strand`, half-open `[start, end)`, fitted `alpha`, and `log_score`.
 
-`AttributionMap` stores a sequence string and a `(4, N)` attribution array. The emission
-model uses all four attribution channels at each position, not just the observed base
-channel.
+## Emission & background model
 
-`Annotation` stores motif name, half-open sequence coordinates, fitted alpha, and the
-motif log-emission score.
+Default configuration (`hmmmph annotate`): `--emission-model gaussian_bayes --attr-mode hybrid --background-model two_state --active-bg-quantile 80.0 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp --decode-cwm-trim-threshold 0.3`.
 
-## Emission model
+1. **Sequence term:** Dirichlet-smoothed PWM (`--pwm-pseudocount 1.0`) vs. empirical background nucleotide frequencies from `--ohe`, scaled by `--seq-weight 0.25` (suppressing sequence-only false positives on zero-attribution windows).
+2. **Attribution modes:**
+   - `hybrid` (default): combines OHE-projected actual contributions (`contrib_scores`, weight `--hybrid-proj-weight 0.5`) with full 4-channel hypothetical contributions (`hypothetical_contribs`).
+   - `projected`: OHE-projected actual contributions only (lowest shuffled-null FPR, ~30% faster, also works directly on projected-only `.npz` inputs).
+   - `hypothetical`: full 4-channel hypothetical contributions only.
+3. **Emission likelihoods:**
+   - `gaussian_bayes` (default): shared variance scale across motifs and active background (eliminating per-motif variance arbitrage) with exact analytical marginalization of motif amplitude $\alpha > 0$ under an empirical truncated-normal prior fitted per motif from TF-MoDISco seqlet windows (`fit_alpha_priors`).
+   - `student_t`: heavy-tailed per-position Student-t likelihood (`--student-t-df 4.0`) with Log-Normal prior on $\alpha > 0$.
+   - `gaussian`: legacy plug-in MLE Gaussian with `apply_sigma2_floor` (`--sigma2-floor-frac 1.0`).
+4. **Background states:**
+   - `two_state` (default): sticky `bg_quiet` (robust median scale via `fit_student_t_scale`) + `bg_active` (upper empirical quantile of background variance via `fit_active_bg_scale`, default quantile `80.0`).
+   - `single`: single background state.
+5. **Orientation & priors:**
+   - Forward and reverse-complement motif states are included by default (`--revcomp` / `--no-revcomp`).
+   - Entry transitions use smoothed TF-MoDISco seqlet-count weights (`--prior-mode seqlet`) or uniform weights (`--prior-mode uniform`), normalized to `sum(pi_m) = 1 / expected_gap`.
 
-For a motif window, the decoder scores:
+## Decoding & performance architecture
 
-```text
-log p_m(sequence window) + log N(A_window | alpha_hat * F_m, sigma2_m)
-```
+The hot decode path in `ViterbiDecoder.decode_batch` (`annotate_batch`) is designed for high multi-core throughput and low peak RAM:
 
-`alpha_hat` is estimated analytically by projecting the observed attribution window onto
-the motif CWM template:
+- **Shared-memory multi-threading (`--workers N`):** uses `ThreadPoolExecutor` over shared read-only `AttributionBatch` arrays with zero pickling or forked-process memory duplication (unlike the earlier `ProcessPoolExecutor` design).
+- **Length-bucketed OpenBLAS `float32` `SGEMM`:** motifs are packed into contiguous length buckets (padded via DP to minimize waste), and mini-batches (`B=8`) compute attribution template correlations via `np.matmul(..., out=...)` with BLAS pinned to 1 thread per worker (`_single_thread_blas()`).
+- **Fused `nogil` Numba DP + exact branch-and-bound lazy PWM scoring:** since smoothed `log_pwms <= 0`, the attribution upper bound is checked before evaluating 2-bit DNA PWM sums, skipping >90% of motif/position PWM evaluations with bit-exact Viterbi parity (within `float32` rounding).
+- **Fast QC & reporting:** single-pass Numba evaluation (`_eval_batch_nonoverlap_numba`), multi-threaded `figwig` BigWig extraction, and pure-Python vector SVG logos/metaplots/histograms.
 
-```text
-alpha_hat = <A, F_m> / ||F_m||^2
-```
-
-The background model uses uniform base frequencies by default and a zero-centered
-Gaussian with `sigma2_bg`.
-
-Before decoding, `score_matrix` precomputes:
-
-- one row per motif with the best motif log-emission at each start position,
-- one background row with the per-position background log-emission,
-- one alpha row per motif for traceback and filtering.
-
-## Viterbi decoder
-
-The decoder uses a prefix-position semi-Markov recurrence. Background emits one base at a
-time. Each motif emits its full length in one transition.
-
-```text
-best[j] = max(
-    best[j - 1] + log_stay + bg_score[j - 1],
-    max_m best[j - L_m] + log_pi_m + motif_score[m, j - L_m],
-)
-```
-
-Traceback records motif starts and ends from the selected prefix transitions. Public
-`annotate` returns hits sorted by start coordinate and filters `alpha <= 0` by default.
-`min_alpha` can apply a stricter positive amplitude threshold.
-
-## Parameter calibration
-
-`fit_sigma2` estimates one residual variance per motif from matched seqlet windows:
-
-```text
-residual = window - alpha_hat * motif.mean_hyp_contrib
-sigma2_m = mean(residual^2)
-```
-
-`make_sigma2_calibration_inputs` can crop only those fitting inputs to the CWM-supported
-core. This addresses long TF-MoDISco seqlet windows whose flanks help alignment but should
-not dominate emission variance. Cropping preserves motif names and order so the returned
-`sigma2` array remains aligned to the original motif list. This calibration-only crop
-does not change annotation spans or Viterbi scoring; decode-time trimming is controlled
-separately by `--decode-cwm-trim-threshold`.
-
-`fit_sigma2_bg` samples background attribution columns. `apply_sigma2_floor` then raises
-`sigma2_bg` to at least `median(sigma2_m)` and floors each `sigma2_m` to
-`floor_frac * sigma2_bg`. The default `floor_frac=1.0` removes the normalization bonus
-from motifs with artificially small variance.
-
-`make_trans_motif` sets a uniform transition prior:
-
-```text
-pi_m = 1 / (K * expected_gap)
-sum(pi_m) = 1 / expected_gap
-```
-
-If the requested total transition mass would be too high, it is rescaled below 1 while
-preserving uniform ratios. Motif length is not part of the prior.
+On full K562 PRO-cap BPNet (56,129 peaks × 1,000 bp, 8 CPUs, `--workers 8 --chunk-size 250`), count-head `annotate` runs in ~40s (~1.4 GiB RSS) and `report` in ~22s; profile-head `annotate` runs in ~65s (~1.4 GiB RSS) and `report` in ~25s. See `notes/k562_benchmark_results.md` (Section 4) for full benchmarks.
 
 ## CLI surface
 
-The main command is:
-
-```bash
-hmmmph annotate \
-  --motifs motifs.h5 \
-  --attr attr.npz \
-  --ohe ohe.npz \
-  --output annotations.tsv \
-  [--expected-gap 20] \
-  [--pattern-groups pos_patterns neg_patterns] \
-  [--indices 0 1 2] \
-  [--keep-negative-alpha] \
-  [--min-alpha A] \
-  [--sigma2-floor-frac 1.0] \
-  [--sigma2-cwm-trim-threshold 0.3] \
-  [--decode-cwm-trim-threshold 0.3] \
-  [--min-snr 0.05] \
-  [--min-mean-ic X] \
-  [--min-informative-cols N] \
-  [--informative-ic-threshold 0.5] \
-  [--workers N] \
-  [--chunk-size N] \
-  [-v]
-```
-
-`hmmmph report` consumes an annotation TSV and motif HDF5 file to generate a standalone
-HTML QC report.
-
-## Diagnostics
-
-Use `scripts/sweep_calibration_profile.py` on the remote server when attribution maps are
-too large to store locally. It mirrors the CLI calibration path, sweeps alpha,
-`expected_gap`, sigma2 CWM trimming, decode-time CWM trimming, sigma2 floors, SNR, and IC
-filters, and writes:
-
-- `sweep_summary.tsv`: one row per run and alpha threshold with hit counts, seqlet ratios,
-  parameter summaries, and timing.
-- `per_motif_top.tsv`: top overcalled motifs per run and alpha threshold.
-- `recommendations.txt`: quick shortlist of rows closest to the requested hits/seqlet
-  target.
-
-Use `scripts/audit_motif_filters.py` to inspect motif-level properties. It reports
-information content, CWM norms, optional hit/seqlet counts, and sigma2 calibration spans:
-`sigma2_calib_start`, `sigma2_calib_end`, `sigma2_calib_len`, and
-`sigma2_calib_frac`.
-
-The decoder comparison section of `diagnose_decoder_calibration.py` is now mostly a
-regression check because the corrected recurrence is in the core decoder. The script is
-not needed for routine calibration sweeps.
-
-Use `scripts/benchmark_decode_throughput.py` for performance-only checks on real data.
-It reports emission packing, first-call numba compilation when available, score matrix
-timings, sequential decode timings, and multiprocessing chunk-size throughput.
-
-Current real-data throughput notes:
-
-- With worker-local decoder initialization, `--chunk-size 1` is the preferred default.
-  Larger chunks did not improve 8-worker real-data throughput and often made load
-  balancing worse.
-- The serial numba emission backend is substantially faster than the grouped
-  `np.correlate` backend on both tested real catalogs. Keep `np.correlate` as a fallback
-  and benchmark reference, not as an auto-selected production backend.
-- First-worker timing should be read separately from steady-state throughput. It includes
-  process startup, worker initialization, packed emission params, and first-use JIT.
-  Subsequent tasks are much closer to steady-state decode cost.
-- Backend score comparisons should only subtract shared finite entries. Motif rows contain
-  `-inf` at invalid starts, so direct `scores - other_scores` can produce harmless
-  `-inf - -inf` warnings.
+- `hmmmph annotate`: calibrates parameters from TF-MoDISco seqlets and `--attr`/`--ohe`, decodes all sequences (with optional `--crop-width`, `--max-sequences`, `--indices`, `--workers`, `--chunk-size`), and writes TSV (`sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score`).
+- `hmmmph report`: generates a self-contained Fi-NeMo-style HTML QC report (plus optional `--tsv-dir` companion tables `motif_report.tsv` and `motif_occurrences.tsv`) with seqlet/strand recall, projected & hypothetical $R^2$, empirical Hit vs. TF-MoDISco CWM logos, co-occurrence heatmap, and optional stranded (`--signal-plus`/`--signal-minus`) or unstranded (`--signal` or `--signal-npz`) hit-centered metaplots via `figwig`.
 
 ## Validation
 
-Unit tests cover the core emission, parameter, calibration, Viterbi, CLI, I/O, and report
-paths. Run targeted checks with:
-
-```bash
-uv run pytest tests/test_calibration.py tests/test_io.py tests/test_params.py tests/test_cli.py tests/test_viterbi.py
-```
-
-Run the full suite and lint before releases:
+Unit tests cover emission math, parameter fitting, calibration spans, 2-bit packing, Viterbi decoding (exactness between `ViterbiDecoder` fast path and `score_matrix` reference), evaluation metrics, BigWig/array metaplots, HTML reporting, I/O, and CLI end-to-end flows:
 
 ```bash
 uv run pytest
 uv run ruff check src/ scripts/ tests/
 ```
 
-If `uv` recreates the environment, dependency downloads may be required before tests can
-run. In this repository's sandbox, use `UV_CACHE_DIR=.uv-cache uv run ...` if the default
-uv cache is not accessible.
+## Future / deferred ideas
 
-## Deferred ideas
-
-### Emission performance
-
-The current fast path packs motif templates/PWMs once per decoder and uses a serial numba
-kernel inside each process worker. This keeps CPU parallelism controlled by
-`ProcessPoolExecutor`, avoiding nested numba threads. The kernel also precomputes
-sequence-only squared attribution window sums once per unique motif length, so the hot
-loop is mostly motif-specific template dot products and PWM log-score accumulation.
-
-Benchmarks on real 10k-sequence runs showed:
-
-- chunk size 1 is best among tested chunk sizes after worker initialization;
-- grouped `np.correlate` is about 4x slower than serial numba emission;
-- manually unrolling the fixed four-channel inner loop did not help in toy benchmarks;
-- `sq_sum_by_length` clarified the calculation and removes redundant work, but did not
-  materially move real-data wall time.
-
-Further speedups probably require a more meaningful layout or algorithm change:
-
-- **Transposed attribution layout:** benchmark a kernel that consumes `(N, 4)` attribution
-  arrays, so the four channels at a position are contiguous in memory. This may improve
-  cache behavior for the motif/start/position loop, but it adds either a per-sequence
-  transpose or an upstream storage convention change.
-- **Template layout variants:** benchmark packed templates shaped `(K, L, 4)` instead of
-  `(K, 4, L)` to make the four template channels for a motif column contiguous when
-  paired with a transposed attribution view.
-- **Length-grouped numba kernels:** iterate by length group and use length-specific
-  packed motif blocks. This could improve memory locality and remove per-motif length
-  checks, but it needs careful packing and exactness checks.
-- **Batched same-length dot products:** for groups with many motifs of the same length,
-  benchmark a `sliding_window_view` plus `einsum`/`tensordot` path with a memory cap.
-  This may exploit optimized BLAS-like kernels but risks large temporary arrays and was
-  not added to production without real-data evidence.
-- **PWM/log-template decomposition:** separately time template dot products versus PWM
-  log-score accumulation. If PWM scoring is unexpectedly large, precomputing per-motif
-  PWM tracks or a small base/position lookup layout may be worthwhile.
-
-Any future backend should be compared with `scripts/benchmark_decode_throughput.py` on
-both count and profile attribution inputs, checking steady-state single-sequence emission,
-8-worker throughput, and finite-entry score/alpha agreement.
-
-Forward-backward posterior decoding would provide soft state probabilities and confidence
-scores. It is most valuable as a diagnostic or as the E-step for future parameter
-estimation; it should not be expected to fix overcalling unless posteriors are explicitly
-thresholded.
-
-Near-seqlet background sampling may improve positive motif sensitivity if global
-background columns remain too quiet relative to signal-adjacent background.
-
-Reverse-complement states would double motif states and report strand-aware annotations.
-This matters when downstream genomic coordinates require motif orientation.
-
-Motif-specific transition priors could use seqlet counts, known-motif status, or manual
-curation confidence to penalize suspicious patterns without globally increasing
-`expected_gap`.
-
-Shorter seqlet extraction, such as tangermeme `recursive_seqlets`, could be explored if
-CWM-masked sigma2 calibration does not fully solve flank-contaminated variance estimates.
-
-Zero-sum 3-degree-of-freedom Gaussian calibration may better match mean-normalized
-attribution maps, but it is a lower-priority calibration refinement.
+- **Diffuse long patterns in profile heads:** some profile-head TF-MoDISco patterns (e.g. 35–50 bp broad nucleosome/GC-skew or multi-element patterns like `pos_pattern_5`, `pos_pattern_13`, `neg_pattern_0` in K562 PRO-cap) are trimmed aggressively or under-recalled compared to sharp TF cores. Investigating adaptive trimming, multi-scale / diffuse-pattern handling, or per-motif length normalization is the next planned modeling improvement.
+- **Forward-backward posterior decoding:** computing soft per-position state posteriors for calibrated hit confidence scores or EM-style parameter refinement.
+- **Recursive / shorter seqlet extraction:** exploring `recursive_seqlets`-style sub-seqlet decomposition if CWM-trimmed seqlet windows remain flank-contaminated on new assays.
+- **Zero-sum 3-DOF attribution covariance:** explicitly projecting out the per-position mean across the 4 hypothetical channels if mean-centered attribution assays benefit beyond `hybrid` / `projected` modes.

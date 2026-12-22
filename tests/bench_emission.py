@@ -142,7 +142,9 @@ def main() -> None:
             motifs,
             sigma2,
             sigma2_bg,
-            emission_params=emission_params,
+            emission_params=make_emission_params(motifs, pwm_pseudocount=0.0),
+            pwm_pseudocount=0.0,
+            allow_negative_alpha=True,
         )
         np.testing.assert_allclose(opt_scores, ref_scores, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(opt_alphas, ref_alphas, rtol=1e-12, atol=1e-12)

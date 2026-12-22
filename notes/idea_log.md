@@ -4,17 +4,15 @@ A record of early design discussions about the core modeling approach for HMMMPH
 
 ## Current implementation note
 
-The implemented system is the semi-Markov HMM design, with two important refinements
-relative to the early sketches below:
+The implemented system is the redesigned semi-Markov HMM over joint (sequence, attribution) observations:
 
-- Attribution observations use the full 4-channel hypothetical contribution vector at
-  each sequence position, scored against TF-MoDISco `mean_hyp_contrib` templates.
-- Motif amplitude is fitted per candidate window by closed-form MLE and plugged into
-  Viterbi emission scores.
+- Supports forward and reverse-complement motif states, two-state background (`bg_quiet` + sticky `bg_active`), and `hybrid` (default: projected `contrib_scores` + 4-channel `hypothetical_contribs`), `projected`, or `hypothetical` attribution modes.
+- Default `--emission-model gaussian_bayes` shares variance across motifs and active background and marginalizes positive amplitude $\alpha > 0$ analytically under an empirical truncated-normal prior fitted from TF-MoDISco seqlets (with heavy-tailed `student_t` and legacy plug-in MLE `gaussian` also available).
 
-The production status, CLI surface, calibration defaults, and diagnostics now live in
-`notes/implementation_plan.md` and `notes/calibration_handoff.md`. Keep this file as
-design history rather than an operational handoff.
+Current architecture, CLI surface, calibration defaults, and benchmarks live in
+`notes/implementation_plan.md`, `notes/architecture_review_and_redesign.md`, and
+`notes/k562_benchmark_results.md`. Keep this file as early design history rather than an
+operational handoff.
 
 ---
 

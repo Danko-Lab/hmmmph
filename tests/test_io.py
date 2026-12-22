@@ -1,4 +1,5 @@
 """Tests for hmmmph.io — uses synthetic HDF5 and npz fixtures built in memory."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 from hmmmph.io import (
     _sorted_pattern_keys,
     contribution_support_span,
+    is_projected_attribution_array,
     load_attribution_maps,
     load_motifs,
     load_seqlet_windows,
@@ -33,8 +35,8 @@ def _make_h5(path: Path, patterns: dict) -> None:
             grp = f.create_group(group_name)
             for i, (pwm, mhc, seqlets) in enumerate(pattern_list):
                 pg = grp.create_group(f"pattern_{i}")
-                pg.create_dataset("sequence", data=pwm)              # (L, 4)
-                pg.create_dataset("hypothetical_contribs", data=mhc) # (L, 4)
+                pg.create_dataset("sequence", data=pwm)  # (L, 4)
+                pg.create_dataset("hypothetical_contribs", data=mhc)  # (L, 4)
                 sq = pg.create_group("seqlets")
                 sq.create_dataset("hypothetical_contribs", data=seqlets)  # (n, L, 4)
 
@@ -97,8 +99,10 @@ class TestLoadMotifs:
         motifs = load_motifs(p)
         assert len(motifs) == 3
         assert motifs[0].name == "pos_pattern_0"
+        assert motifs[0].n_seqlets == 5
         assert motifs[1].name == "pos_pattern_1"
         assert motifs[2].name == "neg_pattern_0"
+        assert motifs[2].n_seqlets == 3
 
     def test_shapes_transposed(self, tmp_path):
         p = tmp_path / "m.h5"
@@ -482,17 +486,13 @@ class TestLoadAttributionMaps:
         attr, _, _ = self._make_pair(tmp_path, n=n, N=N)
         maps = load_attribution_maps(tmp_path / "attr.npz", tmp_path / "ohe.npz")
         for ex in range(n):
-            np.testing.assert_array_almost_equal(
-                maps[ex].attributions, attr[ex].astype(np.float64)
-            )
+            np.testing.assert_array_almost_equal(maps[ex].attributions, attr[ex].astype(np.float64))
 
     def test_indices_subset(self, tmp_path):
         n, N = 10, 15
         attr, ohe, bases = self._make_pair(tmp_path, n=n, N=N)
         indices = np.array([0, 3, 7])
-        maps = load_attribution_maps(
-            tmp_path / "attr.npz", tmp_path / "ohe.npz", indices=indices
-        )
+        maps = load_attribution_maps(tmp_path / "attr.npz", tmp_path / "ohe.npz", indices=indices)
         assert len(maps) == 3
         base_chars = "ACGT"
         for k, ex in enumerate(indices):
@@ -531,7 +531,7 @@ class TestLoadAttributionMaps:
         """npz file containing no arrays raises ValueError."""
         attr_path = tmp_path / "attr.npz"
         ohe_path = tmp_path / "ohe.npz"
-        np.savez(attr_path)   # no arrays
+        np.savez(attr_path)  # no arrays
         np.savez(ohe_path, np.zeros((3, 4, 10), dtype=np.int8))
         with pytest.raises(ValueError, match="contains no arrays"):
             load_attribution_maps(attr_path, ohe_path)
@@ -539,7 +539,7 @@ class TestLoadAttributionMaps:
     def test_attr_not_3d_raises(self, tmp_path):
         attr_path = tmp_path / "attr.npz"
         ohe_path = tmp_path / "ohe.npz"
-        np.savez(attr_path, np.zeros((4, 10)))        # 2-D, not 3-D
+        np.savez(attr_path, np.zeros((4, 10)))  # 2-D, not 3-D
         np.savez(ohe_path, np.zeros((3, 4, 10)))
         with pytest.raises(ValueError, match="3-D"):
             load_attribution_maps(attr_path, ohe_path)
@@ -548,7 +548,7 @@ class TestLoadAttributionMaps:
         attr_path = tmp_path / "attr.npz"
         ohe_path = tmp_path / "ohe.npz"
         np.savez(attr_path, np.zeros((3, 4, 10)))
-        np.savez(ohe_path, np.zeros((4, 10)))          # 2-D, not 3-D
+        np.savez(ohe_path, np.zeros((4, 10)))  # 2-D, not 3-D
         with pytest.raises(ValueError, match="3-D"):
             load_attribution_maps(attr_path, ohe_path)
 
@@ -588,6 +588,18 @@ class TestLoadAttributionMaps:
         with pytest.raises(ValueError, match="same shape"):
             load_attribution_maps(attr_path, ohe_path)
 
+    def test_warns_on_projected_attr_array(self, tmp_path, capsys):
+        """OHE-masked projected attribution arrays trigger a stderr warning."""
+        attr, ohe, _ = self._make_pair(tmp_path, n=3, N=20, seed=11)
+        projected = attr * ohe
+        assert is_projected_attribution_array(projected, ohe)
+        assert not is_projected_attribution_array(attr, ohe)
+
+        proj_path = tmp_path / "proj.npz"
+        _make_npz(proj_path, projected)
+        load_attribution_maps(proj_path, tmp_path / "ohe.npz")
+        assert "projected contribution scores" in capsys.readouterr().err
+
 
 # ---------------------------------------------------------------------------
 # write_annotations
@@ -595,28 +607,36 @@ class TestLoadAttributionMaps:
 
 
 class TestWriteAnnotations:
-    def _make_ann(self, name, start, end, alpha=1.0, log_score=-5.0):
-        return Annotation(motif_name=name, start=start, end=end, alpha=alpha, log_score=log_score)
+    def _make_ann(self, name, start, end, alpha=1.0, log_score=-5.0, strand="+"):
+        return Annotation(
+            motif_name=name,
+            start=start,
+            end=end,
+            alpha=alpha,
+            log_score=log_score,
+            strand=strand,
+        )
 
     def test_header_present(self, tmp_path):
         p = tmp_path / "out.tsv"
         write_annotations(p, [])
         lines = p.read_text().splitlines()
-        assert lines[0] == "sequence_id\tmotif_name\tstart\tend\talpha\tlog_score"
+        assert lines[0] == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
 
     def test_basic_round_trip(self, tmp_path):
         p = tmp_path / "out.tsv"
-        ann = self._make_ann("motif_0", 10, 16, alpha=2.5, log_score=-3.14)
+        ann = self._make_ann("motif_0", 10, 16, alpha=2.5, log_score=-3.14, strand="-")
         write_annotations(p, [("seq1", [ann])])
         lines = p.read_text().splitlines()
         assert len(lines) == 2
         parts = lines[1].split("\t")
         assert parts[0] == "seq1"
         assert parts[1] == "motif_0"
-        assert int(parts[2]) == 10
-        assert int(parts[3]) == 16
-        assert abs(float(parts[4]) - 2.5) < 1e-5
-        assert abs(float(parts[5]) - (-3.14)) < 1e-4
+        assert parts[2] == "-"
+        assert int(parts[3]) == 10
+        assert int(parts[4]) == 16
+        assert abs(float(parts[5]) - 2.5) < 1e-5
+        assert abs(float(parts[6]) - (-3.14)) < 1e-4
 
     def test_empty_annotation_list_omitted(self, tmp_path):
         p = tmp_path / "out.tsv"
@@ -652,4 +672,4 @@ class TestWriteAnnotations:
         p = tmp_path / "out.tsv"
         write_annotations(p, [("s1", [self._make_ann("m", 1, 7)])])
         lines = p.read_text().splitlines()
-        assert len(lines[1].split("\t")) == 6
+        assert len(lines[1].split("\t")) == 7

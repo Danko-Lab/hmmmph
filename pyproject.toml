@@ -1,47 +1,89 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "hmmmph"
 version = "0.1.0"
 description = "Hidden Markov Model Motif Phinder: annotate attribution maps with transcription factor binding motifs"
-authors = [{ name = "Adam Youlin He" }]
-license = { file = "LICENSE" }
-readme = "README.md"
-requires-python = ">=3.10"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+    { name = "Adam Youlin He" },
+]
+keywords = [
+    "bioinformatics",
+    "genomics",
+    "motif",
+    "transcription-factor",
+    "hmm",
+    "semi-markov",
+    "attribution",
+    "deep-learning",
+    "tfmodisco",
+    "bpnet",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "numpy>=1.26",
+    "numba>=0.59",
     "h5py>=3.10",
     "tqdm>=4.60",
     "matplotlib>=3.7",
     "jinja2>=3.1",
+    "figwig>=0.3.2",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
-]
-fast = [
-    "numba>=0.59",
+    "ty>=1.0",
 ]
 
 [project.scripts]
 hmmmph = "hmmmph.cli:main"
 
 [project.urls]
-Repository = "https://github.com/adamyhe/hmmmph"
+Homepage = "https://github.com/Danko-Lab/hmmmph"
+Repository = "https://github.com/Danko-Lab/hmmmph"
+Issues = "https://github.com/Danko-Lab/hmmmph/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hmmmph"]
 
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
+
 [tool.ruff]
 src = ["src"]
+target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
 
+[tool.ty.src]
+include = ["src"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["-ra"]

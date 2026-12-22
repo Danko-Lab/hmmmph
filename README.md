@@ -12,24 +12,20 @@ Given:
 
 ## Approach
 
-The model treats each position as a joint observation of a DNA base (scored by PWM) and a 4-channel hypothetical attribution vector (scored by a Gaussian centered on a scaled version of the motif's mean contribution profile). Motif amplitude is analytically optimized out at each candidate window, yielding a precomputed score matrix that feeds directly into the Viterbi decoder.
+The model treats each position as a joint observation of a DNA base (Dirichlet-smoothed PWM term, weighted by `--seq-weight 0.25`) and its attribution signal in `--attr-mode hybrid` (combining OHE-projected actual contributions `contrib_scores` with full 4-channel hypothetical contributions `hypothetical_contribs`), plus a sticky two-state background (`bg_quiet` for low-signal flanks and `bg_active` for elevated peak interiors). Motif amplitude $\alpha > 0$ is marginalized analytically under an empirical truncated-normal prior fitted from TF-MoDISco seqlets (`--emission-model gaussian_bayes`, shared variance across motif and active background to prevent variance arbitrage; heavy-tailed `--emission-model student_t` and legacy `--emission-model gaussian` are also supported). Exact semi-Markov Viterbi decoding finds the optimal non-overlapping segmentation across both forward and reverse-complement motif states.
 
-See `notes/idea_log.md` for the full mathematical derivation, `notes/implementation_plan.md` for current architecture notes, and `notes/calibration_handoff.md` for real-data calibration guidance.
+See [notes/idea_log.md](notes/idea_log.md) for the original derivation, [notes/architecture_review_and_redesign.md](notes/architecture_review_and_redesign.md) for the redesigned emission/calibration architecture, and [notes/k562_benchmark_results.md](notes/k562_benchmark_results.md) for K562 PRO-cap benchmarks vs. Fi-NeMo.
 
 ## Installation
 
 ```bash
 pip install hmmmph
-
-# optional: numba-accelerated emission and Viterbi
-pip install "hmmmph[fast]"
 ```
 
 From a local checkout, install the editable package with pip:
 
 ```bash
 pip install -e .
-pip install -e ".[fast]"  # optional numba acceleration
 ```
 
 If you use uv, either add the published package to your project or install the local
@@ -38,7 +34,6 @@ checkout into a uv-managed environment:
 ```bash
 uv add hmmmph
 uv pip install -e .
-uv pip install -e ".[fast]"  # optional numba acceleration
 ```
 
 ## Usage
@@ -54,40 +49,88 @@ hmmmph annotate \
   --verbose                  # progress bar + timing
 
 # options
-#   --expected-gap 20.0      expected bp between motif instances (default: 20)
+#   --emission-model gaussian_bayes  gaussian_bayes (default), student_t, or gaussian
+#   --attr-mode hybrid               hybrid (default), projected, or hypothetical
+#   --background-model two_state     two_state (default: quiet + active peak bg) or single
+#   --active-bg-quantile 80.0        background quantile for active-region noise scale (default: 80.0)
+#   --student-t-df 4.0               degrees of freedom for --emission-model student_t
+#   --hybrid-proj-weight 0.5         projected-channel weight for --attr-mode hybrid
+#   --prior-mode seqlet              seqlet (default: smoothed TFModisco counts) or uniform
+#   --revcomp / --no-revcomp         include reverse-complement motif states (default: --revcomp)
+#   --expected-gap 20.0              expected bp between motif instances (default: 20)
 #   --pattern-groups pos_patterns neg_patterns
-#   --indices 0 1 2          annotate a subset of sequences
-#   --keep-negative-alpha    retain anti-pattern hits (filtered by default)
-#   --min-alpha A            require alpha >= A after positive-alpha filtering (default: 0.0)
-#   --sigma2-floor-frac 1.0  floor per-motif sigma2 at FRAC * sigma2_bg (default: 1.0)
-#   --sigma2-cwm-trim-threshold 0.3
-#                            crop seqlet windows to CWM support for sigma2 fitting only
+#   --indices 0 1 2                  annotate a subset of sequences
+#   --max-sequences N                cap leading sequences loaded from --attr/--ohe
+#   --crop-width W                   central crop width (e.g. 1000 for 2114 bp regions)
+#   --keep-negative-alpha            allow alpha <= 0 placements during decoding (disallowed by default)
+#   --min-alpha A                    enforce alpha >= A inside emission scoring (default: 0.0)
+#   --seq-weight W                   weight on motif/background sequence log-probs (default: 0.25)
+#   --pwm-pseudocount C              Dirichlet pseudocount for PWM smoothing (default: 1.0)
+#   --uniform-bg-freqs               use uniform 0.25 base freqs instead of empirical --ohe freqs
+#   --sigma2-floor-frac 1.0          floor per-motif sigma2 at FRAC * sigma2_bg (legacy gaussian mode)
 #   --decode-cwm-trim-threshold 0.3
-#                            crop motifs to CWM/contrib support for decoding
-#   --min-snr 0.05           drop motifs with ||F||²/(4·L·sigma2) below threshold (default: 0.05)
-#   --min-mean-ic X          drop low-information PWMs by mean information content
-#   --min-informative-cols N require at least N columns above --informative-ic-threshold
-#   --workers N              parallel worker processes (default: 1)
-#   --chunk-size N           sequences per worker task when --workers > 1 (default: 32)
+#                                    crop motifs to CWM/contrib support for decoding & calibration
+#   --sigma2-cwm-trim-threshold FRAC
+#                                    optional override for sigma2 calibration cropping only
+#   --min-snr 0.05                   drop motifs with ||F||²/(4·L·sigma2) below threshold (default: 0.05)
+#   --min-mean-ic X                  drop low-information PWMs by mean information content
+#   --min-informative-cols N         require at least N columns above --informative-ic-threshold
+#   --workers N                      parallel worker threads (GIL-free Numba/OpenBLAS, default: 1)
+#   --chunk-size N                   sequences per worker task when --workers > 1 (e.g. 250)
 ```
 
-Output is a TSV with columns: `sequence_id`, `motif_name`, `start`, `end`, `alpha`, `log_score`.
+#### Recommended configurations
 
-Generate a self-contained HTML report from the annotations:
+Based on K562 PRO-cap BPNet benchmarks (`notes/k562_benchmark_results.md`), two configurations are recommended as the primary picks:
+
+1. **Balanced general-purpose default (`gaussian_bayes` + `hybrid` + `two_state`)** — no extra flags needed beyond the CLI defaults (`--active-bg-quantile 80.0 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp`). Best overall balance across both count and profile heads and both projected and hypothetical attribution reconstruction, with 0% overlapping hits, 0.00/kb zero-null FPR, and ~6–7× faster CPU decoding than `student_t`.
+2. **High-precision / low-FPR pick (`gaussian_bayes` + `projected` + `two_state`)** — add `--attr-mode projected`. Achieves virtually identical seqlet recall, the highest projected $R^2$ on profile heads and highest CWM cosine similarity, and **4–6× lower shuffled-null FPR (<1 hit/kb)** with ~30% faster decoding (also works directly on OHE-masked projected attributions).
 
 ```bash
+# 1. Default balanced pick (dense hypothetical attributions)
+hmmmph annotate --motifs motifs.h5 --attr attr.npz --ohe ohe.npz --output hits_hybrid.tsv --workers 8
+
+# 2. High-precision / low-FPR pick (also suitable for projected-only attributions)
+hmmmph annotate --motifs motifs.h5 --attr attr.npz --ohe ohe.npz --output hits_projected.tsv --attr-mode projected --workers 8
+```
+
+Output is a TSV with columns: `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score`.
+
+Generate a self-contained Fi-NeMo-style HTML QC report from the annotations:
+
+```bash
+# Minimal report (hit vs. seqlet counts, TF-MoDISco CWM logos, alpha & hit-density plots, co-occurrence)
 hmmmph report \
   --annotations annotations.tsv \
   --motifs motifs.h5 \
   --output report.html
+
+# Full QC report + stranded PRO-cap BigWig metaplots + companion TSVs (uses figwig)
+hmmmph report \
+  --annotations annotations.tsv \
+  --motifs motifs.h5 \
+  --attr attr.npz --ohe ohe.npz --crop-width 1000 \
+  --signal-plus sample_pl.bigWig --signal-minus sample_mn.bigWig \
+  --regions-npz regions.npz \
+  --signal-label "PRO-cap signal" --metaplot-flank 100 \
+  --tsv-dir report_tsvs/ \
+  --output report_procap.html
+
+# Full QC report + unstranded ATAC-seq/ChIP-seq BigWig metaplots (or --signal-npz tracks.npz)
+hmmmph report \
+  --annotations annotations.tsv \
+  --motifs motifs.h5 \
+  --attr attr.npz --ohe ohe.npz \
+  --signal sample_atac.bigWig --regions-bed peaks.narrowPeak.gz --region-width 2114 \
+  --signal-label "ATAC-seq signal" \
+  --output report_atac.html
 ```
 
-The report includes per-motif CWM logos, alpha distributions, and a normalised co-occurrence heatmap.
+When `--attr` and `--ohe` are provided, the report computes seqlet recall, strand recall, projected & hypothetical $R^2$, side-by-side Empirical Hit CWM (FC/RC) vs. TF-MoDISco CWM (FC/RC) logos, per-motif Hit–Seqlet CWM cosine similarity, genome-wide hit density, and optional companion `motif_report.tsv` and `motif_occurrences.tsv` tables. Hit-centered metaplots orient all hits 5'→3' in the motif's canonical direction (flipping minus-strand hits, and swapping sense/antisense channels for stranded assays).
 
 ### Python API
 
 ```python
-import numpy as np
 from hmmmph import AttributionMap, Motif, annotate
 
 motif = Motif(name="CTCF", pwm=pwm_array, mean_hyp_contrib=mhc_array)
@@ -96,52 +139,70 @@ attr_map = AttributionMap(sequence="ACGT...", attributions=attr_array)
 # annotate returns a list of Annotation objects sorted by start position
 anns = annotate(attr_map, [motif], trans_motif=0.05, sigma2=0.5, sigma2_bg=1.0)
 for a in anns:
-    print(a.motif_name, a.start, a.end, a.alpha)
+    print(a.motif_name, a.strand, a.start, a.end, a.alpha)
 ```
 
-Parameters are auto-estimated by the CLI; for the API use `fit_sigma2`, `fit_sigma2_bg`, `apply_sigma2_floor`, and `make_trans_motif` from `hmmmph.params`.
+Parameters are auto-estimated by the CLI; for programmatic use see `ViterbiDecoder` and the calibration helpers (`fit_alpha_priors`, `fit_student_t_scale`, `fit_active_bg_scale`, `fit_sigma2`, `fit_sigma2_bg`, `apply_sigma2_floor`, `make_trans_motif`) exported from `hmmmph`.
 
 ## Calibration on real data
 
-Sequence-to-function models concentrate attribution signal at binding sites, leaving most positions near-zero. This means `fit_sigma2_bg` (which samples randomly from full-length sequences) returns a much smaller value than `fit_sigma2` (which works from within-peak seqlet residuals). Without correction this causes pos patterns to face a large normalization penalty vs background (undercounting) and degenerate neg patterns with weak templates to score above background at every window (overcounting).
+Sequence-to-function attribution maps are heteroscedastic: flanks are near-zero while regulatory peak interiors have elevated diffuse background signal. Under a naive single-variance plug-in MLE model, per-motif variance differences create normalization-constant arbitrage (degenerate patterns winning on quiet windows) and a single background scale either overcalls peaks or undercalls moderate sites.
 
-The CLI applies `apply_sigma2_floor` automatically: it raises `sigma2_bg` to at least `median(sigma2_m)` and floors each per-motif `sigma2` to `--sigma2-floor-frac * sigma2_bg` (default 1.0). This removes the structural normalization bonus that otherwise lets low-variance motifs win on quiet windows.
+By default, `hmmmph annotate` calibrates the redesigned model automatically:
 
-By default, sigma2 fitting also uses CWM-masked seqlet windows. `--sigma2-cwm-trim-threshold 0.3` crops only the motif copies and seqlet windows passed to `fit_sigma2`; the original motif length, annotation coordinates, Viterbi scoring span, and report logos are unchanged. Use `--sigma2-cwm-trim-threshold 0.0` to preserve full-window sigma2 fitting.
-
-By default, decoding also trims motif states to CWM/contribution-supported spans with
-`--decode-cwm-trim-threshold 0.3`. This changes the motif span used by Viterbi scoring
-and reported annotations, while reports still read logos from the original motif file.
-Use `--decode-cwm-trim-threshold 0.0` to decode with full stored motif widths.
-
-The `--min-snr`, information-content, and `--min-alpha` filters provide additional defenses against weak, degenerate, or non-biological motif calls.
-
-These defaults are safer than the original calibration path, but real datasets can still
-need alpha, information-content, or transition-density sweeps. Counts-head outputs have
-been especially prone to residual overcalling.
+- **Shared-variance marginal likelihood (`--emission-model gaussian_bayes`):** motifs share the active-background variance scale with an empirical truncated-normal prior on $\alpha > 0$ fitted from TF-MoDISco seqlet windows (`fit_alpha_priors`), eliminating variance arbitrage and penalizing weak-amplitude calls.
+- **Two-state background (`--background-model two_state`):** calibrates `bg_quiet` from the robust median background scale (`fit_student_t_scale`) and `bg_active` from the empirical upper quantile of background attribution variance (`fit_active_bg_scale`, default `--active-bg-quantile 80.0`; raise to call fewer, stronger hits).
+- **CWM-core trimming before filtering (`--decode-cwm-trim-threshold 0.3`):** trims padded TF-MoDISco flanks using `contrib_scores` before computing SNR/IC filters and fitting seqlet calibration parameters, preserving genuine short motifs (e.g. 4–5 bp Inr / TATA) without flank dilution.
+- **Sequence weight & seqlet priors (`--seq-weight 0.25 --prior-mode seqlet`):** prevents long low-complexity motifs from firing on sequence alone (`0.00/kb` zero-null FPR) while weighting entry priors by smoothed TF-MoDISco seqlet counts.
+- **Legacy mode (`--emission-model gaussian`):** retains `apply_sigma2_floor` (`--sigma2-floor-frac 1.0`) for backwards compatibility.
 
 ## Short-motif behavior
 
-Short initiator elements (CA/TA dinucleotides, L=2) are common and important in PRO-cap attribution maps. The semi-Markov model handles them correctly but with some caveats worth knowing:
+Short initiator elements (e.g. 4–5 bp Inr / CA / TA) are common and important in PRO-cap attribution maps. The semi-Markov model handles them cleanly with a few important properties:
 
-**Higher false-positive rate at short lengths.** The explained-variance signal term follows a `σ²_bg·χ²(1)` distribution that is *independent of motif length*, while the noise-rejection penalty grows with L. The Z-score separating genuine from spurious hits scales as √L, so L=2 motifs are ~2× more vulnerable to spurious calls than L=8 motifs. `make_trans_motif` now assigns a uniform prior across motifs; short-motif false positives should be controlled with transition density (`--expected-gap`), positive-alpha filtering, `--min-alpha`, and motif-quality filters.
+- **No self-fragmentation or overlaps:** unlike linear competitive reconstruction (Fi-NeMo), semi-Markov Viterbi guarantees **0% overlapping hits** and penalizes splitting one long motif (e.g. TATA) into multiple shorter sub-motifs (e.g. TA) via per-hit transition costs.
+- **Trim-before-filter preserves short cores:** trimming padded TF-MoDISco windows before applying `--min-snr` keeps genuine short motifs alive while still rejecting degenerate patterns.
+- **Seqlet-weighted priors & hybrid scoring:** `--prior-mode seqlet` and `--attr-mode hybrid` (or `projected` for `<1/kb` shuffled-null FPR) keep short-motif precision high without overcalling quiet flanks.
 
-**Sigma2 calibration helps long motifs, not short ones.** For long motifs (L≥6), tight residual calibration strongly suppresses false positives because the L-proportional residual penalty dominates. For L=2, quiet noise windows can still fire more easily. The primary FP defenses for short motifs are transition cost, `filter_negative_alpha=True` (the default), `min_alpha`, and motif curation.
+## Performance & Memory
 
-**TATA/TA disambiguation.** The TA initiator template is a sub-pattern of the TATA box. With both TATA and TA in the model, the decoder correctly prefers one TATA annotation over fragmented TA calls at a genuine TATA signal — the semi-Markov transition cost structure penalizes multiple short-motif calls (3 transition costs) vs a single long-motif call (1 transition cost). This advantage grows with signal amplitude and degrades when `expected_gap` is set very small or `sigma2` is uncalibrated.
+The pipeline uses chunked `.npz` streaming with **2-bit DNA byte-packing** (4 bases/byte, `AttributionBatch`), **length-bucketed OpenBLAS `float32` `SGEMM`** + **branch-and-bound lazy PWM scoring** inside `nogil` Numba kernels, single-pass Numba QC evaluation, multi-threaded `figwig` BigWig metaplots, and vector SVG motif cards.
+
+On full-dataset K562 PRO-cap BPNet (**56,129 peaks × 1,000 bp**, 8 CPUs, `--workers 8 --chunk-size 250`):
+
+| Task | Wall Time (8 CPUs) | Peak Tree RSS | Output |
+| --- | ---: | ---: | --- |
+| `hmmmph annotate` — Count head (22 motifs / 44 states) | **39.5s** (2,729 seq/s decode) | **1.36 GiB** | 432,033 hits |
+| `hmmmph report` — Count head (full QC + `figwig` BigWig metaplots) | **22.3s** | **1.40 GiB** | 2.5 MB HTML + TSVs |
+| `hmmmph annotate` — Profile head (73 motifs / 146 states) | **65.0s** (1,204 seq/s decode) | **1.42 GiB** | 380,054 hits |
+| `hmmmph report` — Profile head (full QC + `figwig` BigWig metaplots) | **25.1s** | **1.38 GiB** | 11 MB HTML + TSVs |
 
 ## Status
 
-Core implementation is complete: annotation, calibration, reporting, calibration sweeps,
-motif audits, and decode-throughput benchmarking are implemented. See
-`notes/implementation_plan.md` for current architecture and
-`notes/calibration_handoff.md` for the active real-data calibration plan.
+Core annotation, redesigned Bayesian/Student-t emission & two-state calibration, Fi-NeMo-style HTML QC reporting with `figwig`-backed stranded/unstranded metaplots, benchmarking (`scripts/benchmark_vs_finemo.py`), and CPU/memory optimizations are implemented and verified. See [notes/k562_benchmark_results.md](notes/k562_benchmark_results.md) for benchmark results.
+
+## Benchmarking vs. Fi-NeMo
+
+Use `scripts/benchmark_vs_finemo.py` to compare HMMMPH models (`student_t`, `gaussian_bayes`, `gaussian`; `hybrid`/`projected`/`hypothetical`; `single`/`two_state` background) side-by-side against TF-MoDISco seqlets and Fi-NeMo `hits.tsv` on seqlet recall, strand recall, attribution reconstruction $R^2$, called-hit CWM similarity, short-motif metrics, overlap/fragmentation, and zero/shuffled null FPR:
+
+```bash
+uv run python scripts/benchmark_vs_finemo.py \
+  --motifs motifs.h5 --attr attr.npz --ohe ohe.npz \
+  --output-dir bench_out \
+  --finemo-hits finemo/hits.tsv \
+  --models student_t:hybrid:single student_t:projected:single \
+           student_t:hypothetical:single student_t:hybrid:two_state \
+           gaussian_bayes:hybrid:two_state gaussian:hypothetical:single \
+  --run-null-fpr
+```
 
 ## Development
 
 ```bash
-uv sync                                # create/update .venv from uv.lock
-uv run pytest                           # run tests
-uv run ruff check src/ scripts/ tests/  # lint
+uv sync                                         # create/update .venv from uv.lock
+uv run pytest                                   # run tests
+uv run ruff check src/ scripts/ tests/          # lint
+uv run ruff format --check src/ scripts/ tests/ # formatting check
+uv run ty check src/                            # type check
 uv run python scripts/benchmark_decode_throughput.py --help
 ```

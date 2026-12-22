@@ -100,3 +100,24 @@ class TestMakeSigma2CalibrationInputs:
         cropped_sigma2 = fit_sigma2(cropped_motifs, cropped_windows)[0]
 
         assert cropped_sigma2 < full_sigma2 * 0.1
+
+    def test_explicit_spans_override_threshold_and_preserve_metadata(self):
+        mhc = np.ones((4, 8))
+        motif = Motif(
+            name="m",
+            pwm=np.full((4, 8), 0.25),
+            mean_hyp_contrib=mhc,
+            strand="-",
+            n_seqlets=33,
+        )
+        window = np.arange(32, dtype=float).reshape(4, 8)
+        cropped_motifs, cropped_windows, spans = make_sigma2_calibration_inputs(
+            [motif],
+            [(motif, window)],
+            spans={"m": (1, 5)},
+        )
+        assert spans == {"m": (1, 5)}
+        assert cropped_motifs[0].length == 4
+        assert cropped_motifs[0].strand == "-"
+        assert cropped_motifs[0].n_seqlets == 33
+        np.testing.assert_array_equal(cropped_windows[0][1], window[:, 1:5])
