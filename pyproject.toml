@@ -12,6 +12,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
+    "numba>=0.59",
     "h5py>=3.10",
     "tqdm>=4.60",
     "matplotlib>=3.7",
@@ -23,9 +24,6 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
-]
-fast = [
-    "numba>=0.59",
 ]
 
 [project.scripts]

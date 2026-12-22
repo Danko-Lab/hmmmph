@@ -20,16 +20,12 @@ See `notes/idea_log.md` for the full mathematical derivation, `notes/architectur
 
 ```bash
 pip install hmmmph
-
-# optional: numba-accelerated emission and Viterbi
-pip install "hmmmph[fast]"
 ```
 
 From a local checkout, install the editable package with pip:
 
 ```bash
 pip install -e .
-pip install -e ".[fast]"  # optional numba acceleration
 ```
 
 If you use uv, either add the published package to your project or install the local
@@ -38,7 +34,6 @@ checkout into a uv-managed environment:
 ```bash
 uv add hmmmph
 uv pip install -e .
-uv pip install -e ".[fast]"  # optional numba acceleration
 ```
 
 ## Usage

@@ -66,6 +66,13 @@ class EmissionParams:
     templates_f32: np.ndarray
     contrib_templates_f32: np.ndarray
     log_pwms_f32: np.ndarray
+    log_pwms_t: np.ndarray
+    sgemm_motif_order: np.ndarray
+    sgemm_bucket_k_offsets: np.ndarray
+    sgemm_bucket_L: np.ndarray
+    sgemm_bucket_w_offsets: np.ndarray
+    sgemm_W_hyp: np.ndarray
+    sgemm_W_proj: np.ndarray
 
 
 def smooth_pwm(
@@ -103,6 +110,108 @@ def smooth_pwm(
         eff_n + pseudocount
     )
     return np.clip(smoothed, 1e-9, 1.0)
+
+
+def _build_sgemm_buckets(
+    lengths: np.ndarray,
+    templates_f32: np.ndarray,
+    contrib_templates_f32: np.ndarray,
+    max_buckets: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Partition motifs into <= *max_buckets* length buckets for dense float32 SGEMM.
+
+    Uses exact 1-D DP over unique lengths to minimize padded FLOPs plus a small
+    per-bucket GEMM launch overhead. Packs each bucket's templates contiguously
+    in ``(K_b, 4 * L_b)`` order with column index ``pos * 4 + ch`` so a single
+    sequence im2col matrix ``(4 * max_L, N)`` serves every bucket via zero-copy
+    row slicing ``X[:4 * L_b]``.
+    """
+    K = int(lengths.shape[0])
+    if K == 0:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.zeros(1, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.zeros(1, dtype=np.int64),
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.float32),
+        )
+
+    order = np.argsort(lengths, kind="stable").astype(np.int64)
+    sorted_L = lengths[order]
+    uniq_L, counts = np.unique(sorted_L, return_counts=True)
+    U = len(uniq_L)
+    B_max = min(max_buckets, U)
+
+    # Prefix counts of motifs per unique length
+    pref_cnt = np.zeros(U + 1, dtype=np.int64)
+    pref_cnt[1:] = np.cumsum(counts)
+
+    # DP[b][u] = min cost to cover first u unique lengths with b buckets
+    # Small launch penalty (equiv to ~8 motif*bp) avoids splitting tiny singleton buckets
+    launch_penalty = 8.0
+    inf = 1e30
+    dp = np.full((B_max + 1, U + 1), inf, dtype=np.float64)
+    split = np.zeros((B_max + 1, U + 1), dtype=np.int64)
+    dp[0, 0] = 0.0
+    for b in range(1, B_max + 1):
+        for u in range(b, U + 1):
+            L_hi = float(uniq_L[u - 1])
+            best_c = inf
+            best_p = b - 1
+            for p in range(b - 1, u):
+                n_m = float(pref_cnt[u] - pref_cnt[p])
+                cost = dp[b - 1, p] + n_m * L_hi + launch_penalty
+                if cost < best_c:
+                    best_c = cost
+                    best_p = p
+            dp[b, u] = best_c
+            split[b, u] = best_p
+
+    best_b = int(np.argmin(dp[1:, U])) + 1
+    bounds: list[tuple[int, int]] = []
+    cur = U
+    for b in range(best_b, 0, -1):
+        prev = int(split[b, cur])
+        bounds.append((prev, cur))
+        cur = prev
+    bounds.reverse()
+
+    bucket_k_offsets = np.zeros(best_b + 1, dtype=np.int64)
+    bucket_L = np.zeros(best_b, dtype=np.int64)
+    bucket_w_offsets = np.zeros(best_b + 1, dtype=np.int64)
+    w_hyp_chunks: list[np.ndarray] = []
+    w_proj_chunks: list[np.ndarray] = []
+
+    for b_idx, (u0, u1) in enumerate(bounds):
+        k0 = int(pref_cnt[u0])
+        k1 = int(pref_cnt[u1])
+        K_b = k1 - k0
+        L_b = int(uniq_L[u1 - 1])
+        D_b = 4 * L_b
+        bucket_k_offsets[b_idx + 1] = k1
+        bucket_L[b_idx] = L_b
+        bucket_w_offsets[b_idx + 1] = bucket_w_offsets[b_idx] + K_b * D_b
+
+        wh = np.zeros((K_b, D_b), dtype=np.float32)
+        wp = np.zeros((K_b, D_b), dtype=np.float32)
+        for r in range(K_b):
+            m = int(order[k0 + r])
+            L_m = int(lengths[m])
+            # Column pos * 4 + ch matches X_im2col layout (4 * max_L, N)
+            wh[r, : 4 * L_m] = templates_f32[m, :, :L_m].T.reshape(-1)
+            wp[r, : 4 * L_m] = contrib_templates_f32[m, :, :L_m].T.reshape(-1)
+        w_hyp_chunks.append(wh.ravel())
+        w_proj_chunks.append(wp.ravel())
+
+    return (
+        order,
+        bucket_k_offsets,
+        bucket_L,
+        bucket_w_offsets,
+        np.ascontiguousarray(np.concatenate(w_hyp_chunks), dtype=np.float32),
+        np.ascontiguousarray(np.concatenate(w_proj_chunks), dtype=np.float32),
+    )
 
 
 def make_emission_params(
@@ -151,6 +260,19 @@ def make_emission_params(
         f_sq_norms[m] = float(col_hyp_sq[m, :L].sum())
         c_sq_norms[m] = float(col_proj_sq[m, :L].sum())
 
+    templates_f32 = np.ascontiguousarray(templates, dtype=np.float32)
+    contrib_templates_f32 = np.ascontiguousarray(contrib_templates, dtype=np.float32)
+    log_pwms_f32 = np.ascontiguousarray(log_pwms, dtype=np.float32)
+    log_pwms_t = np.ascontiguousarray(np.transpose(log_pwms, (0, 2, 1)), dtype=np.float64)
+    (
+        sgemm_order,
+        sgemm_k_off,
+        sgemm_L,
+        sgemm_w_off,
+        sgemm_W_hyp,
+        sgemm_W_proj,
+    ) = _build_sgemm_buckets(lengths, templates_f32, contrib_templates_f32)
+
     return EmissionParams(
         lengths=lengths,
         unique_lengths=unique_lengths.astype(np.int64, copy=False),
@@ -164,9 +286,16 @@ def make_emission_params(
         col_proj_sq=col_proj_sq,
         bg_freqs=bg,
         pwm_pseudocount=float(pwm_pseudocount),
-        templates_f32=np.ascontiguousarray(templates, dtype=np.float32),
-        contrib_templates_f32=np.ascontiguousarray(contrib_templates, dtype=np.float32),
-        log_pwms_f32=np.ascontiguousarray(log_pwms, dtype=np.float32),
+        templates_f32=templates_f32,
+        contrib_templates_f32=contrib_templates_f32,
+        log_pwms_f32=log_pwms_f32,
+        log_pwms_t=log_pwms_t,
+        sgemm_motif_order=sgemm_order,
+        sgemm_bucket_k_offsets=sgemm_k_off,
+        sgemm_bucket_L=sgemm_L,
+        sgemm_bucket_w_offsets=sgemm_w_off,
+        sgemm_W_hyp=sgemm_W_hyp,
+        sgemm_W_proj=sgemm_W_proj,
     )
 
 
@@ -658,6 +787,8 @@ def _resolve_attr_weights(attr_mode: str, hybrid_proj_weight: float) -> tuple[fl
 
 def _log_norm_cdf_scalar(z: float) -> float:
     """Numerically stable log standard-normal CDF ``log Phi(z)``."""
+    if z >= 8.5:
+        return 0.0
     if z >= -6.0:
         return math.log(0.5 * math.erfc(-z * _INV_SQRT2))
     inv_z2 = 1.0 / (z * z)
