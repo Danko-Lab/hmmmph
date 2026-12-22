@@ -65,7 +65,7 @@ All HMMMPH models run with `--revcomp --seq-weight 0.25 --prior-mode seqlet --ac
   - `hybrid` delivers the best overall balance across projected + hypothetical $R^2$ and seqlet recall on both heads.
   - `projected` achieves the highest projected $R^2$ on profile (`0.493`), highest CWM cosine (`0.987` / `0.998`), and lowest shuffled-null FPR (`<1.0/kb`), making it an excellent high-precision alternative when only projected scores are needed.
   - `hypothetical` maximizes hypothetical $R^2$ (`0.489` / `0.572`) at the cost of higher shuffled-null FPR (`6.3–8.9/kb`).
-- **Speed:** `gaussian_bayes:hybrid:two_state` decodes 2,000 peaks in **1.3s** (count) / **4.0s** (profile) on 8 CPUs (~35–110s for all 56,129 K562 peaks on CPU, **6–7× faster** than `student_t`).
+- **Speed:** `gaussian_bayes:hybrid:two_state` decodes 2,000 peaks in **1.3s** (count) / **4.0s** (profile) on 8 CPUs (**6–7× faster** than `student_t`), and after Round 1–2 optimizations completes all **56,129 K562 peaks** in **39.5s** (count) / **65.0s** (profile) at ~1.4 GiB Peak RSS (see Section 4 below).
 
 ---
 

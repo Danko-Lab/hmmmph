@@ -1798,7 +1798,7 @@ def viterbi(
 
     Dispatches to the fastest available kernel:
 
-    - **numba** (``[fast]`` extra): ``_viterbi_dp`` — scalar loop compiled to
+    - **numba** (default): ``_viterbi_dp`` — scalar loop compiled to
       native code; ~20–50× faster than pure Python for typical (N, K).
     - **numpy fallback**: ``_viterbi_dp_np`` — vectorized over K with numpy
       fancy indexing; ~10–20× faster than scalar Python for K > ~10.
