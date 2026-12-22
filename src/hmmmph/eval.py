@@ -16,7 +16,236 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from hmmmph.types import Annotation, AttributionMap, Motif, SeqletInterval
+from hmmmph.types import (
+    Annotation,
+    AttributionBatch,
+    AttributionMap,
+    Motif,
+    SeqletInterval,
+    unpack_bases_2bit_1d,
+)
+
+try:
+    import numba as _numba
+
+    _njit_eval = _numba.njit(cache=True, nogil=True)
+    _USE_NUMBA_EVAL = True
+except ImportError:
+
+    def _njit_eval(fn):
+        return fn
+
+    _USE_NUMBA_EVAL = False
+
+
+def _eval_batch_nonoverlap_scalar(
+    attributions: np.ndarray,
+    packed_bases: np.ndarray,
+    seq_hit_offsets: np.ndarray,
+    seq_skip_recon: np.ndarray,
+    h_start: np.ndarray,
+    h_end: np.ndarray,
+    h_motif: np.ndarray,
+    h_is_rc: np.ndarray,
+    h_alpha: np.ndarray,
+    m_lengths: np.ndarray,
+    m_proj_fwd: np.ndarray,
+    m_proj_rc: np.ndarray,
+    m_hyp_fwd: np.ndarray,
+    m_hyp_rc: np.ndarray,
+    m_np_sq: np.ndarray,
+    m_nh_sq: np.ndarray,
+    refit_alpha: bool,
+    compute_recon: bool,
+    compute_cwm: bool,
+    sum_proj: np.ndarray,
+    sum_hyp: np.ndarray,
+    counts: np.ndarray,
+    seq_r2_proj: np.ndarray,
+    seq_r2_hyp: np.ndarray,
+    seq_has_tp: np.ndarray,
+    seq_has_th: np.ndarray,
+) -> tuple[float, float, float, float, float, float, float, float]:
+    """Compiled single-pass reconstruction + empirical Hit CWM accumulator."""
+    n_seqs = attributions.shape[0]
+    N = attributions.shape[2]
+    base_buf = np.empty(N, dtype=np.uint8)
+    obs_buf = np.empty(N, dtype=np.float64)
+
+    sse_proj = 0.0
+    sst_proj = 0.0
+    dot_proj = 0.0
+    nrm_hat_proj = 0.0
+    sse_hyp = 0.0
+    sst_hyp = 0.0
+    dot_hyp = 0.0
+    nrm_hat_hyp = 0.0
+
+    for seq_i in range(n_seqs):
+        hs0 = seq_hit_offsets[seq_i]
+        hs1 = seq_hit_offsets[seq_i + 1]
+        skip_rec = seq_skip_recon[seq_i] != 0
+        if hs0 == hs1 and (not compute_recon or skip_rec):
+            continue
+
+        unpack_bases_2bit_1d(packed_bases[seq_i], N, base_buf)
+        seq_attr = attributions[seq_i]
+
+        t_p = 0.0
+        t_h = 0.0
+        if compute_recon and not skip_rec:
+            for pos in range(N):
+                v0 = float(seq_attr[0, pos])
+                v1 = float(seq_attr[1, pos])
+                v2 = float(seq_attr[2, pos])
+                v3 = float(seq_attr[3, pos])
+                t_h += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3
+                b = base_buf[pos]
+                if b == 0:
+                    ov = v0
+                elif b == 1:
+                    ov = v1
+                elif b == 2:
+                    ov = v2
+                else:
+                    ov = v3
+                obs_buf[pos] = ov
+                t_p += ov * ov
+        else:
+            for pos in range(N):
+                obs_buf[pos] = float(seq_attr[base_buf[pos], pos])
+
+        if compute_cwm:
+            for hi in range(hs0, hs1):
+                s = h_start[hi]
+                m = h_motif[hi]
+                L = m_lengths[m]
+                is_rc = h_is_rc[hi] != 0
+                counts[m] += 1
+                if is_rc:
+                    for j in range(L):
+                        p = s + (L - 1 - j)
+                        b_rc = 3 - base_buf[p]
+                        sum_proj[m, b_rc, j] += obs_buf[p]
+                        sum_hyp[m, 0, j] += float(seq_attr[3, p])
+                        sum_hyp[m, 1, j] += float(seq_attr[2, p])
+                        sum_hyp[m, 2, j] += float(seq_attr[1, p])
+                        sum_hyp[m, 3, j] += float(seq_attr[0, p])
+                else:
+                    for j in range(L):
+                        p = s + j
+                        b = base_buf[p]
+                        sum_proj[m, b, j] += obs_buf[p]
+                        sum_hyp[m, 0, j] += float(seq_attr[0, p])
+                        sum_hyp[m, 1, j] += float(seq_attr[1, p])
+                        sum_hyp[m, 2, j] += float(seq_attr[2, p])
+                        sum_hyp[m, 3, j] += float(seq_attr[3, p])
+
+        if not compute_recon or skip_rec:
+            continue
+
+        sst_proj += t_p
+        sst_hyp += t_h
+        if hs0 == hs1:
+            sse_proj += t_p
+            sse_hyp += t_h
+            if t_p > 0.0:
+                seq_has_tp[seq_i] = 1
+                seq_r2_proj[seq_i] = 0.0
+            if t_h > 0.0:
+                seq_has_th[seq_i] = 1
+                seq_r2_hyp[seq_i] = 0.0
+            continue
+
+        seq_dot_p = 0.0
+        seq_nrm_p = 0.0
+        seq_dot_h = 0.0
+        seq_nrm_h = 0.0
+
+        for hi in range(hs0, hs1):
+            s = h_start[hi]
+            m = h_motif[hi]
+            L = m_lengths[m]
+            is_rc = h_is_rc[hi] != 0
+            alpha = h_alpha[hi]
+
+            rhs_p = 0.0
+            rhs_h = 0.0
+            if is_rc:
+                for j in range(L):
+                    p = s + j
+                    b = base_buf[p]
+                    rhs_p += obs_buf[p] * m_proj_rc[m, b, j]
+                    rhs_h += (
+                        float(seq_attr[0, p]) * m_hyp_rc[m, 0, j]
+                        + float(seq_attr[1, p]) * m_hyp_rc[m, 1, j]
+                        + float(seq_attr[2, p]) * m_hyp_rc[m, 2, j]
+                        + float(seq_attr[3, p]) * m_hyp_rc[m, 3, j]
+                    )
+            else:
+                for j in range(L):
+                    p = s + j
+                    b = base_buf[p]
+                    rhs_p += obs_buf[p] * m_proj_fwd[m, b, j]
+                    rhs_h += (
+                        float(seq_attr[0, p]) * m_hyp_fwd[m, 0, j]
+                        + float(seq_attr[1, p]) * m_hyp_fwd[m, 1, j]
+                        + float(seq_attr[2, p]) * m_hyp_fwd[m, 2, j]
+                        + float(seq_attr[3, p]) * m_hyp_fwd[m, 3, j]
+                    )
+
+            np_sq = m_np_sq[m]
+            nh_sq = m_nh_sq[m]
+            if refit_alpha:
+                cp = rhs_p / (np_sq + 1e-12)
+                if cp < 0.0:
+                    cp = 0.0
+                ch = rhs_h / (nh_sq + 1e-12)
+                if ch < 0.0:
+                    ch = 0.0
+            else:
+                cp = alpha
+                ch = alpha
+
+            seq_dot_p += cp * rhs_p
+            seq_nrm_p += cp * cp * np_sq
+            seq_dot_h += ch * rhs_h
+            seq_nrm_h += ch * ch * nh_sq
+
+        e_p = t_p - 2.0 * seq_dot_p + seq_nrm_p
+        if e_p < 0.0:
+            e_p = 0.0
+        e_h = t_h - 2.0 * seq_dot_h + seq_nrm_h
+        if e_h < 0.0:
+            e_h = 0.0
+
+        sse_proj += e_p
+        dot_proj += seq_dot_p
+        nrm_hat_proj += seq_nrm_p
+        if t_p > 0.0:
+            seq_has_tp[seq_i] = 1
+            seq_r2_proj[seq_i] = 1.0 - e_p / t_p
+
+        sse_hyp += e_h
+        dot_hyp += seq_dot_h
+        nrm_hat_hyp += seq_nrm_h
+        if t_h > 0.0:
+            seq_has_th[seq_i] = 1
+            seq_r2_hyp[seq_i] = 1.0 - e_h / t_h
+
+    return (
+        sse_proj,
+        sst_proj,
+        dot_proj,
+        nrm_hat_proj,
+        sse_hyp,
+        sst_hyp,
+        dot_hyp,
+        nrm_hat_hyp,
+    )
+
+
+_eval_batch_nonoverlap_numba = _njit_eval(_eval_batch_nonoverlap_scalar)
 
 
 def _length_bucket(length: int) -> str:
@@ -97,6 +326,7 @@ class CWMSimilaritySummary:
     weighted_cos_hyp: float
     per_motif_cos_proj: dict[str, float]
     per_motif_cos_hyp: dict[str, float]
+    empirical_hit_cwms_proj: dict[str, np.ndarray] | None = None
 
 
 @dataclass(frozen=True)
@@ -308,19 +538,309 @@ def _reconstruct_sequence(
     return recon
 
 
-def evaluate_reconstruction(
+def _iter_eval_sequences(
+    attr_maps: list[AttributionMap] | AttributionBatch,
+    sequence_ids: list[str] | None,
+):
+    """Yield ``(seq_id, hyp_4xN, base_idx_N)`` for either a batch or list of maps."""
+    if isinstance(attr_maps, AttributionBatch):
+        seq_ids = (
+            sequence_ids
+            if sequence_ids is not None
+            else (attr_maps.sequence_ids or [str(i) for i in range(attr_maps.n_sequences)])
+        )
+        base_buf = np.empty(attr_maps.seq_len, dtype=np.uint8)
+        for i, seq_id in enumerate(seq_ids):
+            unpack_bases_2bit_1d(attr_maps.packed_bases[i], attr_maps.seq_len, base_buf)
+            yield seq_id, attr_maps.attributions[i], base_buf
+    else:
+        seq_ids = (
+            sequence_ids if sequence_ids is not None else [str(i) for i in range(len(attr_maps))]
+        )
+        for seq_id, am in zip(seq_ids, attr_maps):
+            yield seq_id, am.attributions, am.base_indices()
+
+
+def _evaluate_recon_and_cwms(
     hits_by_seq: dict[str, list[Annotation]],
-    attr_maps: list[AttributionMap],
+    attr_maps: list[AttributionMap] | AttributionBatch,
     motifs: list[Motif],
     *,
     sequence_ids: list[str] | None = None,
     refit_alpha: bool = False,
-) -> ReconstructionSummary:
-    """Compute projected and hypothetical attribution reconstruction R^2 and correlation."""
+    compute_recon: bool = True,
+    compute_cwm: bool = True,
+) -> tuple[ReconstructionSummary | None, CWMSimilaritySummary | None]:
+    """Single-pass reconstruction R^2 + empirical Hit CWM similarity evaluator.
+
+    Uses a compiled Numba kernel directly over 2-bit packed DNA + ``float32``
+    attributions when *attr_maps* is an :class:`AttributionBatch`, falling back
+    to the exact Gram-matrix solver whenever hits overlap.
+    """
     motif_map = {m.name: m for m in motifs if m.strand == "+"}
     if not motif_map:
         motif_map = {m.name: m for m in motifs}
-    seq_ids = sequence_ids if sequence_ids is not None else [str(i) for i in range(len(attr_maps))]
+
+    # Fast compiled Numba path for AttributionBatch
+    if isinstance(attr_maps, AttributionBatch) and _USE_NUMBA_EVAL:
+        seq_ids = (
+            sequence_ids
+            if sequence_ids is not None
+            else (attr_maps.sequence_ids or [str(i) for i in range(attr_maps.n_sequences)])
+        )
+        n_seqs = attr_maps.n_sequences
+        N = attr_maps.seq_len
+        motif_names = list(motif_map.keys())
+        name_to_midx = {name: i for i, name in enumerate(motif_names)}
+        M = len(motif_names)
+        max_L = max((motif_map[n].length for n in motif_names), default=1)
+
+        m_lengths = np.zeros(M, dtype=np.int64)
+        m_proj_fwd = np.zeros((M, 4, max_L), dtype=np.float64)
+        m_proj_rc = np.zeros((M, 4, max_L), dtype=np.float64)
+        m_hyp_fwd = np.zeros((M, 4, max_L), dtype=np.float64)
+        m_hyp_rc = np.zeros((M, 4, max_L), dtype=np.float64)
+        m_np_sq = np.zeros(M, dtype=np.float64)
+        m_nh_sq = np.zeros(M, dtype=np.float64)
+        for i, name in enumerate(motif_names):
+            m = motif_map[name]
+            L = m.length
+            m_lengths[i] = L
+            fp = np.asarray(m.cwm_contrib, dtype=np.float64)
+            fh = np.asarray(m.mean_hyp_contrib, dtype=np.float64)
+            m_proj_fwd[i, :, :L] = fp
+            m_proj_rc[i, :, :L] = fp[::-1, ::-1]
+            m_hyp_fwd[i, :, :L] = fh
+            m_hyp_rc[i, :, :L] = fh[::-1, ::-1]
+            m_np_sq[i] = float(np.sum(fp * fp))
+            m_nh_sq[i] = float(np.sum(fh * fh))
+
+        # Flatten valid hits into CSR arrays; flag any sequence with overlapping hits
+        seq_hit_offsets = np.zeros(n_seqs + 1, dtype=np.int64)
+        seq_skip_recon = np.zeros(n_seqs, dtype=np.uint8)
+        h_starts: list[int] = []
+        h_ends: list[int] = []
+        h_motifs: list[int] = []
+        h_is_rcs: list[int] = []
+        h_alphas: list[float] = []
+        overlap_seqs: list[tuple[int, str, list[Annotation]]] = []
+
+        for i, sid in enumerate(seq_ids):
+            hits = hits_by_seq.get(sid)
+            if hits:
+                seq_placed: list[tuple[int, int, int, int, float]] = []
+                prev_end = -1
+                sorted_ok = True
+                for h in hits:
+                    mi = name_to_midx.get(h.motif_name)
+                    if mi is None:
+                        continue
+                    L = int(m_lengths[mi])
+                    coords = _aligned_window_coords(h, L, N)
+                    if coords is None:
+                        continue
+                    s, e = coords
+                    if s < prev_end:
+                        sorted_ok = False
+                    prev_end = e
+                    seq_placed.append((s, e, mi, 1 if h.strand == "-" else 0, float(h.alpha)))
+                if seq_placed:
+                    if not sorted_ok:
+                        sp = sorted(seq_placed, key=lambda x: (x[0], x[1]))
+                        if any(sp[k][0] < sp[k - 1][1] for k in range(1, len(sp))):
+                            seq_skip_recon[i] = 1
+                            overlap_seqs.append((i, sid, hits))
+                    for s, e, mi, is_rc, al in seq_placed:
+                        h_starts.append(s)
+                        h_ends.append(e)
+                        h_motifs.append(mi)
+                        h_is_rcs.append(is_rc)
+                        h_alphas.append(al)
+            seq_hit_offsets[i + 1] = len(h_starts)
+
+        sum_proj_arr = np.zeros((M, 4, max_L), dtype=np.float64)
+        sum_hyp_arr = np.zeros((M, 4, max_L), dtype=np.float64)
+        counts_arr = np.zeros(M, dtype=np.int64)
+        seq_r2_proj_arr = np.zeros(n_seqs, dtype=np.float64)
+        seq_r2_hyp_arr = np.zeros(n_seqs, dtype=np.float64)
+        seq_has_tp = np.zeros(n_seqs, dtype=np.uint8)
+        seq_has_th = np.zeros(n_seqs, dtype=np.uint8)
+
+        (
+            sse_proj,
+            sst_proj,
+            dot_proj,
+            nrm_hat_proj,
+            sse_hyp,
+            sst_hyp,
+            dot_hyp,
+            nrm_hat_hyp,
+        ) = _eval_batch_nonoverlap_numba(
+            attr_maps.attributions,
+            attr_maps.packed_bases,
+            seq_hit_offsets,
+            seq_skip_recon,
+            np.asarray(h_starts, dtype=np.int64),
+            np.asarray(h_ends, dtype=np.int64),
+            np.asarray(h_motifs, dtype=np.int64),
+            np.asarray(h_is_rcs, dtype=np.uint8),
+            np.asarray(h_alphas, dtype=np.float64),
+            m_lengths,
+            m_proj_fwd,
+            m_proj_rc,
+            m_hyp_fwd,
+            m_hyp_rc,
+            m_np_sq,
+            m_nh_sq,
+            refit_alpha,
+            compute_recon,
+            compute_cwm,
+            sum_proj_arr,
+            sum_hyp_arr,
+            counts_arr,
+            seq_r2_proj_arr,
+            seq_r2_hyp_arr,
+            seq_has_tp,
+            seq_has_th,
+        )
+
+        # Handle any overlapping-hit sequences with exact Gram solver
+        if compute_recon and overlap_seqs:
+            pos_idx = np.arange(N, dtype=np.intp)
+            base_buf = np.empty(N, dtype=np.uint8)
+            for i, _, hits in overlap_seqs:
+                unpack_bases_2bit_1d(attr_maps.packed_bases[i], N, base_buf)
+                hyp_f64 = attr_maps.attributions[i].astype(np.float64, copy=False)
+                proj = np.zeros_like(hyp_f64)
+                proj[base_buf, pos_idx] = hyp_f64[base_buf, pos_idx]
+                recon_p = _reconstruct_sequence(
+                    proj, hits, motif_map, projected=True, refit_alpha=refit_alpha
+                )
+                recon_h = _reconstruct_sequence(
+                    hyp_f64, hits, motif_map, projected=False, refit_alpha=refit_alpha
+                )
+                t_p = float(np.sum(proj * proj))
+                e_p = float(np.sum((proj - recon_p) ** 2))
+                sst_proj += t_p
+                sse_proj += e_p
+                dot_proj += float(np.sum(proj * recon_p))
+                nrm_hat_proj += float(np.sum(recon_p * recon_p))
+                if t_p > 0.0:
+                    seq_has_tp[i] = 1
+                    seq_r2_proj_arr[i] = 1.0 - e_p / t_p
+
+                t_h = float(np.sum(hyp_f64 * hyp_f64))
+                e_h = float(np.sum((hyp_f64 - recon_h) ** 2))
+                sst_hyp += t_h
+                sse_hyp += e_h
+                dot_hyp += float(np.sum(hyp_f64 * recon_h))
+                nrm_hat_hyp += float(np.sum(recon_h * recon_h))
+                if t_h > 0.0:
+                    seq_has_th[i] = 1
+                    seq_r2_hyp_arr[i] = 1.0 - e_h / t_h
+
+        recon_summary: ReconstructionSummary | None = None
+        if compute_recon:
+            r2_p = 1.0 - sse_proj / sst_proj if sst_proj > 0.0 else float("nan")
+            r2_h = 1.0 - sse_hyp / sst_hyp if sst_hyp > 0.0 else float("nan")
+            corr_p = (
+                dot_proj / np.sqrt(sst_proj * nrm_hat_proj)
+                if sst_proj > 0.0 and nrm_hat_proj > 0.0
+                else 0.0
+            )
+            corr_h = (
+                dot_hyp / np.sqrt(sst_hyp * nrm_hat_hyp)
+                if sst_hyp > 0.0 and nrm_hat_hyp > 0.0
+                else 0.0
+            )
+            valid_p = seq_r2_proj_arr[seq_has_tp != 0]
+            valid_h = seq_r2_hyp_arr[seq_has_th != 0]
+            recon_summary = ReconstructionSummary(
+                global_r2_proj=float(r2_p),
+                median_seq_r2_proj=float(np.median(valid_p)) if valid_p.size else float("nan"),
+                global_corr_proj=float(corr_p),
+                global_r2_hyp=float(r2_h),
+                median_seq_r2_hyp=float(np.median(valid_h)) if valid_h.size else float("nan"),
+                global_corr_hyp=float(corr_h),
+            )
+
+        cwm_summary: CWMSimilaritySummary | None = None
+        if compute_cwm:
+            per_cos_proj: dict[str, float] = {}
+            per_cos_hyp: dict[str, float] = {}
+            emp_proj: dict[str, np.ndarray] = {}
+            vals_p: list[float] = []
+            vals_h: list[float] = []
+            w_p_num = 0.0
+            w_p_den = 0.0
+            w_h_num = 0.0
+            w_h_den = 0.0
+
+            for i, name in enumerate(motif_names):
+                cnt = int(counts_arr[i])
+                if cnt == 0:
+                    per_cos_proj[name] = float("nan")
+                    per_cos_hyp[name] = float("nan")
+                    continue
+                L = int(m_lengths[i])
+                motif = motif_map[name]
+                mean_p = sum_proj_arr[i, :, :L] / cnt
+                mean_h = sum_hyp_arr[i, :, :L] / cnt
+                emp_proj[name] = mean_p
+                cp = _cosine_similarity(mean_p, motif.cwm_contrib)
+                ch = _cosine_similarity(mean_h, motif.mean_hyp_contrib)
+                per_cos_proj[name] = cp
+                per_cos_hyp[name] = ch
+                if np.isfinite(cp):
+                    vals_p.append(cp)
+                    w_p_num += cnt * cp
+                    w_p_den += cnt
+                if np.isfinite(ch):
+                    vals_h.append(ch)
+                    w_h_num += cnt * ch
+                    w_h_den += cnt
+
+            cwm_summary = CWMSimilaritySummary(
+                macro_cos_proj=float(np.mean(vals_p)) if vals_p else float("nan"),
+                weighted_cos_proj=w_p_num / w_p_den if w_p_den > 0.0 else float("nan"),
+                macro_cos_hyp=float(np.mean(vals_h)) if vals_h else float("nan"),
+                weighted_cos_hyp=w_h_num / w_h_den if w_h_den > 0.0 else float("nan"),
+                per_motif_cos_proj=per_cos_proj,
+                per_motif_cos_hyp=per_cos_hyp,
+                empirical_hit_cwms_proj=emp_proj,
+            )
+
+        return recon_summary, cwm_summary
+
+    # Pre-cache oriented templates, squared norms, and column index arrays per motif
+    motif_cache: dict[
+        str,
+        tuple[
+            int,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            float,
+            float,
+            np.ndarray,
+        ],
+    ] = {}
+    for name, m in motif_map.items():
+        fp = np.ascontiguousarray(m.cwm_contrib, dtype=np.float64)
+        rp = np.ascontiguousarray(fp[::-1, ::-1], dtype=np.float64)
+        fh = np.ascontiguousarray(m.mean_hyp_contrib, dtype=np.float64)
+        rh = np.ascontiguousarray(fh[::-1, ::-1], dtype=np.float64)
+        motif_cache[name] = (
+            m.length,
+            fp,
+            rp,
+            fh,
+            rh,
+            float(np.sum(fp * fp)),
+            float(np.sum(fh * fh)),
+            np.arange(m.length, dtype=np.intp),
+        )
 
     sse_proj = 0.0
     sst_proj = 0.0
@@ -334,145 +854,257 @@ def evaluate_reconstruction(
     nrm_hat_hyp = 0.0
     seq_r2_hyp: list[float] = []
 
-    for seq_id, am in zip(seq_ids, attr_maps):
+    sum_proj: dict[str, np.ndarray] = {}
+    sum_hyp: dict[str, np.ndarray] = {}
+    counts: dict[str, int] = defaultdict(int)
+    pos_arange_cache: dict[int, np.ndarray] = {}
+
+    for seq_id, hyp_raw, base_idx in _iter_eval_sequences(attr_maps, sequence_ids):
         hits = hits_by_seq.get(seq_id, [])
-        hyp = np.asarray(am.attributions, dtype=np.float64)
-        base_idx = am.base_indices()
-        proj = np.zeros_like(hyp)
-        proj[base_idx, np.arange(am.length)] = hyp[base_idx, np.arange(am.length)]
+        N = int(hyp_raw.shape[1])
+        if not hits and not compute_recon:
+            continue
 
-        recon_p = _reconstruct_sequence(
-            proj, hits, motif_map, projected=True, refit_alpha=refit_alpha
-        )
-        recon_h = _reconstruct_sequence(
-            hyp, hits, motif_map, projected=False, refit_alpha=refit_alpha
-        )
+        pos_idx = pos_arange_cache.get(N)
+        if pos_idx is None:
+            pos_idx = np.arange(N, dtype=np.intp)
+            pos_arange_cache[N] = pos_idx
 
-        t_p = float(np.sum(proj * proj))
-        e_p = float(np.sum((proj - recon_p) ** 2))
+        obs = hyp_raw[base_idx, pos_idx].astype(np.float64, copy=False)
+
+        # Resolve placed hits once for both recon and CWM accumulation
+        placed: list[tuple[int, int, str, str, float]] = []
+        has_overlap = False
+        prev_end = -1
+        is_sorted = True
+        for h in hits:
+            entry = motif_cache.get(h.motif_name)
+            if entry is None:
+                continue
+            L = entry[0]
+            coords = _aligned_window_coords(h, L, N)
+            if coords is None:
+                continue
+            s, e = coords
+            if s < prev_end:
+                is_sorted = False
+            prev_end = e
+            placed.append((s, e, h.motif_name, h.strand, float(h.alpha)))
+
+        if compute_cwm and placed:
+            for s, e, mname, strand, _ in placed:
+                L, _, _, _, _, _, _, cols_L = motif_cache[mname]
+                if mname not in sum_proj:
+                    sum_proj[mname] = np.zeros((4, L), dtype=np.float64)
+                    sum_hyp[mname] = np.zeros((4, L), dtype=np.float64)
+                b_win = base_idx[s:e]
+                obs_win = obs[s:e]
+                hyp_win = hyp_raw[:, s:e]
+                if strand == "-":
+                    b_rc = 3 - b_win[::-1]
+                    sum_proj[mname][b_rc, cols_L] += obs_win[::-1]
+                    sum_hyp[mname] += hyp_win[::-1, ::-1]
+                else:
+                    sum_proj[mname][b_win, cols_L] += obs_win
+                    sum_hyp[mname] += hyp_win
+                counts[mname] += 1
+
+        if not compute_recon:
+            continue
+
+        t_p = float(np.dot(obs, obs))
+        # Cast to float64 slice-wise or via dot for exact float64 norm
+        hyp_f64 = hyp_raw.astype(np.float64, copy=False)
+        t_h = float(np.sum(hyp_f64 * hyp_f64))
         sst_proj += t_p
-        sse_proj += e_p
-        dot_proj += float(np.sum(proj * recon_p))
-        nrm_hat_proj += float(np.sum(recon_p * recon_p))
-        if t_p > 0.0:
-            seq_r2_proj.append(1.0 - e_p / t_p)
-
-        t_h = float(np.sum(hyp * hyp))
-        e_h = float(np.sum((hyp - recon_h) ** 2))
         sst_hyp += t_h
-        sse_hyp += e_h
-        dot_hyp += float(np.sum(hyp * recon_h))
-        nrm_hat_hyp += float(np.sum(recon_h * recon_h))
-        if t_h > 0.0:
-            seq_r2_hyp.append(1.0 - e_h / t_h)
 
-    r2_p = 1.0 - sse_proj / sst_proj if sst_proj > 0.0 else float("nan")
-    r2_h = 1.0 - sse_hyp / sst_hyp if sst_hyp > 0.0 else float("nan")
-    corr_p = (
-        dot_proj / np.sqrt(sst_proj * nrm_hat_proj)
-        if sst_proj > 0.0 and nrm_hat_proj > 0.0
-        else 0.0
-    )
-    corr_h = (
-        dot_hyp / np.sqrt(sst_hyp * nrm_hat_hyp)
-        if sst_hyp > 0.0 and nrm_hat_hyp > 0.0
-        else 0.0
-    )
+        if not placed:
+            sse_proj += t_p
+            sse_hyp += t_h
+            if t_p > 0.0:
+                seq_r2_proj.append(0.0)
+            if t_h > 0.0:
+                seq_r2_hyp.append(0.0)
+            continue
 
-    return ReconstructionSummary(
-        global_r2_proj=float(r2_p),
-        median_seq_r2_proj=float(np.median(seq_r2_proj)) if seq_r2_proj else float("nan"),
-        global_corr_proj=float(corr_p),
-        global_r2_hyp=float(r2_h),
-        median_seq_r2_hyp=float(np.median(seq_r2_hyp)) if seq_r2_hyp else float("nan"),
-        global_corr_hyp=float(corr_h),
+        # Detect whether any placed windows overlap
+        if not is_sorted:
+            placed_sorted = sorted(placed, key=lambda x: (x[0], x[1]))
+            has_overlap = any(
+                placed_sorted[k][0] < placed_sorted[k - 1][1]
+                for k in range(1, len(placed_sorted))
+            )
+        else:
+            has_overlap = False
+
+        if not has_overlap:
+            # Exact closed-form reconstruction for non-overlapping placements
+            seq_dot_p = 0.0
+            seq_nrm_p = 0.0
+            seq_dot_h = 0.0
+            seq_nrm_h = 0.0
+            for s, e, mname, strand, alpha in placed:
+                _, fp, rp, fh, rh, np_sq, nh_sq, cols_L = motif_cache[mname]
+                tp = rp if strand == "-" else fp
+                th = rh if strand == "-" else fh
+
+                rhs_p = float(np.dot(obs[s:e], tp[base_idx[s:e], cols_L]))
+                cp = max(0.0, rhs_p / (np_sq + 1e-12)) if refit_alpha else alpha
+                seq_dot_p += cp * rhs_p
+                seq_nrm_p += cp * cp * np_sq
+
+                rhs_h = float(np.sum(hyp_f64[:, s:e] * th))
+                ch = max(0.0, rhs_h / (nh_sq + 1e-12)) if refit_alpha else alpha
+                seq_dot_h += ch * rhs_h
+                seq_nrm_h += ch * ch * nh_sq
+
+            e_p = max(0.0, t_p - 2.0 * seq_dot_p + seq_nrm_p)
+            e_h = max(0.0, t_h - 2.0 * seq_dot_h + seq_nrm_h)
+            sse_proj += e_p
+            dot_proj += seq_dot_p
+            nrm_hat_proj += seq_nrm_p
+            if t_p > 0.0:
+                seq_r2_proj.append(1.0 - e_p / t_p)
+
+            sse_hyp += e_h
+            dot_hyp += seq_dot_h
+            nrm_hat_hyp += seq_nrm_h
+            if t_h > 0.0:
+                seq_r2_hyp.append(1.0 - e_h / t_h)
+        else:
+            proj = np.zeros_like(hyp_f64)
+            proj[base_idx, pos_idx] = obs
+            recon_p = _reconstruct_sequence(
+                proj, hits, motif_map, projected=True, refit_alpha=refit_alpha
+            )
+            recon_h = _reconstruct_sequence(
+                hyp_f64, hits, motif_map, projected=False, refit_alpha=refit_alpha
+            )
+            e_p = float(np.sum((proj - recon_p) ** 2))
+            sse_proj += e_p
+            dot_proj += float(np.sum(proj * recon_p))
+            nrm_hat_proj += float(np.sum(recon_p * recon_p))
+            if t_p > 0.0:
+                seq_r2_proj.append(1.0 - e_p / t_p)
+
+            e_h = float(np.sum((hyp_f64 - recon_h) ** 2))
+            sse_hyp += e_h
+            dot_hyp += float(np.sum(hyp_f64 * recon_h))
+            nrm_hat_hyp += float(np.sum(recon_h * recon_h))
+            if t_h > 0.0:
+                seq_r2_hyp.append(1.0 - e_h / t_h)
+
+    recon_summary: ReconstructionSummary | None = None
+    if compute_recon:
+        r2_p = 1.0 - sse_proj / sst_proj if sst_proj > 0.0 else float("nan")
+        r2_h = 1.0 - sse_hyp / sst_hyp if sst_hyp > 0.0 else float("nan")
+        corr_p = (
+            dot_proj / np.sqrt(sst_proj * nrm_hat_proj)
+            if sst_proj > 0.0 and nrm_hat_proj > 0.0
+            else 0.0
+        )
+        corr_h = (
+            dot_hyp / np.sqrt(sst_hyp * nrm_hat_hyp)
+            if sst_hyp > 0.0 and nrm_hat_hyp > 0.0
+            else 0.0
+        )
+        recon_summary = ReconstructionSummary(
+            global_r2_proj=float(r2_p),
+            median_seq_r2_proj=float(np.median(seq_r2_proj)) if seq_r2_proj else float("nan"),
+            global_corr_proj=float(corr_p),
+            global_r2_hyp=float(r2_h),
+            median_seq_r2_hyp=float(np.median(seq_r2_hyp)) if seq_r2_hyp else float("nan"),
+            global_corr_hyp=float(corr_h),
+        )
+
+    cwm_summary: CWMSimilaritySummary | None = None
+    if compute_cwm:
+        per_cos_proj: dict[str, float] = {}
+        per_cos_hyp: dict[str, float] = {}
+        emp_proj: dict[str, np.ndarray] = {}
+        vals_p: list[float] = []
+        vals_h: list[float] = []
+        w_p_num = 0.0
+        w_p_den = 0.0
+        w_h_num = 0.0
+        w_h_den = 0.0
+
+        for name, motif in motif_map.items():
+            cnt = counts.get(name, 0)
+            if cnt == 0:
+                per_cos_proj[name] = float("nan")
+                per_cos_hyp[name] = float("nan")
+                continue
+            mean_p = sum_proj[name] / cnt
+            mean_h = sum_hyp[name] / cnt
+            emp_proj[name] = mean_p
+            cp = _cosine_similarity(mean_p, motif.cwm_contrib)
+            ch = _cosine_similarity(mean_h, motif.mean_hyp_contrib)
+            per_cos_proj[name] = cp
+            per_cos_hyp[name] = ch
+            if np.isfinite(cp):
+                vals_p.append(cp)
+                w_p_num += cnt * cp
+                w_p_den += cnt
+            if np.isfinite(ch):
+                vals_h.append(ch)
+                w_h_num += cnt * ch
+                w_h_den += cnt
+
+        cwm_summary = CWMSimilaritySummary(
+            macro_cos_proj=float(np.mean(vals_p)) if vals_p else float("nan"),
+            weighted_cos_proj=w_p_num / w_p_den if w_p_den > 0.0 else float("nan"),
+            macro_cos_hyp=float(np.mean(vals_h)) if vals_h else float("nan"),
+            weighted_cos_hyp=w_h_num / w_h_den if w_h_den > 0.0 else float("nan"),
+            per_motif_cos_proj=per_cos_proj,
+            per_motif_cos_hyp=per_cos_hyp,
+            empirical_hit_cwms_proj=emp_proj,
+        )
+
+    return recon_summary, cwm_summary
+
+
+def evaluate_reconstruction(
+    hits_by_seq: dict[str, list[Annotation]],
+    attr_maps: list[AttributionMap] | AttributionBatch,
+    motifs: list[Motif],
+    *,
+    sequence_ids: list[str] | None = None,
+    refit_alpha: bool = False,
+) -> ReconstructionSummary:
+    """Compute projected and hypothetical attribution reconstruction R^2 and correlation."""
+    recon, _ = _evaluate_recon_and_cwms(
+        hits_by_seq,
+        attr_maps,
+        motifs,
+        sequence_ids=sequence_ids,
+        refit_alpha=refit_alpha,
+        compute_recon=True,
+        compute_cwm=False,
     )
+    assert recon is not None
+    return recon
 
 
 def evaluate_cwm_similarity(
     hits_by_seq: dict[str, list[Annotation]],
-    attr_maps: list[AttributionMap],
+    attr_maps: list[AttributionMap] | AttributionBatch,
     motifs: list[Motif],
     *,
     sequence_ids: list[str] | None = None,
 ) -> CWMSimilaritySummary:
     """Compute cosine similarity between empirical called-hit CWMs and TFModisco templates."""
-    motif_map = {m.name: m for m in motifs if m.strand == "+"}
-    if not motif_map:
-        motif_map = {m.name: m for m in motifs}
-    seq_ids = sequence_ids if sequence_ids is not None else [str(i) for i in range(len(attr_maps))]
-
-    sum_proj: dict[str, np.ndarray] = {}
-    sum_hyp: dict[str, np.ndarray] = {}
-    counts: dict[str, int] = defaultdict(int)
-
-    for seq_id, am in zip(seq_ids, attr_maps):
-        hits = hits_by_seq.get(seq_id, [])
-        if not hits:
-            continue
-        hyp = np.asarray(am.attributions, dtype=np.float64)
-        base_idx = am.base_indices()
-        proj = np.zeros_like(hyp)
-        proj[base_idx, np.arange(am.length)] = hyp[base_idx, np.arange(am.length)]
-
-        for h in hits:
-            motif = motif_map.get(h.motif_name)
-            if motif is None:
-                continue
-            coords = _aligned_window_coords(h, motif.length, am.length)
-            if coords is None:
-                continue
-            s, e = coords
-            win_p = proj[:, s:e]
-            win_h = hyp[:, s:e]
-            if h.strand == "-":
-                win_p = win_p[::-1, ::-1]
-                win_h = win_h[::-1, ::-1]
-            if motif.name not in sum_proj:
-                sum_proj[motif.name] = np.zeros((4, motif.length), dtype=np.float64)
-                sum_hyp[motif.name] = np.zeros((4, motif.length), dtype=np.float64)
-            sum_proj[motif.name] += win_p
-            sum_hyp[motif.name] += win_h
-            counts[motif.name] += 1
-
-    per_cos_proj: dict[str, float] = {}
-    per_cos_hyp: dict[str, float] = {}
-    vals_p: list[float] = []
-    vals_h: list[float] = []
-    w_p_num = 0.0
-    w_p_den = 0.0
-    w_h_num = 0.0
-    w_h_den = 0.0
-
-    for name, motif in motif_map.items():
-        cnt = counts.get(name, 0)
-        if cnt == 0:
-            per_cos_proj[name] = float("nan")
-            per_cos_hyp[name] = float("nan")
-            continue
-        mean_p = sum_proj[name] / cnt
-        mean_h = sum_hyp[name] / cnt
-        cp = _cosine_similarity(mean_p, motif.cwm_contrib)
-        ch = _cosine_similarity(mean_h, motif.mean_hyp_contrib)
-        per_cos_proj[name] = cp
-        per_cos_hyp[name] = ch
-        if np.isfinite(cp):
-            vals_p.append(cp)
-            w_p_num += cnt * cp
-            w_p_den += cnt
-        if np.isfinite(ch):
-            vals_h.append(ch)
-            w_h_num += cnt * ch
-            w_h_den += cnt
-
-    return CWMSimilaritySummary(
-        macro_cos_proj=float(np.mean(vals_p)) if vals_p else float("nan"),
-        weighted_cos_proj=w_p_num / w_p_den if w_p_den > 0.0 else float("nan"),
-        macro_cos_hyp=float(np.mean(vals_h)) if vals_h else float("nan"),
-        weighted_cos_hyp=w_h_num / w_h_den if w_h_den > 0.0 else float("nan"),
-        per_motif_cos_proj=per_cos_proj,
-        per_motif_cos_hyp=per_cos_hyp,
+    _, cwm = _evaluate_recon_and_cwms(
+        hits_by_seq,
+        attr_maps,
+        motifs,
+        sequence_ids=sequence_ids,
+        compute_recon=False,
+        compute_cwm=True,
     )
+    assert cwm is not None
+    return cwm
 
 
 def evaluate_fragmentation(
@@ -583,7 +1215,7 @@ def make_null_attr_maps(
 
 def evaluate_annotations(
     hits_by_seq: dict[str, list[Annotation]],
-    attr_maps: list[AttributionMap],
+    attr_maps: list[AttributionMap] | AttributionBatch,
     motifs: list[Motif],
     seqlets: list[SeqletInterval] | None = None,
     *,
@@ -593,9 +1225,20 @@ def evaluate_annotations(
 ) -> EvalReport:
     """Run the full Phase 3 evaluation suite on a set of motif calls."""
     fwd_motifs = [m for m in motifs if m.strand == "+"] or list(motifs)
-    seq_ids = sequence_ids if sequence_ids is not None else [str(i) for i in range(len(attr_maps))]
-    total_bp = sum(am.length for am in attr_maps)
-    n_seqs = len(attr_maps)
+    if isinstance(attr_maps, AttributionBatch):
+        seq_ids = (
+            sequence_ids
+            if sequence_ids is not None
+            else (attr_maps.sequence_ids or [str(i) for i in range(attr_maps.n_sequences)])
+        )
+        n_seqs = attr_maps.n_sequences
+        total_bp = n_seqs * attr_maps.seq_len
+    else:
+        seq_ids = (
+            sequence_ids if sequence_ids is not None else [str(i) for i in range(len(attr_maps))]
+        )
+        n_seqs = len(attr_maps)
+        total_bp = sum(am.length for am in attr_maps)
 
     # Filter hits to the evaluated sequence IDs
     seq_id_set = set(seq_ids)
@@ -609,16 +1252,16 @@ def evaluate_annotations(
     recall = evaluate_seqlet_recall(
         filtered_hits, seqlets_in_scope, min_overlap_frac=min_overlap_frac
     )
-    recon = evaluate_reconstruction(
+    recon, cwm_sim = _evaluate_recon_and_cwms(
         filtered_hits,
         attr_maps,
         fwd_motifs,
         sequence_ids=seq_ids,
         refit_alpha=refit_alpha,
+        compute_recon=True,
+        compute_cwm=True,
     )
-    cwm_sim = evaluate_cwm_similarity(
-        filtered_hits, attr_maps, fwd_motifs, sequence_ids=seq_ids
-    )
+    assert recon is not None and cwm_sim is not None
     frag = evaluate_fragmentation(filtered_hits)
 
     # Per-motif table + length-bucket summaries

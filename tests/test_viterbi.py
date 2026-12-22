@@ -452,3 +452,82 @@ class TestKernelEquivalence:
         assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=26)
         assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=49)
         assert not _length_grouping_is_worthwhile(K=10, n_unique_lengths=10)
+
+    def test_annotate_batch_matches_sequential_two_state_hybrid(self):
+        from hmmmph.types import AttributionBatch, expand_revcomp_motifs
+
+        motifs = expand_revcomp_motifs([make_motif(L=5, seed=0), make_motif(L=8, seed=1)])
+        maps = [
+            make_planted_attr_map(motifs[0], planted=12, N=60, seed=s)
+            for s in range(6)
+        ]
+        attr_arr = np.stack([m.attributions for m in maps]).astype(np.float32)
+        base_arr = np.stack([m.base_indices() for m in maps]).astype(np.uint8)
+        batch = AttributionBatch(attributions=attr_arr, base_indices=base_arr)
+
+        trans = np.full(len(motifs), 0.05 / len(motifs))
+        decoder = ViterbiDecoder(
+            motifs,
+            trans,
+            background_model="two_state",
+            expected_quiet_len=200.0,
+            expected_active_len=150.0,
+        )
+        seq_res = [
+            (
+                str(i),
+                decoder.annotate(
+                    AttributionMap(
+                        sequence=m.sequence,
+                        attributions=m.attributions.astype(np.float32).astype(np.float64),
+                    ),
+                    sigma2=0.05,
+                    sigma2_bg=0.05,
+                    seq_weight=0.25,
+                    emission_model="gaussian_bayes",
+                    attr_mode="hybrid",
+                    sigma2_bg_proj=0.05,
+                    sigma2_bg_quiet=0.01,
+                    sigma2_bg_quiet_proj=0.01,
+                ),
+            )
+            for i, m in enumerate(maps)
+        ]
+        batch_1 = decoder.annotate_batch(
+            batch,
+            sigma2=0.05,
+            sigma2_bg=0.05,
+            seq_weight=0.25,
+            emission_model="gaussian_bayes",
+            attr_mode="hybrid",
+            sigma2_bg_proj=0.05,
+            sigma2_bg_quiet=0.01,
+            sigma2_bg_quiet_proj=0.01,
+            n_workers=1,
+            chunk_size=2,
+        )
+        batch_2 = decoder.annotate_batch(
+            batch,
+            sigma2=0.05,
+            sigma2_bg=0.05,
+            seq_weight=0.25,
+            emission_model="gaussian_bayes",
+            attr_mode="hybrid",
+            sigma2_bg_proj=0.05,
+            sigma2_bg_quiet=0.01,
+            sigma2_bg_quiet_proj=0.01,
+            n_workers=2,
+            chunk_size=2,
+        )
+        assert len(batch_1) == len(batch_2) == len(seq_res)
+        for (sid_s, a_s), (sid_1, a_1), (sid_2, a_2) in zip(seq_res, batch_1, batch_2):
+            assert sid_s == sid_1 == sid_2
+            assert [(x.motif_name, x.strand, x.start, x.end) for x in a_s] == [
+                (x.motif_name, x.strand, x.start, x.end) for x in a_1
+            ]
+            assert [(x.motif_name, x.strand, x.start, x.end) for x in a_s] == [
+                (x.motif_name, x.strand, x.start, x.end) for x in a_2
+            ]
+            for x, y in zip(a_s, a_2):
+                assert np.isclose(x.alpha, y.alpha, rtol=1e-6, atol=1e-6)
+                assert np.isclose(x.log_score, y.log_score, rtol=1e-6, atol=1e-6)

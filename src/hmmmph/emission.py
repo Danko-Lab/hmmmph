@@ -21,11 +21,15 @@ VALID_ATTR_MODES = ("hypothetical", "projected", "hybrid")
 try:
     import numba
 
-    _njit = numba.njit(cache=True)
+    _njit = numba.njit(cache=True, nogil=True)
+    _njit_fast = numba.njit(cache=True, nogil=True, fastmath=True)
     _USE_NUMBA = True
 except ImportError:
 
     def _njit(fn):  # no-op decorator when numba is not installed
+        return fn
+
+    def _njit_fast(fn):
         return fn
 
     _USE_NUMBA = False
@@ -59,6 +63,9 @@ class EmissionParams:
     col_proj_sq: np.ndarray
     bg_freqs: np.ndarray
     pwm_pseudocount: float
+    templates_f32: np.ndarray
+    contrib_templates_f32: np.ndarray
+    log_pwms_f32: np.ndarray
 
 
 def smooth_pwm(
@@ -157,7 +164,37 @@ def make_emission_params(
         col_proj_sq=col_proj_sq,
         bg_freqs=bg,
         pwm_pseudocount=float(pwm_pseudocount),
+        templates_f32=np.ascontiguousarray(templates, dtype=np.float32),
+        contrib_templates_f32=np.ascontiguousarray(contrib_templates, dtype=np.float32),
+        log_pwms_f32=np.ascontiguousarray(log_pwms, dtype=np.float32),
     )
+
+
+def _dot4_sliding_f32_scalar(
+    c0: np.ndarray,
+    c1: np.ndarray,
+    c2: np.ndarray,
+    c3: np.ndarray,
+    tmpl_m: np.ndarray,
+    L: int,
+    n_valid: int,
+    out: np.ndarray,
+) -> None:
+    """Branchless 4-channel float32 sliding dot product (auto-vectorizes to AVX2 FMA)."""
+    zero = np.float32(0.0)
+    for start in range(n_valid):
+        out[start] = zero
+    for pos in range(L):
+        t0 = tmpl_m[0, pos]
+        t1 = tmpl_m[1, pos]
+        t2 = tmpl_m[2, pos]
+        t3 = tmpl_m[3, pos]
+        for start in range(n_valid):
+            idx = start + pos
+            out[start] += c0[idx] * t0 + c1[idx] * t1 + c2[idx] * t2 + c3[idx] * t3
+
+
+_dot4_sliding_f32 = _njit_fast(_dot4_sliding_f32_scalar)
 
 
 def information_content(pwm: np.ndarray) -> np.ndarray:
@@ -716,13 +753,19 @@ def _score_matrix_gaussian_bayes_scalar(
     scores: np.ndarray,
     alphas: np.ndarray,
 ) -> None:
-    """Exact shared-variance marginal log-emission under ``alpha ~ N_+(mu_m, tau_m^2)``."""
+    """Exact shared-variance marginal log-emission under ``alpha ~ N_+(mu_m, tau_m^2)``.
+
+    Uses loop interchange (``pos`` outer, ``start`` inner) over contiguous
+    channel slices so LLVM auto-vectorizes the 4-channel dot products across
+    adjacent start positions in L1 cache.
+    """
     K = lengths.shape[0]
     N = attr.shape[1]
     inv_s2_hyp = 1.0 / sigma2_hyp
     inv_s2_proj = 1.0 / sigma2_proj
     norm_hyp_1 = -1.5 * (_LOG2PI + math.log(sigma2_hyp))
     norm_proj_1 = -0.5 * (_LOG2PI + math.log(sigma2_proj))
+    neg_inf = -np.inf
 
     # Prefix sums of per-position squared norms for O(1) window norms
     cs_hyp = np.empty(N + 1, dtype=np.float64)
@@ -733,6 +776,39 @@ def _score_matrix_gaussian_bayes_scalar(
         cs_hyp[i + 1] = cs_hyp[i] + hyp_sq[i]
         cs_proj[i + 1] = cs_proj[i] + obs_sq[i]
 
+    # Contiguous channel slices (fit in L1 cache for typical N ~ 1000)
+    a0 = attr[0]
+    a1 = attr[1]
+    a2 = attr[2]
+    a3 = attr[3]
+
+    # Pre-split observed attribution into 4 contiguous channel arrays so
+    # projected dot products also vectorize cleanly without indirect indexing.
+    p0 = np.zeros(N, dtype=np.float64)
+    p1 = np.zeros(N, dtype=np.float64)
+    p2 = np.zeros(N, dtype=np.float64)
+    p3 = np.zeros(N, dtype=np.float64)
+    if w_proj > 0.0:
+        for i in range(N):
+            b = base_idx[i]
+            v = obs_attr[i]
+            if b == 0:
+                p0[i] = v
+            elif b == 1:
+                p1[i] = v
+            elif b == 2:
+                p2[i] = v
+            else:
+                p3[i] = v
+
+    # L1-resident scratch buffers reused across all K motifs
+    inner_hyp_buf = np.empty(N, dtype=np.float64)
+    inner_proj_buf = np.empty(N, dtype=np.float64)
+    log_seq_buf = np.empty(N, dtype=np.float64)
+    use_hyp = w_hyp > 0.0
+    use_proj = w_proj > 0.0
+    use_seq = seq_weight > 0.0
+
     for m in range(K):
         L = lengths[m]
         if L > N:
@@ -740,64 +816,110 @@ def _score_matrix_gaussian_bayes_scalar(
 
         f_sq = f_sq_norms[m]
         c_sq = c_sq_norms[m]
-        if (w_hyp > 0.0 and f_sq <= 0.0) or (w_proj > 0.0 and c_sq <= 0.0):
+        if (use_hyp and f_sq <= 0.0) or (use_proj and c_sq <= 0.0):
+            for start in range(N - L + 1):
+                scores[m, start] = neg_inf
+                alphas[m, start] = 0.0
             continue
 
         e_prec = w_hyp * f_sq * inv_s2_hyp + w_proj * c_sq * inv_s2_proj
         if e_prec <= 0.0:
+            for start in range(N - L + 1):
+                scores[m, start] = neg_inf
+                alphas[m, start] = 0.0
             continue
 
         mu_m = alpha_mu[m]
         tau_m = alpha_sigma[m]
         inv_tau2 = 1.0 / (tau_m * tau_m)
         v_post = 1.0 / (e_prec + inv_tau2)
-        sqrt_v_post = math.sqrt(v_post)
+        inv_v_post = e_prec + inv_tau2
+        inv_sqrt_v_post = math.sqrt(inv_v_post)
         prior_const = (
             0.5 * math.log(v_post * inv_tau2)
             - 0.5 * mu_m * mu_m * inv_tau2
             - _log_norm_cdf(mu_m / tau_m)
         )
         bg_norm_window = L * (w_hyp * norm_hyp_1 + w_proj * norm_proj_1)
+        mu_inv_tau2 = mu_m * inv_tau2
+        w_hyp_inv_s2 = w_hyp * inv_s2_hyp
+        w_proj_inv_s2 = w_proj * inv_s2_proj
         n_valid = N - L + 1
 
-        for start in range(n_valid):
-            inner_hyp = 0.0
-            inner_proj = 0.0
-            log_seq = 0.0
-
+        if use_hyp:
+            for start in range(n_valid):
+                inner_hyp_buf[start] = 0.0
             for pos in range(L):
-                idx = start + pos
-                base = base_idx[idx]
-                log_seq += log_pwms[m, base, pos]
-                if w_proj > 0.0:
-                    inner_proj += obs_attr[idx] * contrib_templates[m, base, pos]
-                if w_hyp > 0.0:
-                    for ch in range(4):
-                        inner_hyp += attr[ch, idx] * templates[m, ch, pos]
+                t0 = templates[m, 0, pos]
+                t1 = templates[m, 1, pos]
+                t2 = templates[m, 2, pos]
+                t3 = templates[m, 3, pos]
+                for start in range(n_valid):
+                    idx = start + pos
+                    inner_hyp_buf[start] += (
+                        a0[idx] * t0 + a1[idx] * t1 + a2[idx] * t2 + a3[idx] * t3
+                    )
 
-            s_prec = w_hyp * inner_hyp * inv_s2_hyp + w_proj * inner_proj * inv_s2_proj
-            alpha_map = v_post * (s_prec + mu_m * inv_tau2)
+        if use_proj:
+            for start in range(n_valid):
+                inner_proj_buf[start] = 0.0
+            for pos in range(L):
+                c0 = contrib_templates[m, 0, pos]
+                c1 = contrib_templates[m, 1, pos]
+                c2 = contrib_templates[m, 2, pos]
+                c3 = contrib_templates[m, 3, pos]
+                for start in range(n_valid):
+                    idx = start + pos
+                    inner_proj_buf[start] += (
+                        p0[idx] * c0 + p1[idx] * c1 + p2[idx] * c2 + p3[idx] * c3
+                    )
+
+        if use_seq:
+            for start in range(n_valid):
+                log_seq_buf[start] = 0.0
+            for pos in range(L):
+                lp0 = log_pwms[m, 0, pos]
+                lp1 = log_pwms[m, 1, pos]
+                lp2 = log_pwms[m, 2, pos]
+                lp3 = log_pwms[m, 3, pos]
+                for start in range(n_valid):
+                    b = base_idx[start + pos]
+                    if b == 0:
+                        log_seq_buf[start] += lp0
+                    elif b == 1:
+                        log_seq_buf[start] += lp1
+                    elif b == 2:
+                        log_seq_buf[start] += lp2
+                    else:
+                        log_seq_buf[start] += lp3
+
+        for start in range(n_valid):
+            ih = inner_hyp_buf[start] if use_hyp else 0.0
+            ip = inner_proj_buf[start] if use_proj else 0.0
+            s_prec = w_hyp_inv_s2 * ih + w_proj_inv_s2 * ip
+            alpha_map = v_post * (s_prec + mu_inv_tau2)
             alphas[m, start] = alpha_map
 
             if not allow_negative_alpha:
-                if (w_hyp > 0.0 and inner_hyp <= 0.0) or (w_proj > 0.0 and inner_proj <= 0.0):
-                    continue
-                if alpha_map <= 0.0:
+                if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0) or alpha_map <= 0.0:
+                    scores[m, start] = neg_inf
                     continue
             if min_alpha > 0.0 and alpha_map < min_alpha:
+                scores[m, start] = neg_inf
                 continue
 
             sq_hyp_win = cs_hyp[start + L] - cs_hyp[start]
             sq_proj_win = cs_proj[start + L] - cs_proj[start]
             bg_attr_win = bg_norm_window - 0.5 * (
-                w_hyp * sq_hyp_win * inv_s2_hyp + w_proj * sq_proj_win * inv_s2_proj
+                w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win
             )
             llr_attr = (
                 prior_const
-                + 0.5 * alpha_map * alpha_map / v_post
-                + _log_norm_cdf(alpha_map / sqrt_v_post)
+                + 0.5 * alpha_map * alpha_map * inv_v_post
+                + _log_norm_cdf(alpha_map * inv_sqrt_v_post)
             )
-            scores[m, start] = seq_weight * log_seq + bg_attr_win + llr_attr
+            ls = log_seq_buf[start] if use_seq else 0.0
+            scores[m, start] = seq_weight * ls + bg_attr_win + llr_attr
 
 
 _score_matrix_gaussian_bayes_numba = _njit(_score_matrix_gaussian_bayes_scalar)
@@ -1051,8 +1173,44 @@ def background_score_track(
     return seq_weight * log_seq + log_attr
 
 
-def score_matrix(
-    attr_map: AttributionMap,
+def _prep_seq_stats_scalar(
+    attr: np.ndarray,
+    base_idx: np.ndarray,
+    obs_attr: np.ndarray,
+    obs_sq: np.ndarray,
+    hyp_sq: np.ndarray,
+) -> None:
+    """Fill per-position observed attribution and squared norms in one pass."""
+    N = attr.shape[1]
+    a0 = attr[0]
+    a1 = attr[1]
+    a2 = attr[2]
+    a3 = attr[3]
+    for i in range(N):
+        v0 = float(a0[i])
+        v1 = float(a1[i])
+        v2 = float(a2[i])
+        v3 = float(a3[i])
+        hyp_sq[i] = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3
+        b = base_idx[i]
+        if b == 0:
+            ov = v0
+        elif b == 1:
+            ov = v1
+        elif b == 2:
+            ov = v2
+        else:
+            ov = v3
+        obs_attr[i] = ov
+        obs_sq[i] = ov * ov
+
+
+_prep_seq_stats_numba = _njit(_prep_seq_stats_scalar)
+
+
+def score_matrix_arrays(
+    attr: np.ndarray,
+    base_idx: np.ndarray,
     motifs: list[Motif],
     sigma2: float | np.ndarray,
     sigma2_bg: float,
@@ -1073,77 +1231,11 @@ def score_matrix(
     two_state_bg: bool = False,
     sigma2_bg_quiet: float | None = None,
     sigma2_bg_quiet_proj: float | None = None,
+    out_scores: np.ndarray | None = None,
+    out_alphas: np.ndarray | None = None,
+    scratch: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Precompute emission scores for all motifs and background.
-
-    Parameters
-    ----------
-    attr_map:
-        The attribution map to score.
-    motifs:
-        List of K motifs.
-    sigma2:
-        Gaussian noise variance for ``emission_model="gaussian"`` (scalar or
-        ``(K,)`` array). Ignored by shared-scale ``gaussian_bayes`` and
-        ``student_t`` models, which use ``sigma2_bg`` (and ``sigma2_bg_proj``)
-        to eliminate variance arbitrage.
-    sigma2_bg:
-        Background noise scale (and shared motif scale for ``gaussian_bayes``
-        and ``student_t``).
-    bg_freqs:
-        Shape (4,) background base frequencies. Defaults to uniform (0.25).
-    emission_params:
-        Optional packed motif arrays for the numba emission kernels. Supplying
-        this avoids repacking motifs for every sequence.
-    pwm_pseudocount:
-        Dirichlet pseudocount added to motif PWMs before taking logs.
-        Default 1.0; set to 0.0 for legacy ``1e-9`` clipping.
-    seq_weight:
-        Multiplier applied consistently to both motif and background sequence
-        log-probabilities. Default 1.0; 0.0 gives attribution-only scoring.
-    allow_negative_alpha:
-        If False (default), starts with ``alpha <= 0`` (or non-positive inner
-        products) receive ``-inf`` so anti-correlated hits cannot win Viterbi
-        paths.
-    min_alpha:
-        If > 0, starts with ``alpha < min_alpha`` receive ``-inf`` inside
-        the score matrix.
-    emission_model:
-        ``"gaussian"`` (legacy plug-in MLE), ``"gaussian_bayes"`` (shared
-        variance with closed-form truncated-normal prior on ``alpha > 0``), or
-        ``"student_t"`` (per-position multivariate Student-t with Log-Normal
-        prior on ``alpha > 0``).
-    attr_mode:
-        ``"hypothetical"`` (4-channel hypothetical contributions),
-        ``"projected"`` (OHE-projected actual contributions matching Fi-NeMo),
-        or ``"hybrid"`` (convex combination of projected and hypothetical
-        emissions sharing one positive amplitude ``alpha``).
-    alpha_mu, alpha_sigma:
-        Optional per-motif (or scalar) amplitude prior parameters. Defaults to
-        ``(0.0, 0.6)`` in log-space for ``student_t`` and ``(1.0, 0.5)`` in
-        linear-space for ``gaussian_bayes``.
-    student_t_df:
-        Degrees of freedom ``nu`` for ``emission_model="student_t"``. Default 4.0.
-    hybrid_proj_weight:
-        Weight on the projected channel when ``attr_mode="hybrid"``. Default 0.5.
-    sigma2_bg_proj:
-        Optional projected-channel noise scale. Defaults to ``sigma2_bg``.
-    two_state_bg:
-        If True, emit two background rows: row ``K`` = quiet background
-        (using ``sigma2_bg_quiet``) and row ``K + 1`` = active background
-        (using ``sigma2_bg``).
-    sigma2_bg_quiet, sigma2_bg_quiet_proj:
-        Quiet-background scales used when ``two_state_bg=True``. Defaults to
-        ``sigma2_bg`` and ``sigma2_bg_proj`` respectively.
-
-    Returns
-    -------
-    scores:
-        Shape ``(K + 1, N)`` when ``two_state_bg=False`` or ``(K + 2, N)`` when
-        ``two_state_bg=True``.
-    alphas:
-        Shape ``(K, N)``. Estimated amplitude for motif m starting at position i.
-    """
+    """Array-native emission score computation supporting reusable scratch buffers."""
     if seq_weight < 0.0:
         raise ValueError(f"seq_weight must be non-negative; got {seq_weight}")
     if emission_model not in VALID_EMISSION_MODELS:
@@ -1156,9 +1248,7 @@ def score_matrix(
     w_proj, w_hyp = _resolve_attr_weights(attr_mode, hybrid_proj_weight)
 
     K = len(motifs)
-    N = attr_map.length
-    attr = np.asarray(attr_map.attributions, dtype=np.float64)
-    base_idx = attr_map.base_indices().astype(np.int64, copy=False)
+    N = int(attr.shape[1])
 
     if bg_freqs is None:
         bg_arr = np.full(4, 0.25, dtype=np.float64)
@@ -1168,8 +1258,19 @@ def score_matrix(
     bg_log_freqs = np.log(np.clip(bg_arr, 1e-9, 1.0))
 
     n_bg_rows = 2 if two_state_bg else 1
-    scores = np.full((K + n_bg_rows, N), -np.inf, dtype=np.float64)
-    alphas = np.zeros((K, N), dtype=np.float64)
+    if out_scores is not None:
+        scores = out_scores
+        if emission_model != "gaussian_bayes":
+            scores.fill(-np.inf)
+    else:
+        scores = np.full((K + n_bg_rows, N), -np.inf, dtype=np.float64)
+
+    if out_alphas is not None:
+        alphas = out_alphas
+        if emission_model != "gaussian_bayes":
+            alphas.fill(0.0)
+    else:
+        alphas = np.zeros((K, N), dtype=np.float64)
 
     s2_hyp = float(sigma2_bg)
     s2_proj = float(sigma2_bg if sigma2_bg_proj is None else sigma2_bg_proj)
@@ -1181,17 +1282,19 @@ def score_matrix(
     )
 
     if emission_model == "gaussian":
+        attr_f64 = np.asarray(attr, dtype=np.float64)
+        base_i64 = np.asarray(base_idx, dtype=np.int64)
         sigma2_arr = np.broadcast_to(np.asarray(sigma2, dtype=float), (K,))
         if two_state_bg:
             scores[K] = background_score_track(
-                attr, base_idx, bg_log_freqs, s2_quiet_hyp, seq_weight=seq_weight
+                attr_f64, base_i64, bg_log_freqs, s2_quiet_hyp, seq_weight=seq_weight
             )
             scores[K + 1] = background_score_track(
-                attr, base_idx, bg_log_freqs, s2_hyp, seq_weight=seq_weight
+                attr_f64, base_i64, bg_log_freqs, s2_hyp, seq_weight=seq_weight
             )
         else:
             scores[K] = background_score_track(
-                attr, base_idx, bg_log_freqs, s2_hyp, seq_weight=seq_weight
+                attr_f64, base_i64, bg_log_freqs, s2_hyp, seq_weight=seq_weight
             )
 
         if _USE_NUMBA and K > 0:
@@ -1207,10 +1310,10 @@ def score_matrix(
                     bg_freqs=bg_arr,
                     pwm_pseudocount=pwm_pseudocount,
                 )
-            sq_sums_by_length = _sliding_sq_sums_by_length(attr, params.unique_lengths)
+            sq_sums_by_length = _sliding_sq_sums_by_length(attr_f64, params.unique_lengths)
             _score_matrix_numba_kernel(
-                attr,
-                base_idx,
+                attr_f64,
+                base_i64,
                 params.lengths,
                 params.group_idx_by_motif,
                 params.templates,
@@ -1227,8 +1330,8 @@ def score_matrix(
             )
         else:
             _score_motif_rows_numpy(
-                attr,
-                base_idx,
+                attr_f64,
+                base_i64,
                 motifs,
                 sigma2_arr,
                 scores,
@@ -1242,9 +1345,15 @@ def score_matrix(
         return scores, alphas
 
     # Shared precomputations for gaussian_bayes and student_t
-    obs_attr = attr[base_idx, np.arange(N)]
-    obs_sq = obs_attr * obs_attr
-    hyp_sq = (attr**2).sum(axis=0)
+    if scratch is not None:
+        obs_attr, obs_sq, hyp_sq = scratch
+    else:
+        obs_attr = np.empty(N, dtype=np.float64)
+        obs_sq = np.empty(N, dtype=np.float64)
+        hyp_sq = np.empty(N, dtype=np.float64)
+
+    prep_kernel = _prep_seq_stats_numba if _USE_NUMBA else _prep_seq_stats_scalar
+    prep_kernel(attr, base_idx, obs_attr, obs_sq, hyp_sq)
 
     if emission_model == "gaussian_bayes":
         if two_state_bg:
@@ -1370,3 +1479,54 @@ def score_matrix(
         )
 
     return scores, alphas
+
+
+def score_matrix(
+    attr_map: AttributionMap,
+    motifs: list[Motif],
+    sigma2: float | np.ndarray,
+    sigma2_bg: float,
+    bg_freqs: np.ndarray | None = None,
+    emission_params: EmissionParams | None = None,
+    *,
+    pwm_pseudocount: float = 1.0,
+    seq_weight: float = 1.0,
+    allow_negative_alpha: bool = False,
+    min_alpha: float = 0.0,
+    emission_model: str = "gaussian",
+    attr_mode: str = "hypothetical",
+    alpha_mu: float | np.ndarray | None = None,
+    alpha_sigma: float | np.ndarray | None = None,
+    student_t_df: float = 4.0,
+    hybrid_proj_weight: float = 0.5,
+    sigma2_bg_proj: float | None = None,
+    two_state_bg: bool = False,
+    sigma2_bg_quiet: float | None = None,
+    sigma2_bg_quiet_proj: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Precompute emission scores for all motifs and background."""
+    attr = np.asarray(attr_map.attributions, dtype=np.float64)
+    base_idx = attr_map.base_indices().astype(np.int64, copy=False)
+    return score_matrix_arrays(
+        attr,
+        base_idx,
+        motifs,
+        sigma2,
+        sigma2_bg,
+        bg_freqs,
+        emission_params=emission_params,
+        pwm_pseudocount=pwm_pseudocount,
+        seq_weight=seq_weight,
+        allow_negative_alpha=allow_negative_alpha,
+        min_alpha=min_alpha,
+        emission_model=emission_model,
+        attr_mode=attr_mode,
+        alpha_mu=alpha_mu,
+        alpha_sigma=alpha_sigma,
+        student_t_df=student_t_df,
+        hybrid_proj_weight=hybrid_proj_weight,
+        sigma2_bg_proj=sigma2_bg_proj,
+        two_state_bg=two_state_bg,
+        sigma2_bg_quiet=sigma2_bg_quiet,
+        sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
+    )

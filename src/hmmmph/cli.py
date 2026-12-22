@@ -6,7 +6,6 @@ import argparse
 import resource
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import Iterable, TypeVar
 
@@ -16,7 +15,7 @@ from tqdm import tqdm
 from hmmmph.calibration import make_sigma2_calibration_inputs
 from hmmmph.emission import VALID_ATTR_MODES, VALID_EMISSION_MODELS, information_content
 from hmmmph.io import (
-    load_attribution_maps,
+    load_attribution_batch,
     load_motifs,
     load_seqlet_windows,
     trim_motifs_by_contrib_scores,
@@ -532,7 +531,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
     if verbose:
         print(f"Loading attribution maps from {args.attr} / {args.ohe} ...", flush=True)
-    attr_maps = load_attribution_maps(
+    attr_batch = load_attribution_batch(
         args.attr,
         args.ohe,
         indices=indices,
@@ -541,9 +540,8 @@ def _run_annotate(args: argparse.Namespace) -> None:
         warn_projected=(args.attr_mode != "projected"),
     )
     if verbose:
-        seq_len = attr_maps[0].length if attr_maps else 0
         print(
-            f"  {len(attr_maps)} sequences (len={seq_len}). "
+            f"  {attr_batch.n_sequences} sequences (len={attr_batch.seq_len}). "
             f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
             flush=True,
         )
@@ -595,7 +593,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             f"{calib_lengths.min()}/{np.median(calib_lengths):.1f}/{calib_lengths.max()}",
             flush=True,
         )
-    bg_windows = _sample_bg_windows(attr_maps)
+    bg_windows = _sample_bg_windows(attr_batch)
     sigma2_bg_raw = fit_sigma2_bg(bg_windows)
 
     sigma2_bg_floored, sigma2_floored = apply_sigma2_floor(
@@ -677,7 +675,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
         prior_fit_mode = "log_normal" if args.emission_model == "student_t" else "normal"
         alpha_mu, alpha_sigma = fit_alpha_priors(calib_motifs, calib_windows, mode=prior_fit_mode)
         sigma2_dof3 = sigma2_raw * (4.0 / 3.0)
-        bg_proj_windows = sample_projected_bg_windows(attr_maps)
+        bg_proj_windows = sample_projected_bg_windows(attr_batch)
 
         if args.emission_model == "student_t":
             sigma2_bg = fit_student_t_scale(bg_windows, sigma2_dof3, dof=3.0, floor_frac=0.05)
@@ -736,7 +734,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
     bg_freqs = (
         np.full(4, 0.25, dtype=np.float64)
         if args.uniform_bg_freqs
-        else estimate_bg_freqs(attr_maps)
+        else estimate_bg_freqs(attr_batch)
     )
 
     trans_motif = make_trans_motif(
@@ -759,27 +757,6 @@ def _run_annotate(args: argparse.Namespace) -> None:
             flush=True,
         )
 
-    decode_config = _DecodeConfig(
-        sigma2=sigma2,
-        sigma2_bg=sigma2_bg,
-        bg_freqs=bg_freqs,
-        filter_negative_alpha=not args.keep_negative_alpha,
-        min_alpha=args.min_alpha,
-        seq_weight=args.seq_weight,
-        pwm_pseudocount=args.pwm_pseudocount,
-        emission_model=args.emission_model,
-        attr_mode=args.attr_mode,
-        background_model=args.background_model,
-        alpha_mu=alpha_mu,
-        alpha_sigma=alpha_sigma,
-        student_t_df=args.student_t_df,
-        hybrid_proj_weight=args.hybrid_proj_weight,
-        sigma2_bg_proj=sigma2_bg_proj,
-        sigma2_bg_quiet=sigma2_bg_quiet,
-        sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
-        expected_quiet_len=args.expected_quiet_len,
-        expected_active_len=args.expected_active_len,
-    )
     decoder = ViterbiDecoder(
         decode_motifs,
         trans_motif,
@@ -789,45 +766,40 @@ def _run_annotate(args: argparse.Namespace) -> None:
         expected_quiet_len=args.expected_quiet_len,
         expected_active_len=args.expected_active_len,
     )
-    seq_tasks = [
-        (str(indices[i]) if indices is not None else str(i), am)
-        for i, am in enumerate(attr_maps)
-    ]
 
     t_decode = time.perf_counter()
-    pool = (
-        ProcessPoolExecutor(
-            max_workers=args.workers,
-            initializer=_init_annotate_worker,
-            initargs=(decode_motifs, trans_motif, decode_config),
+    with tqdm(
+        total=attr_batch.n_sequences, desc="Annotating", unit="seq", disable=not verbose
+    ) as pbar:
+        results = decoder.annotate_batch(
+            attr_batch,
+            sigma2=sigma2,
+            sigma2_bg=sigma2_bg,
+            bg_freqs=bg_freqs,
+            filter_negative_alpha=not args.keep_negative_alpha,
+            min_alpha=args.min_alpha,
+            seq_weight=args.seq_weight,
+            pwm_pseudocount=args.pwm_pseudocount,
+            emission_model=args.emission_model,
+            attr_mode=args.attr_mode,
+            alpha_mu=alpha_mu,
+            alpha_sigma=alpha_sigma,
+            student_t_df=args.student_t_df,
+            hybrid_proj_weight=args.hybrid_proj_weight,
+            sigma2_bg_proj=sigma2_bg_proj,
+            sigma2_bg_quiet=sigma2_bg_quiet,
+            sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
+            n_workers=args.workers,
+            chunk_size=args.chunk_size,
+            progress_cb=pbar.update,
         )
-        if args.workers > 1
-        else None
-    )
-    try:
-        if pool:
-            task_chunks = _chunks(seq_tasks, args.chunk_size)
-            chunk_iter = pool.map(_annotate_chunk, task_chunks, chunksize=1)
-        else:
-            chunk_iter = (
-                [(seq_id, _decode_one_with_config(decoder, am, decode_config))]
-                for seq_id, am in seq_tasks
-            )
-        results = []
-        with tqdm(total=len(attr_maps), desc="Annotating", unit="seq", disable=not verbose) as pbar:
-            for chunk_results in chunk_iter:
-                results.extend(chunk_results)
-                pbar.update(len(chunk_results))
-    finally:
-        if pool is not None:
-            pool.shutdown()
 
     if verbose:
         total_anns = sum(len(a) for _, a in results)
         dt_decode = time.perf_counter() - t_decode
-        rate = len(attr_maps) / dt_decode if dt_decode > 0 else 0.0
+        rate = attr_batch.n_sequences / dt_decode if dt_decode > 0 else 0.0
         print(
-            f"  {total_anns} annotations across {len(attr_maps)} sequences "
+            f"  {total_anns} annotations across {attr_batch.n_sequences} sequences "
             f"({rate:.1f} seq/s). "
             f"[{dt_decode:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
             flush=True,

@@ -120,10 +120,14 @@ class TestAbbrev:
 
 class TestPlotBuilders:
     def test_logo_b64_returns_nonempty(self):
+        import base64
+
         rng = np.random.default_rng(0)
         cwm = rng.standard_normal((4, 8))
         result = _logo_b64(cwm)
         assert isinstance(result, str) and len(result) > 100
+        svg = base64.b64decode(result).decode("utf-8")
+        assert svg.startswith("<svg ") and "<use " in svg
 
     def test_alpha_hist_b64_with_data(self):
         alphas = np.array([1.0, 2.0, 3.0, 1.5, 2.5])

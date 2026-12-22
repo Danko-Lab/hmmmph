@@ -17,11 +17,14 @@ from __future__ import annotations
 import base64
 import csv
 import io
+import multiprocessing
 import resource
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date as _date
+from functools import lru_cache
 from pathlib import Path
 
 import matplotlib
@@ -32,6 +35,7 @@ import numpy as np
 from jinja2 import Template
 from matplotlib.font_manager import FontProperties
 from matplotlib.patches import Patch
+from matplotlib.path import Path as MplPath
 from matplotlib.patheffects import AbstractPathEffect
 from matplotlib.textpath import TextPath
 from matplotlib.transforms import Affine2D
@@ -39,7 +43,7 @@ from matplotlib.transforms import Affine2D
 from hmmmph.eval import EvalReport, evaluate_annotations
 from hmmmph.io import (
     load_annotations,
-    load_attribution_maps,
+    load_attribution_batch,
     load_contrib_scores,
     load_motifs,
     load_region_intervals,
@@ -220,13 +224,141 @@ def _compute_empirical_hit_cwms(
 # ── Individual plot builders ──────────────────────────────────────────────────
 
 
+def _mpl_path_to_svg_d(path: MplPath) -> str:
+    """Convert a unit-normalized Matplotlib Path (y-up) to an SVG path ``d`` string (y-down)."""
+    parts: list[str] = []
+    for verts, code in path.iter_segments(simplify=False):
+        if code == MplPath.MOVETO:
+            parts.append(f"M{verts[0]:.3f} {1.0 - verts[1]:.3f}")
+        elif code == MplPath.LINETO:
+            parts.append(f"L{verts[0]:.3f} {1.0 - verts[1]:.3f}")
+        elif code == MplPath.CURVE3:
+            parts.append(
+                f"Q{verts[0]:.3f} {1.0 - verts[1]:.3f} {verts[2]:.3f} {1.0 - verts[3]:.3f}"
+            )
+        elif code == MplPath.CURVE4:
+            parts.append(
+                f"C{verts[0]:.3f} {1.0 - verts[1]:.3f} "
+                f"{verts[2]:.3f} {1.0 - verts[3]:.3f} "
+                f"{verts[4]:.3f} {1.0 - verts[5]:.3f}"
+            )
+        elif code == MplPath.CLOSEPOLY:
+            parts.append("Z")
+    return "".join(parts)
+
+
+@lru_cache(maxsize=1)
+def _svg_glyph_paths() -> dict[str, str]:
+    """Build and cache normalized SVG path strings for A, C, G, T once per process."""
+    return {
+        glyph: _mpl_path_to_svg_d(_LogoGlyph(glyph, font_props=_FONT).path)
+        for glyph in _ALPHABET
+    }
+
+
 def _logo_b64(cwm: np.ndarray, height_inches: float = 1.5, *, trim: bool = True) -> str:
+    """Render a (4, L) CWM sequence logo as a crisp, compact base64-encoded SVG."""
     cwm_show = _trim_cwm(cwm) if trim else cwm
-    L = max(1, cwm_show.shape[1])
-    fig, ax = plt.subplots(figsize=(max(L * 0.35, 2.0), height_inches))
-    _render_logo(ax, cwm_show)
-    fig.tight_layout(pad=0.2)
-    return _fig_to_b64(fig)
+    L = max(1, int(cwm_show.shape[1]))
+
+    col_step = 20.0
+    col_w = 19.0
+    pad_x = 4.0
+    pad_y = 4.0
+    svg_h = max(40.0, float(height_inches) * 44.0)
+    inner_h = svg_h - 2.0 * pad_y
+    svg_w = max(L * col_step + 2.0 * pad_x, 80.0)
+    x_offset = (svg_w - L * col_step) * 0.5
+
+    pos = np.clip(cwm_show, 0.0, None)
+    neg = np.clip(cwm_show, None, 0.0)
+    pos_ord = np.argsort(pos, axis=0)
+    neg_ord = np.argsort(neg, axis=0)[::-1, :]
+    pos_cum = np.take_along_axis(
+        np.cumsum(np.take_along_axis(pos, pos_ord, axis=0), axis=0),
+        np.argsort(pos_ord, axis=0),
+        axis=0,
+    )
+    neg_cum = np.take_along_axis(
+        np.cumsum(np.take_along_axis(neg, neg_ord, axis=0), axis=0),
+        np.argsort(neg_ord, axis=0),
+        axis=0,
+    )
+    bottoms = pos_cum + neg_cum - cwm_show
+
+    y_max = max(0.0, float(pos_cum.max()) if pos_cum.size else 0.0)
+    y_min = min(0.0, float(neg_cum.min()) if neg_cum.size else 0.0)
+    span = y_max - y_min
+
+    glyphs = _svg_glyph_paths()
+    defs = "".join(f'<path id="g{g}" d="{glyphs[g]}"/>' for g in _ALPHABET)
+    elems: list[str] = []
+
+    if span > 0.0:
+        scale_y = inner_h / span
+        zero_y = pad_y + y_max * scale_y
+        elems.append(
+            f'<line x1="0" y1="{zero_y:.2f}" x2="{svg_w:.2f}" y2="{zero_y:.2f}" '
+            'stroke="#111" stroke-width="0.7"/>'
+        )
+        min_h = 1e-4 * span
+        for b_idx, glyph in enumerate(_ALPHABET):
+            color = _COLORS[glyph]
+            h_row = cwm_show[b_idx]
+            bot_row = bottoms[b_idx]
+            for j in range(L):
+                h = float(h_row[j])
+                if abs(h) <= min_h:
+                    continue
+                x = x_offset + j * col_step + 0.5
+                bot = float(bot_row[j])
+                if h > 0.0:
+                    y_top = pad_y + (y_max - (bot + h)) * scale_y
+                    h_px = h * scale_y
+                    elems.append(
+                        f'<use href="#g{glyph}" fill="{color}" '
+                        f'transform="translate({x:.2f},{y_top:.2f}) '
+                        f'scale({col_w:.2f},{h_px:.2f})"/>'
+                    )
+                else:
+                    y_bot = pad_y + (y_max - (bot + h)) * scale_y
+                    h_px = (-h) * scale_y
+                    elems.append(
+                        f'<use href="#g{glyph}" fill="{color}" '
+                        f'transform="translate({x:.2f},{y_bot:.2f}) '
+                        f'scale({col_w:.2f},{-h_px:.2f})"/>'
+                    )
+    else:
+        zero_y = svg_h * 0.5
+        elems.append(
+            f'<line x1="0" y1="{zero_y:.2f}" x2="{svg_w:.2f}" y2="{zero_y:.2f}" '
+            'stroke="#111" stroke-width="0.7"/>'
+        )
+
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'width="{svg_w:.0f}" height="{svg_h:.0f}" '
+        f'viewBox="0 0 {svg_w:.1f} {svg_h:.1f}">'
+        f"<defs>{defs}</defs>"
+        f"{''.join(elems)}</svg>"
+    )
+    return base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
+def _render_motif_plots_worker(
+    task: tuple[str, np.ndarray, list[int], MotifMetaplot | None, str],
+) -> tuple[str, str, str, str, str]:
+    """Render per-motif Matplotlib PNGs (metaplot thumb/full, alpha & hits/seq hists)."""
+    name, alphas, hps_counts, mp, signal_label = task
+    mp_thumb = (
+        _metaplot_b64(mp, signal_label=signal_label, thumbnail=True) if mp is not None else ""
+    )
+    mp_full = (
+        _metaplot_b64(mp, signal_label=signal_label, thumbnail=False) if mp is not None else ""
+    )
+    alpha_h = _alpha_hist_b64(alphas)
+    hps_h = _hits_per_seq_hist_b64(hps_counts)
+    return name, mp_thumb, mp_full, alpha_h, hps_h
 
 
 def _alpha_hist_b64(alphas: np.ndarray) -> str:
@@ -829,13 +961,19 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
 {% for row in summary_rows %}
 <tr>
   <td><a href="#motif-{{ row.name }}"><code>{{ row.name }}</code></a></td>
-  <td><img class="thumb" src="data:image/png;base64,{{ row.logo_b64 }}" alt="{{ row.name }}"></td>
+  <td>
+    <img
+      class="thumb"
+      src="data:image/svg+xml;base64,{{ row.logo_b64 }}"
+      alt="{{ row.name }}"
+    >
+  </td>
   {% if has_eval %}
   <td>
     {% if row.hit_logo_b64 %}
     <img
       class="thumb"
-      src="data:image/png;base64,{{ row.hit_logo_b64 }}"
+      src="data:image/svg+xml;base64,{{ row.hit_logo_b64 }}"
       alt="{{ row.name }} hit CWM"
     >
     {% else %}—{% endif %}
@@ -915,7 +1053,7 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
       <h3>TF-MoDISco CWM (FC)</h3>
       <img
         class="logo"
-        src="data:image/png;base64,{{ motif.logo_b64 }}"
+        src="data:image/svg+xml;base64,{{ motif.logo_b64 }}"
         alt="{{ motif.name }} modisco FC"
       >
     </div>
@@ -923,7 +1061,7 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
       <h3>TF-MoDISco CWM (RC)</h3>
       <img
         class="logo"
-        src="data:image/png;base64,{{ motif.logo_rc_b64 }}"
+        src="data:image/svg+xml;base64,{{ motif.logo_rc_b64 }}"
         alt="{{ motif.name }} modisco RC"
       >
     </div>
@@ -932,7 +1070,7 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
       <h3>Empirical Hit CWM (FC)</h3>
       <img
         class="logo"
-        src="data:image/png;base64,{{ motif.hit_logo_b64 }}"
+        src="data:image/svg+xml;base64,{{ motif.hit_logo_b64 }}"
         alt="{{ motif.name }} hit FC"
       >
     </div>
@@ -940,7 +1078,7 @@ code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9
       <h3>Empirical Hit CWM (RC)</h3>
       <img
         class="logo"
-        src="data:image/png;base64,{{ motif.hit_logo_rc_b64 }}"
+        src="data:image/svg+xml;base64,{{ motif.hit_logo_rc_b64 }}"
         alt="{{ motif.name }} hit RC"
       >
     </div>
@@ -1131,7 +1269,7 @@ def write_report(
         if crop_width is not None:
             full_len = peek_npz_seq_len(attr_path)
             inferred_crop_offset = (full_len - crop_width) // 2
-        attr_maps = load_attribution_maps(
+        attr_batch = load_attribution_batch(
             attr_path,
             ohe_path,
             indices=indices,
@@ -1141,16 +1279,13 @@ def write_report(
         )
         if verbose:
             print(
-                f"  [report] loaded {len(attr_maps)} attr maps "
+                f"  [report] loaded {attr_batch.n_sequences} attr maps "
                 f"[{time.perf_counter() - t0:.2f}s, peak RSS {_peak_rss_mb():.1f} MiB]",
                 flush=True,
             )
-        eval_seq_ids = [
-            str(int(indices[i])) if indices is not None else str(i)
-            for i in range(len(attr_maps))
-        ]
+        eval_seq_ids = list(attr_batch.sequence_ids or [])
         if n_seqs_total is None:
-            n_seqs_total = len(attr_maps)
+            n_seqs_total = attr_batch.n_sequences
 
         t0 = time.perf_counter()
         if decode_cwm_trim_threshold > 0.0:
@@ -1175,15 +1310,14 @@ def write_report(
 
         eval_report = evaluate_annotations(
             hits_by_seq,
-            attr_maps,
+            attr_batch,
             trimmed_motifs,
             seqlets,
             sequence_ids=eval_seq_ids,
             refit_alpha=True,
         )
-        empirical_hit_cwms = _compute_empirical_hit_cwms(
-            hits_by_seq, attr_maps, trimmed_motifs, eval_seq_ids
-        )
+        empirical_hit_cwms = eval_report.cwm_similarity.empirical_hit_cwms_proj or {}
+        del attr_batch
         if verbose:
             print(
                 f"  [report] evaluated QC & empirical Hit CWMs ({len(seqlets)} seqlets) "
@@ -1271,6 +1405,38 @@ def write_report(
     total_seqlets = sum(seqlet_counts.values())
     overall_hits_per_seqlet = total_annotations / total_seqlets if total_seqlets else 0.0
 
+    # ── pre-render per-motif Matplotlib plots (parallelized across n_jobs) ───
+    plot_tasks = [
+        (
+            m.name,
+            np.array(alphas_by_motif.get(m.name, []), dtype=np.float64),
+            list(hits_per_seq_by_motif.get(m.name, {}).values()),
+            metaplots.get(m.name),
+            resolved_signal_label,
+        )
+        for m in motifs_raw
+    ]
+    rendered_plots: dict[str, tuple[str, str, str, str]] = {}
+    if n_jobs > 1 and len(plot_tasks) >= 8:
+        try:
+            ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(
+                max_workers=min(n_jobs, len(plot_tasks)), mp_context=ctx
+            ) as pool:
+                chunk_sz = max(1, len(plot_tasks) // (n_jobs * 2))
+                for name, mp_thumb, mp_full, alpha_h, hps_h in pool.map(
+                    _render_motif_plots_worker, plot_tasks, chunksize=chunk_sz
+                ):
+                    rendered_plots[name] = (mp_thumb, mp_full, alpha_h, hps_h)
+        except (NotImplementedError, PermissionError):
+            for task in plot_tasks:
+                name, mp_thumb, mp_full, alpha_h, hps_h = _render_motif_plots_worker(task)
+                rendered_plots[name] = (mp_thumb, mp_full, alpha_h, hps_h)
+    else:
+        for task in plot_tasks:
+            name, mp_thumb, mp_full, alpha_h, hps_h = _render_motif_plots_worker(task)
+            rendered_plots[name] = (mp_thumb, mp_full, alpha_h, hps_h)
+
     # ── summary table rows ────────────────────────────────────────────────────
     per_motif_eval_map = (
         {pm.motif_name: pm for pm in eval_report.per_motif} if eval_report is not None else {}
@@ -1322,16 +1488,7 @@ def write_report(
         cwm_h = pm.cwm_cos_hyp if pm is not None else None
 
         mp = metaplots.get(m.name)
-        mp_thumb_b64 = (
-            _metaplot_b64(mp, signal_label=resolved_signal_label, thumbnail=True)
-            if mp is not None
-            else ""
-        )
-        mp_full_b64 = (
-            _metaplot_b64(mp, signal_label=resolved_signal_label, thumbnail=False)
-            if mp is not None
-            else ""
-        )
+        mp_thumb_b64, mp_full_b64, _, _ = rendered_plots[m.name]
 
         default_len = (
             trimmed_by_name[m.name].length if m.name in trimmed_by_name else m.length
@@ -1420,8 +1577,7 @@ def write_report(
     motif_details = []
     for row in summary_rows:
         mname = row["name"]
-        alphas = np.array(alphas_by_motif.get(mname, []))
-        hps_counts = list(hits_per_seq_by_motif.get(mname, {}).values())
+        _, _, alpha_h_b64, hps_h_b64 = rendered_plots[mname]
         motif_details.append(
             dict(
                 name=mname,
@@ -1439,8 +1595,8 @@ def write_report(
                 seqlet_recall_str=row["seqlet_recall_str"],
                 strand_recall_str=row["strand_recall_str"],
                 cwm_cos_proj_str=row["cwm_cos_proj_str"],
-                alpha_hist_b64=_alpha_hist_b64(alphas),
-                hits_per_seq_hist_b64=_hits_per_seq_hist_b64(hps_counts),
+                alpha_hist_b64=alpha_h_b64,
+                hits_per_seq_hist_b64=hps_h_b64,
             )
         )
 
