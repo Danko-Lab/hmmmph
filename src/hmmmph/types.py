@@ -207,3 +207,34 @@ class Annotation:
             raise ValueError(f"end ({self.end}) must be greater than start ({self.start})")
         if self.strand not in ("+", "-"):
             raise ValueError(f"strand must be '+' or '-', got {self.strand!r}")
+
+
+@dataclass(frozen=True)
+class SeqletInterval:
+    """A single TFModisco seqlet coordinate interval in sequence coordinates.
+
+    Attributes
+    ----------
+    sequence_id:
+        Stringified example index (matching ``hmmmph annotate`` output).
+    motif_name:
+        Canonical motif name (e.g. ``"pos_pattern_0"``).
+    start:
+        0-based start coordinate (inclusive) in the attribution map.
+    end:
+        0-based end coordinate (exclusive) in the attribution map.
+    strand:
+        ``"+"`` if ``is_revcomp`` is False, ``"-"`` if True.
+    """
+
+    sequence_id: str
+    motif_name: str
+    start: int
+    end: int
+    strand: str = "+"
+
+    def __post_init__(self) -> None:
+        if self.end <= self.start:
+            raise ValueError(f"end ({self.end}) must be greater than start ({self.start})")
+        if self.strand not in ("+", "-"):
+            raise ValueError(f"strand must be '+' or '-', got {self.strand!r}")
