@@ -39,7 +39,7 @@ See `docs/architecture.md` for the current subpackage & performance architecture
 **Semi-Markov HMM** over joint (base, attribution) observations:
 
 - **States:** two-state background (`bg_quiet` + sticky `bg_active`, or `single`) + forward & reverse-complement motif states; each motif state emits exactly $L_m$ consecutive positions
-- **Observations:** at each position — DNA base $b_i$ (Dirichlet-smoothed PWM, default `--seq-weight 0.25`) and attributions in `hybrid` (default: projected `contrib_scores` + 4-channel `hypothetical_contribs`), `projected`, or `hypothetical` mode
+- **Observations:** at each position — DNA base $b_i$ (Dirichlet-smoothed PWM, default `--seq-weight 0.25`) and attributions in `projected` (default: OHE-masked `contrib_scores`, compatible with `.npz` or `--attr-bw` + `--fasta`), `hybrid` (projected + 4-channel `hypothetical_contribs`), or `hypothetical` mode
 - **Emission:** default `gaussian_bayes` (shared variance with exact marginalized truncated-normal prior on $\alpha > 0$); also supports `student_t` (heavy-tailed with Log-Normal prior) and legacy `gaussian`
 - **Inference:** exact length-grouped semi-Markov Viterbi (`nogil` Numba + bucketed OpenBLAS `float32` `SGEMM` + branch-and-bound lazy PWM scoring over 2-bit byte-packed DNA)
 
@@ -51,7 +51,7 @@ See `docs/architecture.md` for the current subpackage & performance architecture
 - `src/hmmmph/emission/` — emission score precomputation (`params.py`: `EmissionParams`, PWM smoothing, SGEMM bucket packing; `gaussian.py`: legacy plug-in MLE; `models.py`: `gaussian_bayes` & `student_t` Numba kernels; `scoring.py`: `score_matrix` / `score_matrix_arrays`)
 - `src/hmmmph/viterbi/` — semi-Markov Viterbi decoder (`params.py`: `ViterbiDecoderParams`, two-state transitions, chunked worker runner; `dp.py`: unified single/two-state & length-grouped Numba DP/traceback kernels; `fused_gb.py`: zero-GIL minibatch SGEMM + lazy PWM `gaussian_bayes` decoder; `decoder.py`: `ViterbiDecoder`, `viterbi`, `annotate`)
 - `src/hmmmph/params.py` — `HMMParams`, `fit_sigma2`, `fit_sigma2_bg`, `fit_student_t_scale`, `fit_active_bg_scale`, `fit_alpha_priors`, `fit_seqlet_coherence`, `apply_sigma2_floor`, `make_trans_motif`
-- `src/hmmmph/io/` — `modisco.py` (TF-MoDISco HDF5 motifs, CWMs, seqlets), `npz.py` (streaming 2-bit `.npz` `load_attribution_batch` / `load_attribution_maps`), `annotations.py` (TSV, `regions.npz`/BED, Fi-NeMo hit loaders)
+- `src/hmmmph/io/` — `modisco.py` (TF-MoDISco HDF5 motifs, CWMs, seqlets), `npz.py` (streaming 2-bit `.npz` `load_attribution_batch` / `load_attribution_maps`), `bigwig.py` (indexed FASTA + `figwig` contribution BigWig `load_attribution_batch_from_bigwig`), `annotations.py` (TSV, `regions.npz`/BED, genomic export/dedup, Fi-NeMo hit loaders)
 - `src/hmmmph/eval/` — QC evaluation (`types.py`: summary dataclasses; `metrics.py`: seqlet recall, fragmentation, null FPR generators; `reconstruction.py`: compiled single-pass Numba $R^2$ & Hit–Seqlet CWM similarity; `suite.py`: `evaluate_annotations`)
 - `src/hmmmph/metaplot.py` — stranded & unstranded hit-centered signal metaplots via `figwig` BigWig I/O or `.npz` tracks
 - `src/hmmmph/report/` — Fi-NeMo-style HTML report (`svg.py`: vector SVG logos, histograms, metaplots; `plots.py`: global QC scatters & co-occurrence heatmap; `builder.py`: `write_report` & companion TSVs; `template.html`: Jinja2 HTML/CSS template)

@@ -19,6 +19,7 @@ from hmmmph.eval import EvalReport, evaluate_annotations
 from hmmmph.io import (
     load_annotations,
     load_attribution_batch,
+    load_attribution_batch_from_bigwig,
     load_contrib_scores,
     load_motifs,
     load_region_intervals,
@@ -26,6 +27,7 @@ from hmmmph.io import (
     load_seqlet_counts,
     load_seqlet_intervals,
     peek_npz_seq_len,
+    resolve_bigwig_region_layout,
     trim_motifs_by_contrib_scores,
 )
 from hmmmph.metaplot import (
@@ -336,6 +338,8 @@ def write_report(
     *,
     attr_path: str | Path | None = None,
     ohe_path: str | Path | None = None,
+    attr_bw: str | Path | None = None,
+    fasta_path: str | Path | None = None,
     indices: np.ndarray | None = None,
     max_sequences: int | None = None,
     crop_width: int | None = None,
@@ -378,29 +382,59 @@ def write_report(
     contrib_scores = load_contrib_scores(motifs_path, pattern_groups=pattern_groups)
     _log_report(verbose, f"loaded {len(motifs_raw)} motifs from {motifs_path}", t0)
 
-    if (attr_path is None) != (ohe_path is None):
+    has_npz_attr = attr_path is not None or ohe_path is not None
+    has_bw_attr = attr_bw is not None or fasta_path is not None
+    if has_npz_attr and has_bw_attr:
+        raise ValueError("Provide either --attr/--ohe or --attr-bw/--fasta, not both")
+    if has_npz_attr and (attr_path is None or ohe_path is None):
         raise ValueError("Provide both --attr and --ohe together for attribution QC")
+    if has_bw_attr and (attr_bw is None or fasta_path is None):
+        raise ValueError("Provide both --attr-bw and --fasta together for BigWig attribution QC")
 
     eval_report: EvalReport | None = None
     empirical_hit_cwms: dict[str, np.ndarray] = {}
     eval_seq_ids: list[str] | None = None
     inferred_crop_offset = 0
+    cached_reg_intervals: dict[str, tuple[str, int]] | None = None
     trimmed_motifs = motifs_raw
     trim_spans: dict[str, tuple[int, int]] | None = None
 
-    if attr_path is not None and ohe_path is not None:
+    if has_npz_attr or has_bw_attr:
         t0 = time.perf_counter()
-        if crop_width is not None:
-            full_len = peek_npz_seq_len(attr_path)
-            inferred_crop_offset = (full_len - crop_width) // 2
-        attr_batch = load_attribution_batch(
-            attr_path,
-            ohe_path,
-            indices=indices,
-            max_examples=max_sequences,
-            crop_width=crop_width,
-            warn_projected=False,
-        )
+        if has_bw_attr:
+            assert attr_bw is not None and fasta_path is not None
+            cached_reg_intervals, bw_window_len, inferred_crop_offset = (
+                resolve_bigwig_region_layout(
+                    regions_npz=regions_npz,
+                    regions_bed=regions_bed,
+                    region_width=region_width,
+                    crop_width=crop_width,
+                    crop_offset=crop_offset,
+                )
+            )
+            attr_batch = load_attribution_batch_from_bigwig(
+                attr_bw,
+                fasta_path,
+                cached_reg_intervals,
+                window_len=bw_window_len,
+                crop_offset=inferred_crop_offset,
+                indices=indices,
+                max_examples=max_sequences,
+                n_jobs=n_jobs,
+            )
+        else:
+            assert attr_path is not None and ohe_path is not None
+            if crop_width is not None:
+                full_len = peek_npz_seq_len(attr_path)
+                inferred_crop_offset = (full_len - crop_width) // 2
+            attr_batch = load_attribution_batch(
+                attr_path,
+                ohe_path,
+                indices=indices,
+                max_examples=max_sequences,
+                crop_width=crop_width,
+                warn_projected=False,
+            )
         _log_report(verbose, f"loaded {attr_batch.n_sequences} attr maps", t0)
         eval_seq_ids = list(attr_batch.sequence_ids or [])
         if n_seqs_total is None:
@@ -472,7 +506,9 @@ def write_report(
             max_hits_per_motif=metaplot_max_hits,
         )
     elif has_bw:
-        if regions_npz is not None:
+        if cached_reg_intervals is not None:
+            reg_intervals = cached_reg_intervals
+        elif regions_npz is not None:
             reg_intervals = load_region_intervals(regions_npz)
         elif regions_bed is not None:
             reg_intervals = load_region_intervals_bed(regions_bed, region_width=region_width)

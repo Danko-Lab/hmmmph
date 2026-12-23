@@ -11,24 +11,37 @@
 
 ### Recommended Presets
 
-1. **Balanced general-purpose default** (`gaussian_bayes` + `hybrid` + `two_state`): best overall balance across count and profile heads and projected + hypothetical reconstruction.
+1. **Default pick** (`gaussian_bayes` + `projected` + `two_state`): best precision, sharpest assay signal metaplots, highest CWM cosine similarity, **4–6× lower shuffled-null FPR (<1 hit/kb)**, and works with both `.npz` arrays and contribution BigWigs (`--attr-bw` + `--fasta`).
    ```bash
+   # From .npz attributions + OHE
    hmmmph annotate \
      --motifs motifs.h5 \
      --attr attr.npz \
      --ohe ohe.npz \
-     --output hits_hybrid.tsv \
+     --crop-width 1000 \
+     --output hits.tsv \
+     --workers 8 --chunk-size 250 --verbose
+
+   # Directly from contribution score BigWig + FASTA + peak BED
+   hmmmph annotate \
+     --motifs motifs.h5 \
+     --attr-bw contrib.bigWig \
+     --fasta hg38.fa \
+     --regions-bed peaks.narrowPeak.gz --region-width 2114 --crop-width 1000 \
+     --output hits.tsv \
+     --output-genomic hits_unique.tsv.gz --output-bed hits_unique.bed.gz \
      --workers 8 --chunk-size 250 --verbose
    ```
+   > **Note on overlap-averaged contribution BigWigs:** On non-overlapping peaks, `--attr-bw` is bit-for-bit identical to `.npz` in `projected` mode and loads ~3.6× faster. On assays with heavily overlapping peak windows whose BigWig was built by averaging full 2,114 bp windows base-by-base, peak interiors can be diluted by neighboring outer flanks; prefer `.npz` inputs if maximum recall on dense overlapping peaks is critical.
 
-2. **High-precision / low-FPR pick** (`gaussian_bayes` + `projected` + `two_state`): add `--attr-mode projected`. Achieves nearly identical seqlet recall, the highest profile projected $R^2$ and CWM cosine similarity, **4–6× lower shuffled-null FPR (<1 hit/kb)**, and ~30% faster decoding. Also works directly when `--attr` contains OHE-masked projected scores.
+2. **Hybrid projected + hypothetical mode** (`gaussian_bayes` + `hybrid` + `two_state`): add `--attr-mode hybrid` with dense 4-channel hypothetical `.npz` inputs to also maximize hypothetical $R^2$.
    ```bash
    hmmmph annotate \
      --motifs motifs.h5 \
      --attr attr.npz \
      --ohe ohe.npz \
-     --attr-mode projected \
-     --output hits_projected.tsv \
+     --attr-mode hybrid \
+     --output hits_hybrid.tsv \
      --workers 8 --chunk-size 250 --verbose
    ```
 
@@ -36,12 +49,16 @@
 
 ### Required Arguments
 
+Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr-bw` + `--fasta` + `--regions-bed`/`--regions-npz`:
+
 | Flag | Description |
 | --- | --- |
 | `--motifs MOTIFS_H5` | TF-MoDISco HDF5 file (`pos_patterns`, `neg_patterns`). |
-| `--attr ATTR_NPZ` | Attribution maps `.npz`, shape `(n, 4, N)` (dense hypothetical contributions for `hybrid`/`hypothetical`, or projected scores for `projected`). |
-| `--ohe OHE_NPZ` | One-hot encoded sequences `.npz`, shape `(n, 4, N)` (`A, C, G, T`). |
-| `--output OUT_TSV` | Output annotation TSV path. |
+| `--attr ATTR_NPZ` | Attribution maps `.npz`, shape `(n, 4, N)` (pair with `--ohe`; dense hypothetical for `hybrid`/`hypothetical`, or projected for `projected`). |
+| `--ohe OHE_NPZ` | One-hot encoded sequences `.npz`, shape `(n, 4, N)` (`A, C, G, T`; pair with `--attr`). |
+| `--attr-bw ATTR_BW` | Scalar contribution score BigWig (pair with `--fasta` and `--regions-bed` or `--regions-npz`; requires `--attr-mode projected`). |
+| `--fasta GENOME_FA` | Reference genome FASTA (pair with `--attr-bw`; uses `<fasta>.fai` index if present, or scans once in memory). |
+| `--output OUT_TSV` | Output annotation TSV path (plain or `.tsv.gz`). |
 
 ### Dataset Slicing & Performance
 
@@ -60,7 +77,7 @@
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--emission-model` | `gaussian_bayes` | `gaussian_bayes` (shared-variance marginalized truncated-normal $\alpha > 0$), `student_t` (heavy-tailed Log-Normal $\alpha > 0$), or `gaussian` (legacy plug-in MLE). |
-| `--attr-mode` | `hybrid` | `hybrid` (projected `contrib_scores` + 4-channel `hypothetical_contribs`), `projected`, or `hypothetical`. |
+| `--attr-mode` | `projected` | `projected` (default: OHE-masked `contrib_scores`, compatible with `--attr-bw`), `hybrid` (projected + 4-channel `hypothetical_contribs`), or `hypothetical`. |
 | `--hybrid-proj-weight W` | `0.5` | Weight on the projected channel in `--attr-mode hybrid`. |
 | `--background-model` | `two_state` | `two_state` (`bg_quiet` + sticky `bg_active`) or `single`. |
 | `--active-bg-quantile Q` | `80.0` | Upper quantile of background window variance calibrating `bg_active`; raise to call fewer, stronger hits. |
@@ -160,6 +177,7 @@ hmmmph report \
 | `--motifs MOTIFS_H5` | *(required)* | TF-MoDISco HDF5 file used during annotation. |
 | `--output REPORT_HTML` | *(required)* | Output self-contained HTML report path. |
 | `--attr ATTR_NPZ`, `--ohe OHE_NPZ` | `None` | Enable full attribution & seqlet QC (recall, $R^2$, empirical Hit CWMs, CWM similarity). |
+| `--attr-bw ATTR_BW`, `--fasta GENOME_FA` | `None` | Alternative projected-attribution QC directly from a contribution BigWig + FASTA (requires `--regions-bed` or `--regions-npz`). |
 | `--n-seqs N` | inferred | Total evaluated sequences (including sequences with 0 hits) when `--attr`/`--ohe` are omitted. |
 | `--tsv-dir DIR` | `None` | Write companion `motif_report.tsv` and `motif_occurrences.tsv` tables. |
 | `--signal SIGNAL_BW` | `None` | Unstranded BigWig (ATAC-seq, DNase-seq) for metaplots. |

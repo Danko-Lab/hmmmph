@@ -349,7 +349,7 @@ class TestParser:
         )
         assert args.revcomp is True
         assert args.emission_model == "gaussian_bayes"
-        assert args.attr_mode == "hybrid"
+        assert args.attr_mode == "projected"
         assert args.background_model == "two_state"
         assert args.prior_mode == "seqlet"
         assert args.active_bg_quantile == 80.0
@@ -1235,3 +1235,202 @@ class TestRunAnnotate:
         )
         with pytest.raises(ValueError, match="--regions-npz or --regions-bed"):
             _run_annotate(args)
+
+    def test_annotate_from_contrib_bigwig_matches_npz_projected(self, tmp_path):
+        from figwig import write_bigwig
+
+        rng = np.random.default_rng(11)
+        L = 6
+        pwm = np.full((4, L), 0.01)
+        for j, b in enumerate([0, 2, 1, 3, 0, 2]):
+            pwm[b, j] = 0.97
+        cwm = pwm * 2.5
+        motif = Motif(name="pos_pattern_0", pwm=pwm, mean_hyp_contrib=cwm, contrib_scores=cwm)
+        h5_path = tmp_path / "motifs.h5"
+        with h5py.File(h5_path, "w") as f:
+            pg = f.create_group("pos_patterns/pattern_0")
+            pg.create_dataset("sequence", data=motif.pwm.T)
+            pg.create_dataset("hypothetical_contribs", data=cwm.T)
+            pg.create_dataset("contrib_scores", data=cwm.T)
+            wins = np.stack([cwm.T + rng.normal(0, 0.05, (L, 4)) for _ in range(20)])
+            pg.create_group("seqlets").create_dataset("hypothetical_contribs", data=wins)
+
+        # Build 2 non-overlapping 80 bp regions on a 300 bp synthetic chromosome
+        N_full = 80
+        crop_w = 60
+        m0 = _make_planted_attr_map(motif, planted=30, N=N_full, true_alpha=3.0, seed=101)
+        m1 = _make_planted_attr_map(motif, planted=40, N=N_full, true_alpha=2.5, seed=102)
+
+        chrom_len = 300
+        chrom_chars = list("A" * chrom_len)
+        track = np.zeros(chrom_len, dtype=np.float32)
+        base_map = {"A": 0, "C": 1, "G": 2, "T": 3}
+        starts = [20, 160]
+        for st, amap in zip(starts, (m0, m1)):
+            for j, ch in enumerate(amap.sequence):
+                chrom_chars[st + j] = ch
+                track[st + j] = float(amap.attributions[base_map[ch], j])
+
+        fa_path = tmp_path / "genome.fa"
+        fa_path.write_text(f">chr1\n{''.join(chrom_chars)}\n")
+        bw_path = tmp_path / "contrib.bigWig"
+        write_bigwig(bw_path, {"chr1": chrom_len}, ["chr1"], [0], track[None, :], n_jobs=1)
+
+        bed_path = tmp_path / "regions.bed"
+        bed_path.write_text(f"chr1\t20\t{20 + N_full}\tpk0\nchr1\t160\t{160 + N_full}\tpk1\n")
+
+        attr_npz = tmp_path / "attr.npz"
+        ohe_npz = tmp_path / "ohe.npz"
+        _write_synthetic_npz(attr_npz, ohe_npz, [m0, m1])
+
+        out_npz = tmp_path / "hits_npz.tsv"
+        out_bw = tmp_path / "hits_bw.tsv"
+        out_gen = tmp_path / "hits_bw_genomic.tsv"
+        out_bed = tmp_path / "hits_bw.bed"
+
+        parser = _build_parser()
+        _run_annotate(
+            parser.parse_args(
+                [
+                    "annotate",
+                    "--motifs",
+                    str(h5_path),
+                    "--attr",
+                    str(attr_npz),
+                    "--ohe",
+                    str(ohe_npz),
+                    "--crop-width",
+                    str(crop_w),
+                    "--attr-mode",
+                    "projected",
+                    "--output",
+                    str(out_npz),
+                ]
+            )
+        )
+        _run_annotate(
+            parser.parse_args(
+                [
+                    "annotate",
+                    "--motifs",
+                    str(h5_path),
+                    "--attr-bw",
+                    str(bw_path),
+                    "--fasta",
+                    str(fa_path),
+                    "--regions-bed",
+                    str(bed_path),
+                    "--crop-width",
+                    str(crop_w),
+                    "--output",
+                    str(out_bw),
+                    "--output-genomic",
+                    str(out_gen),
+                    "--output-bed",
+                    str(out_bed),
+                ]
+            )
+        )
+
+        # Peak-local annotations must match identically between NPZ projected and BigWig
+        npz_lines = out_npz.read_text().splitlines()
+        bw_lines = out_bw.read_text().splitlines()
+        assert len(bw_lines) >= 3  # header + >=2 planted hits
+        assert bw_lines == npz_lines
+
+        # Genomic output uses inferred crop_offset = (80 - 60) // 2 = 10
+        gen_rows = [line.split("\t") for line in out_gen.read_text().splitlines()[1:]]
+        assert any(r[0] == "chr1" and int(r[1]) == 50 and int(r[2]) == 56 for r in gen_rows)
+        assert out_bed.exists() and len(out_bed.read_text().splitlines()) == len(gen_rows)
+
+    def test_annotate_bigwig_validation_errors(self, tmp_path):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        parser = _build_parser()
+
+        # Missing both NPZ and BigWig
+        with pytest.raises(ValueError, match="Provide attribution inputs"):
+            _run_annotate(
+                parser.parse_args(["annotate", "--motifs", str(h5), "--output", str(out)])
+            )
+
+        # Mixing NPZ and BigWig
+        with pytest.raises(ValueError, match="not both"):
+            _run_annotate(
+                parser.parse_args(
+                    [
+                        "annotate",
+                        "--motifs",
+                        str(h5),
+                        "--attr",
+                        str(attr),
+                        "--ohe",
+                        str(ohe),
+                        "--attr-bw",
+                        "x.bw",
+                        "--fasta",
+                        "g.fa",
+                        "--output",
+                        str(out),
+                    ]
+                )
+            )
+
+        # BigWig without --fasta
+        with pytest.raises(ValueError, match="--attr-bw and --fasta"):
+            _run_annotate(
+                parser.parse_args(
+                    [
+                        "annotate",
+                        "--motifs",
+                        str(h5),
+                        "--attr-bw",
+                        "x.bw",
+                        "--output",
+                        str(out),
+                    ]
+                )
+            )
+
+        # BigWig with hybrid mode
+        with pytest.raises(ValueError, match="only supports --attr-mode projected"):
+            _run_annotate(
+                parser.parse_args(
+                    [
+                        "annotate",
+                        "--motifs",
+                        str(h5),
+                        "--attr-bw",
+                        "x.bw",
+                        "--fasta",
+                        "g.fa",
+                        "--regions-bed",
+                        "r.bed",
+                        "--attr-mode",
+                        "hybrid",
+                        "--output",
+                        str(out),
+                    ]
+                )
+            )
+
+        # BigWig with legacy gaussian emission model
+        with pytest.raises(ValueError, match="gaussian_bayes or student_t"):
+            _run_annotate(
+                parser.parse_args(
+                    [
+                        "annotate",
+                        "--motifs",
+                        str(h5),
+                        "--attr-bw",
+                        "x.bw",
+                        "--fasta",
+                        "g.fa",
+                        "--regions-bed",
+                        "r.bed",
+                        "--emission-model",
+                        "gaussian",
+                        "--output",
+                        str(out),
+                    ]
+                )
+            )

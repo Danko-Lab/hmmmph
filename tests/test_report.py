@@ -6,6 +6,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import pytest
 
 from hmmmph.cli import _build_parser, _run_report
 from hmmmph.io import load_contrib_scores, load_region_intervals_bed, load_seqlet_counts
@@ -632,3 +633,92 @@ class TestMetaplotAndFinemoReport:
         occ_lines = (tsv_dir / "motif_occurrences.tsv").read_text().splitlines()
         assert len(occ_lines) == 4  # header + 3 sequences (incl. 0-hit seq 2)
         assert len(_hit_density_hist_b64([0, 1, 2, 1, 0])) > 100
+
+    def test_report_with_contrib_bigwig_and_fasta_qc(self, tmp_path):
+        from figwig import write_bigwig
+
+        L = 4
+        N = 60
+        bases = [2, 0, 3, 0]  # GATA
+        pwm = np.full((4, L), 0.01)
+        mhc = np.full((4, L), -0.5)
+        contrib = np.zeros((4, L))
+        for j, b in enumerate(bases):
+            pwm[b, j] = 0.97
+            mhc[b, j] = 1.5
+            contrib[b, j] = 1.5
+
+        h5_path = tmp_path / "motifs.h5"
+        with h5py.File(h5_path, "w") as f:
+            pg = f.create_group("pos_patterns/pattern_0")
+            pg.create_dataset("sequence", data=pwm.T)
+            pg.create_dataset("hypothetical_contribs", data=mhc.T)
+            pg.create_dataset("contrib_scores", data=contrib.T)
+            sq = pg.create_group("seqlets")
+            sq.create_dataset("hypothetical_contribs", data=np.repeat(mhc.T[None, :, :], 2, axis=0))
+            sq.create_dataset("example_idx", data=np.array([0, 1]))
+            sq.create_dataset("start", data=np.array([25, 25]))
+            sq.create_dataset("end", data=np.array([29, 29]))
+            sq.create_dataset("is_revcomp", data=np.array([False, False]))
+
+        chrom_len = 220
+        seq_chars = list("C" * chrom_len)
+        track = np.zeros(chrom_len, dtype=np.float32)
+        for st in (10, 110):
+            for j, ch in enumerate("GATA"):
+                seq_chars[st + 25 + j] = ch
+                track[st + 25 + j] = 1.5
+
+        fa_path = tmp_path / "ref.fa"
+        fa_path.write_text(f">chr1\n{''.join(seq_chars)}\n")
+        bw_path = tmp_path / "contrib.bigWig"
+        write_bigwig(bw_path, {"chr1": chrom_len}, ["chr1"], [0], track[None, :], n_jobs=1)
+        bed_path = tmp_path / "regions.bed"
+        bed_path.write_text(f"chr1\t10\t{10 + N}\nchr1\t110\t{110 + N}\n")
+
+        tsv_path = tmp_path / "anns.tsv"
+        tsv_path.write_text(
+            "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n"
+            "0\tpos_pattern_0\t+\t25\t29\t1.0\t5.0\n"
+            "1\tpos_pattern_0\t+\t25\t29\t1.0\t5.0\n"
+        )
+        out_html = tmp_path / "report_bw.html"
+        tsv_dir = tmp_path / "report_bw_tsvs"
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "report",
+                "--annotations",
+                str(tsv_path),
+                "--motifs",
+                str(h5_path),
+                "--output",
+                str(out_html),
+                "--attr-bw",
+                str(bw_path),
+                "--fasta",
+                str(fa_path),
+                "--regions-bed",
+                str(bed_path),
+                "--tsv-dir",
+                str(tsv_dir),
+            ]
+        )
+        _run_report(args)
+
+        html = out_html.read_text()
+        assert "Seqlet recall" in html
+        assert "100.0%" in html
+        assert "Projected R²" in html
+        assert (tsv_dir / "motif_report.tsv").exists()
+
+        with pytest.raises(ValueError, match="not both"):
+            write_report(
+                tsv_path,
+                h5_path,
+                tmp_path / "err.html",
+                attr_path=tmp_path / "a.npz",
+                ohe_path=tmp_path / "o.npz",
+                attr_bw=bw_path,
+                fasta_path=fa_path,
+            )

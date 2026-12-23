@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Redesigned semi-Markov HMM emission & calibration engine** ([#2](https://github.com/Danko-Lab/hmmmph/pull/2)):
   - Forward and reverse-complement motif states (`--revcomp` / `--no-revcomp`, enabled by default).
   - Shared-variance Bayesian Gaussian emission (`--emission-model gaussian_bayes`, default) with exact analytical marginalization of positive motif amplitude $\alpha > 0$ under an empirical truncated-normal prior fitted from TF-MoDISco seqlet windows (`fit_alpha_priors`), plus heavy-tailed `--emission-model student_t` and legacy plug-in MLE `--emission-model gaussian`.
-  - Three attribution modes: `--attr-mode hybrid` (default: projected `contrib_scores` + 4-channel `hypothetical_contribs`), `projected`, and `hypothetical`.
+  - Three attribution modes: `--attr-mode projected` (default: OHE-masked `contrib_scores`), `hybrid` (projected + 4-channel `hypothetical_contribs`), and `hypothetical`.
   - Sticky two-state background model (`--background-model two_state`, default: `bg_quiet` + `bg_active` calibrated via `fit_student_t_scale` and `fit_active_bg_scale` at `--active-bg-quantile 80.0`) alongside `single`.
   - Dirichlet-smoothed PWMs (`smooth_pwm`, `--pwm-pseudocount 1.0`), empirical background nucleotide frequencies (`estimate_bg_freqs`), `--seq-weight 0.25`, in-DP positive/minimum-amplitude constraints (`--min-alpha`), and smoothed TF-MoDISco seqlet-count transition priors (`--prior-mode seqlet`).
   - CWM-core motif trimming (`trim_motifs_by_contrib_scores`, `--decode-cwm-trim-threshold 0.3`) applied prior to quality filtering.
@@ -29,7 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Streaming chunked `.npz` loader with 2-bit DNA byte-packing (`AttributionBatch`, 4 bases/byte, ~3× peak RSS reduction) and `--crop-width` / `--max-sequences` slicing.
   - Length-bucketed OpenBLAS `float32` `SGEMM` + `nogil` Numba fused Viterbi DP + exact branch-and-bound lazy PWM scoring with shared-memory multi-threading (`--workers`, `--chunk-size`).
   - Single-pass compiled Numba QC evaluation and pure-Python vector SVG rendering (~2–4× faster full-dataset annotation and reporting).
-- **Genomic coordinate export & overlapping-peak deduplication**:
+- **Contribution BigWig + FASTA input support (`--attr-bw` / `--fasta`)**:
+  - Added `src/hmmmph/io/bigwig.py` (`load_fasta_index`, `resolve_bigwig_region_layout`, `load_attribution_batch_from_bigwig`) to load projected attribution maps directly from scalar contribution BigWigs via `figwig` and indexed FASTA (`.fai` or in-memory fallback) with zero new dependencies.
+  - Wired `--attr-bw` and `--fasta` (paired with `--regions-bed` or `--regions-npz`) into both `hmmmph annotate` and `hmmmph report` (`write_report`).
+- **Genomic coordinate export & overlapping-peak deduplication** ([#6](https://github.com/Danko-Lab/hmmmph/pull/6)):
   - Added `--regions-npz` / `--regions-bed` / `--region-width` / `--crop-offset`, `--output-genomic` (TSV / `.tsv.gz`), `--output-bed` (UCSC BED6 / `.bed.gz`), and `--deduplicate {exact,same_motif,any_overlap,none}` to `hmmmph annotate`.
   - Added `GenomicHit`, `project_annotations_to_genome`, `deduplicate_genomic_hits`, `write_genomic_hits_tsv`, `write_genomic_hits_bed`, `load_region_peak_names`, and transparent `.gz` support in `write_annotations` / `load_annotations`.
 - **Packaging, CI, and documentation**:

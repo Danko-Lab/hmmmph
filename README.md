@@ -4,10 +4,10 @@
 
 ## Overview
 
-Given a TF-MoDISco HDF5 motif library and sequence attribution maps (`(n, 4, N)` DeepLIFT/SHAP arrays + one-hot DNA), `hmmmph` segments each sequence into **non-overlapping motif instances** plus background by running exact semi-Markov Viterbi decoding over the joint `(sequence, attribution)` signal:
+Given a TF-MoDISco HDF5 motif library and sequence attribution maps (either `(n, 4, N)` DeepLIFT/SHAP `.npz` arrays + one-hot DNA, or a scalar contribution BigWig + indexed reference FASTA + peak BED), `hmmmph` segments each sequence into **non-overlapping motif instances** plus background by running exact semi-Markov Viterbi decoding over the joint `(sequence, attribution)` signal:
 
 - **Zero overlapping or self-fragmented hits** by construction — especially helpful for short and self-similar motifs (e.g., 4–5 bp Inr, TATA).
-- **Shared-variance Bayesian emission (`gaussian_bayes`, default)** with an empirical positive-amplitude prior fitted from TF-MoDISco seqlets, sticky **two-state background** (`bg_quiet` + `bg_active`), **hybrid** projected + hypothetical attribution scoring, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**.
+- **Shared-variance Bayesian emission (`gaussian_bayes`, default)** with an empirical positive-amplitude prior fitted from TF-MoDISco seqlets, sticky **two-state background** (`bg_quiet` + `bg_active`), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**.
 - **Self-contained Fi-NeMo-style HTML QC reports** with vector SVG logos, seqlet recall, projected & hypothetical $R^2$, empirical Hit–Seqlet CWM similarity, and multi-threaded **`figwig` BigWig metaplots** (stranded and unstranded).
 
 ## Installation
@@ -34,7 +34,7 @@ Standard `pip` is also supported (`pip install hmmmph`). For editable/developmen
 Two recommended configurations from K562 PRO-cap BPNet benchmarks ([docs/benchmarks.md](docs/benchmarks.md)):
 
 ```bash
-# Default balanced pick: gaussian_bayes + hybrid + two_state (dense hypothetical attributions)
+# Default pick: gaussian_bayes + projected + two_state (from .npz attributions + OHE)
 hmmmph annotate \
   --motifs motifs.h5 \
   --attr attr.npz \
@@ -43,14 +43,24 @@ hmmmph annotate \
   --output annotations.tsv \
   --workers 8 --chunk-size 250 --verbose
 
-# High-precision / low-FPR pick (<1 hit/kb shuffled-null FPR; also works on projected-only inputs)
+# Or directly from a contribution score BigWig + indexed FASTA + peak BED (~3.6x faster load)
+hmmmph annotate \
+  --motifs motifs.h5 \
+  --attr-bw contrib.bigWig \
+  --fasta hg38.fa \
+  --regions-bed peaks.narrowPeak.gz --region-width 2114 --crop-width 1000 \
+  --output annotations.tsv \
+  --output-genomic hits_unique.tsv.gz --output-bed hits_unique.bed.gz \
+  --workers 8 --chunk-size 250 --verbose
+
+# Optional hybrid mode (projected + 4-channel hypothetical; requires dense hypothetical .npz)
 hmmmph annotate \
   --motifs motifs.h5 \
   --attr attr.npz \
   --ohe ohe.npz \
   --crop-width 1000 \
-  --attr-mode projected \
-  --output annotations_projected.tsv \
+  --attr-mode hybrid \
+  --output annotations_hybrid.tsv \
   --workers 8 --chunk-size 250 --verbose
 ```
 

@@ -25,8 +25,8 @@ Each candidate motif placement $(m, i)$ covering `[i, i + L_m)` scores both sequ
 - **Length-capped sequence LLR (`--seq-weight-cap-len 10.0`):** for motifs longer than $L_\text{cap} = 10$ bp, smoothed log-PWMs are interpolated toward `bg_log_freqs` with weight $L_\text{cap} / L_m$. This bounds the sequence bonus of 40–50 bp repeats/composites while preserving $\log p_m \le 0$ for exact branch-and-bound lazy PWM scoring.
 
 ### 2. Attribution Modes (`--attr-mode`)
-- **`hybrid` (default):** combines OHE-projected actual contribution scores (`contrib_scores`, 1 channel per position, weight `--hybrid-proj-weight 0.5`) with full 4-channel hypothetical contributions (`hypothetical_contribs`). Delivers the best balance of projected + hypothetical $R^2$ and recall across both count and profile heads.
-- **`projected`:** OHE-projected actual contributions only. Achieves the lowest shuffled-null FPR (`<1 hit/kb`), highest profile projected $R^2$ and CWM cosine similarity, and ~30% faster decoding; also works directly on projected-only `.npz` attribution files.
+- **`projected` (default):** OHE-projected actual contributions only (`contrib_scores`, 1 channel per position). Achieves the lowest shuffled-null FPR (`<1 hit/kb`), sharpest hit-centered assay metaplots, highest CWM cosine similarity and profile projected $R^2$, and works directly with both `.npz` arrays and scalar contribution BigWigs (`--attr-bw` + `--fasta`).
+- **`hybrid`:** combines OHE-projected actual contribution scores (`contrib_scores`, weight `--hybrid-proj-weight 0.5`) with full 4-channel hypothetical contributions (`hypothetical_contribs`). Requires dense hypothetical `.npz` inputs and maximizes combined projected + hypothetical $R^2$.
 - **`hypothetical`:** 4-channel hypothetical contributions only. Maximizes hypothetical $R^2$ at higher shuffled-null FPR.
 
 ### 3. Emission Likelihood Models (`--emission-model`)
