@@ -4,18 +4,30 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
-## Near-Term (v0.1.x – v0.2)
+## Recently Completed (Pre-`v0.1.0`)
 
-- **Initial PyPI release (`0.1.0`) & Python 3.15 support**
-  - Cut the first tagged release via GitHub Releases / PyPI Trusted Publishing.
+- **Core semi-Markov HMM engine & calibration** (`gaussian_bayes` shared-variance marginalized emission, sticky `two_state` background with `q85` / `floor_frac=0.25` cross-assay defaults, `projected` default + `hybrid`/`hypothetical`, diffuse-pattern quality filters).
+- **Direct contribution BigWig + FASTA inputs (`--attr-bw` / `--fasta`) & genomic coordinate export** (`--output-genomic`, `--output-bed`, `--deduplicate {exact,same_motif,any_overlap,none}`).
+- **Exact semi-Markov Forward–Backward posteriors** (`--posteriors`, `--min-posterior`, `--min-occupancy`, `ViterbiDecoder.forward_backward` / `segment_posteriors`, and report posterior summaries).
+- **High-throughput CPU & memory engine** (2-bit DNA + compact 2-D scalar projected `AttributionBatch`, bucketed OpenBLAS `float32` SGEMM, `float32` Stage-0 + exact PWM-before-CDF pruning, sparsity-guarded DP/FB, two-pass active-halo FB; `13k–80k seq/s` on 8 CPUs, `~0.9 GiB` RSS on 56k × 1 kb).
+- **Cross-assay validation** across K562 PRO-cap BPNet (`ENCSR220XSM`) and public ENCODE GRAMMAR ChromBPNet (ATAC-seq `ENCSR893SUD`, DNase-seq `ENCSR281PSW`) and BPNet TF ChIP-seq (`ENCSR263BFL` CTCF, `ENCSR411PLH` GATA1, `ENCSR468WGQ` HNF4A).
+
+---
+
+## Near-Term (v0.1.0 – v0.2)
+
+- **Initial PyPI release (`v0.1.0`) & Python 3.15 support**
+  - Finalize `CHANGELOG.md` for `0.1.0` and cut the first tagged release via GitHub Releases / PyPI Trusted Publishing.
   - Add Python 3.15 to the CI test matrix and classifiers once upstream `h5py` ships `cp315` wheels.
-- **Additional motif & attribution input formats**
+- **ENCODE GRAMMAR / sub-window seqlet alignment in `hmmmph report`**
+  - Add `--seqlet-offset` / `--seqlet-window` to `hmmmph report` (and `write_report`) so seqlet recall aligns natively when TF-MoDISco was run on a central sub-window (e.g., 400 bp / 500 bp inside 1,000 bp ENCODE peaks) without needing to crop peak annotation windows.
+- **Additional motif input formats & curation/renaming**
   - Support loading curated motifs from MEME, JASPAR, PFM/CWM TSVs, and Fi-NeMo `motif_data.tsv` files in addition to TF-MoDISco HDF5.
   - Support a motif curation/mapping file to include, exclude, rename, or group motifs (e.g., attaching Tomtom database names to TF-MoDISco pattern IDs in both annotations and reports).
 - **Optional transition-prior EM for unlabeled motif libraries**
-  - Building on exact semi-Markov forward–backward inference (implemented via `--posteriors` and `ViterbiDecoder.forward_backward`), enable optional transition-prior-only EM refinement of motif entry probabilities and quiet/active background transitions when transferring curated MEME/JASPAR motif libraries onto datasets without TF-MoDISco seqlet windows.
-- **Cross-assay validation & calibration presets**
-  - Benchmark and document recommended settings across additional sequence-to-function assays and models beyond PRO-cap BPNet — including ATAC-seq / ChromBPNet, ChIP-nexus / ChIP-seq BPNet, ProCapNet, ReporterNet, Cherimoya, DNase-seq, and RNA-binding / splicing models.
+  - Building on exact semi-Markov forward–backward inference (`--posteriors` and `ViterbiDecoder.forward_backward`), enable optional transition-prior-only EM refinement of motif entry probabilities and quiet/active background transitions when transferring curated MEME/JASPAR motif libraries onto datasets without TF-MoDISco seqlet windows.
+- **Broader assay & model coverage**
+  - Extend cross-assay validation to additional architectures and modalities beyond PRO-cap, ATAC-seq, DNase-seq, and TF ChIP-seq — including ProCapNet, ReporterNet, Cherimoya, ChIP-nexus, and RNA-binding / splicing models.
 
 ---
 
