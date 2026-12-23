@@ -61,7 +61,7 @@ def _add_common_dataset_args(
         type=_positive_int,
         default=None,
         metavar="N",
-        help="Optional leading sequence cap when loading input .npz archives.",
+        help="Optional leading sequence cap when loading input .npz archives or regions.",
     )
     parser.add_argument(
         "--crop-width",
@@ -119,6 +119,6 @@ def _add_region_args(parser: argparse.ArgumentParser, *, purpose: str) -> None:
         metavar="BP",
         help=(
             "Explicit base-pair offset from region start to annotation window start "
-            "(auto-inferred from --attr and --crop-width when omitted)."
+            "(auto-inferred from --attr / regions and --crop-width when omitted)."
         ),
     )

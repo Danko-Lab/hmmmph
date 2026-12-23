@@ -59,6 +59,21 @@ def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
         metavar="OHE_NPZ",
         help="Optional one-hot sequence .npz (pair with --attr) for full QC metrics.",
     )
+    rep.add_argument(
+        "--attr-bw",
+        default=None,
+        metavar="ATTR_BW",
+        help=(
+            "Optional contribution score BigWig (pair with --fasta and "
+            "--regions-bed / --regions-npz) for projected attribution QC metrics."
+        ),
+    )
+    rep.add_argument(
+        "--fasta",
+        default=None,
+        metavar="GENOME_FA",
+        help="Optional reference genome FASTA (pair with --attr-bw) for BigWig attribution QC.",
+    )
 
     _add_common_dataset_args(
         rep,
@@ -107,7 +122,7 @@ def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
         metavar="KEY",
         help="Array key inside --signal-npz (defaults to 'arr_0' or first key).",
     )
-    _add_region_args(rep, purpose="BigWig metaplots")
+    _add_region_args(rep, purpose="BigWig metaplots or --attr-bw extraction")
     rep.add_argument(
         "--metaplot-flank",
         type=_positive_int,
@@ -151,6 +166,8 @@ def _run_report(args: argparse.Namespace) -> None:
         n_seqs_total=args.n_seqs,
         attr_path=args.attr,
         ohe_path=args.ohe,
+        attr_bw=args.attr_bw,
+        fasta_path=args.fasta,
         indices=indices,
         max_sequences=args.max_sequences,
         crop_width=args.crop_width,

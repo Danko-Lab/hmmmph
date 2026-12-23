@@ -22,6 +22,7 @@ from hmmmph.io import (
     VALID_DEDUP_MODES,
     deduplicate_genomic_hits,
     load_attribution_batch,
+    load_attribution_batch_from_bigwig,
     load_motifs,
     load_region_intervals,
     load_region_intervals_bed,
@@ -29,6 +30,7 @@ from hmmmph.io import (
     load_seqlet_windows,
     peek_npz_seq_len,
     project_annotations_to_genome,
+    resolve_bigwig_region_layout,
     trim_motifs_by_contrib_scores,
     write_annotations,
     write_genomic_hits_bed,
@@ -67,15 +69,36 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     )
     ann.add_argument(
         "--attr",
-        required=True,
+        default=None,
         metavar="ATTR_NPZ",
-        help="npz file with attribution maps under key 'arr_0', shape (n, 4, N).",
+        help=(
+            "npz file with attribution maps under key 'arr_0', shape (n, 4, N) "
+            "(pair with --ohe; mutually exclusive with --attr-bw/--fasta)."
+        ),
     )
     ann.add_argument(
         "--ohe",
-        required=True,
+        default=None,
         metavar="OHE_NPZ",
-        help="npz file with one-hot encoded sequences under key 'arr_0', shape (n, 4, N).",
+        help=(
+            "npz file with one-hot encoded sequences under key 'arr_0', shape (n, 4, N) "
+            "(pair with --attr)."
+        ),
+    )
+    ann.add_argument(
+        "--attr-bw",
+        default=None,
+        metavar="ATTR_BW",
+        help=(
+            "Contribution score BigWig (scalar observed-base attributions; pair with "
+            "--fasta and --regions-bed or --regions-npz). Requires --attr-mode projected."
+        ),
+    )
+    ann.add_argument(
+        "--fasta",
+        default=None,
+        metavar="GENOME_FA",
+        help=("Reference genome FASTA (pair with --attr-bw; uses <fasta>.fai index if present)."),
     )
     ann.add_argument(
         "--output",
@@ -283,12 +306,12 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--attr-mode",
         choices=VALID_ATTR_MODES,
-        default="hybrid",
+        default="projected",
         help=(
-            "Attribution channel representation: 'hybrid' (default: projected "
-            "CWM + hypothetical channels), 'projected' (OHE-masked contrib_scores "
-            "matching Fi-NeMo), or 'hypothetical' (full 4-channel hypothetical "
-            "contributions)."
+            "Attribution channel representation: 'projected' (default: OHE-masked "
+            "contrib_scores matching Fi-NeMo and compatible with --attr-bw), 'hybrid' "
+            "(projected CWM + hypothetical channels; requires --attr/--ohe), or "
+            "'hypothetical' (full 4-channel hypothetical contributions; requires --attr/--ohe)."
         ),
     )
     ann.add_argument(
@@ -355,7 +378,7 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         metavar="BITS",
         help="Per-column IC threshold used by --min-informative-cols.",
     )
-    _add_region_args(ann, purpose="genomic coordinate export")
+    _add_region_args(ann, purpose="genomic coordinate export or --attr-bw extraction")
     ann.add_argument(
         "--output-genomic",
         default=None,
@@ -514,6 +537,8 @@ def _run_annotate(args: argparse.Namespace) -> None:
     pattern_groups = tuple(args.pattern_groups)
     indices = np.array(args.indices) if args.indices is not None else None
 
+    attr_bw = getattr(args, "attr_bw", None)
+    fasta = getattr(args, "fasta", None)
     regions_npz = getattr(args, "regions_npz", None)
     regions_bed = getattr(args, "regions_bed", None)
     region_width = getattr(args, "region_width", None)
@@ -522,12 +547,36 @@ def _run_annotate(args: argparse.Namespace) -> None:
     output_bed = getattr(args, "output_bed", None)
     dedup_mode = getattr(args, "deduplicate", "exact")
 
+    has_npz = args.attr is not None or args.ohe is not None
+    has_bw = attr_bw is not None or fasta is not None
+    if has_npz and has_bw:
+        raise ValueError("Provide either --attr/--ohe or --attr-bw/--fasta, not both")
+    if not has_npz and not has_bw:
+        raise ValueError("Provide attribution inputs via --attr/--ohe or --attr-bw/--fasta")
+    if has_npz and (args.attr is None or args.ohe is None):
+        raise ValueError("Provide both --attr and --ohe together")
+    if has_bw:
+        if attr_bw is None or fasta is None:
+            raise ValueError("Provide both --attr-bw and --fasta together")
+        if args.attr_mode != "projected":
+            raise ValueError(
+                "--attr-bw provides scalar observed-base attributions and only supports "
+                f"--attr-mode projected (got {args.attr_mode!r})"
+            )
+        if args.emission_model == "gaussian":
+            raise ValueError(
+                "--attr-bw requires --emission-model gaussian_bayes or student_t "
+                "(legacy 'gaussian' requires dense 4-channel hypothetical .npz inputs)"
+            )
+
     if regions_npz is not None and regions_bed is not None:
         raise ValueError("Provide either --regions-npz or --regions-bed, not both")
-    if (output_genomic is not None or output_bed is not None) and (
+    if (has_bw or output_genomic is not None or output_bed is not None) and (
         regions_npz is None and regions_bed is None
     ):
-        raise ValueError("--output-genomic / --output-bed requires --regions-npz or --regions-bed")
+        raise ValueError(
+            "--attr-bw and --output-genomic / --output-bed require --regions-npz or --regions-bed"
+        )
 
     t0 = time.perf_counter()
     _log_step(verbose, f"Loading motifs from {args.motifs} ...")
@@ -543,15 +592,43 @@ def _run_annotate(args: argparse.Namespace) -> None:
     _log_step(verbose, f"  {len(windows)} seqlet windows.", t0)
 
     t0 = time.perf_counter()
-    _log_step(verbose, f"Loading attribution maps from {args.attr} / {args.ohe} ...")
-    attr_batch = load_attribution_batch(
-        args.attr,
-        args.ohe,
-        indices=indices,
-        max_examples=args.max_sequences,
-        crop_width=args.crop_width,
-        warn_projected=(args.attr_mode != "projected"),
-    )
+    bw_region_intervals: dict[str, tuple[str, int]] | None = None
+    bw_crop_offset: int | None = None
+    if has_bw:
+        assert attr_bw is not None and fasta is not None
+        bw_region_intervals, bw_window_len, bw_crop_offset = resolve_bigwig_region_layout(
+            regions_npz=regions_npz,
+            regions_bed=regions_bed,
+            region_width=region_width,
+            crop_width=args.crop_width,
+            crop_offset=crop_offset_arg,
+        )
+        _log_step(
+            verbose,
+            f"Loading projected attribution maps from {attr_bw} + {fasta} "
+            f"(window={bw_window_len}, crop_offset={bw_crop_offset}) ...",
+        )
+        attr_batch = load_attribution_batch_from_bigwig(
+            attr_bw,
+            fasta,
+            bw_region_intervals,
+            window_len=bw_window_len,
+            crop_offset=bw_crop_offset,
+            indices=indices,
+            max_examples=args.max_sequences,
+            n_jobs=max(1, args.workers),
+        )
+    else:
+        assert args.attr is not None and args.ohe is not None
+        _log_step(verbose, f"Loading attribution maps from {args.attr} / {args.ohe} ...")
+        attr_batch = load_attribution_batch(
+            args.attr,
+            args.ohe,
+            indices=indices,
+            max_examples=args.max_sequences,
+            crop_width=args.crop_width,
+            warn_projected=(args.attr_mode != "projected"),
+        )
     _log_step(verbose, f"  {attr_batch.n_sequences} sequences (len={attr_batch.seq_len}).", t0)
 
     t_calib = time.perf_counter()
@@ -673,13 +750,14 @@ def _run_annotate(args: argparse.Namespace) -> None:
     )
     params = HMMParams(sigma2=sigma2, sigma2_bg=sigma2_bg, trans_motif=trans_motif)
     params.validate(K=len(decode_motifs))
+    proj_scale_str = f"  sigma2_bg_proj={sigma2_bg_proj:.4g}" if sigma2_bg_proj is not None else ""
     _log_step(
         verbose,
         f"  model={args.emission_model} attr_mode={args.attr_mode} "
         f"bg={args.background_model} prior={args.prior_mode} "
         f"states={len(decode_motifs)} (revcomp={args.revcomp})  "
         f"sigma2 range [{float(np.min(sigma2)):.4g}, {float(np.max(sigma2)):.4g}]  "
-        f"sigma2_bg={sigma2_bg:.4g}  "
+        f"sigma2_bg={sigma2_bg:.4g}{proj_scale_str}  "
         f"bg_freqs=[{', '.join(f'{x:.3f}' for x in bg_freqs)}]",
         t_calib,
     )
@@ -742,16 +820,27 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     if output_genomic is not None or output_bed is not None:
         if regions_npz is not None:
-            region_intervals = load_region_intervals(regions_npz)
+            region_intervals = (
+                bw_region_intervals
+                if bw_region_intervals is not None
+                else load_region_intervals(regions_npz)
+            )
             peak_names = load_region_peak_names(regions_npz)
         else:
             assert regions_bed is not None
-            region_intervals = load_region_intervals_bed(regions_bed, region_width=region_width)
+            region_intervals = (
+                bw_region_intervals
+                if bw_region_intervals is not None
+                else load_region_intervals_bed(regions_bed, region_width=region_width)
+            )
             peak_names = load_region_peak_names(regions_bed)
 
-        if crop_offset_arg is not None:
+        if bw_crop_offset is not None:
+            crop_offset = bw_crop_offset
+        elif crop_offset_arg is not None:
             crop_offset = int(crop_offset_arg)
         elif args.crop_width is not None:
+            assert args.attr is not None
             raw_len = peek_npz_seq_len(args.attr)
             crop_offset = (raw_len - args.crop_width) // 2
         else:

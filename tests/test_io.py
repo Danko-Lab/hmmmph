@@ -14,11 +14,15 @@ from hmmmph.io import (
     deduplicate_genomic_hits,
     is_projected_attribution_array,
     load_annotations,
+    load_attribution_batch,
+    load_attribution_batch_from_bigwig,
     load_attribution_maps,
+    load_fasta_index,
     load_motifs,
     load_region_peak_names,
     load_seqlet_windows,
     project_annotations_to_genome,
+    resolve_bigwig_region_layout,
     trim_motifs_by_contrib_scores,
     write_annotations,
     write_genomic_hits_bed,
@@ -816,3 +820,161 @@ class TestGenomicExportAndDedup:
         with gzip.open(bed_path, "wt") as fh:
             fh.write("# comment\nchr1\t100\t200\tpk1\t0\t.\nchr2\t300\t400\t.\t0\t.\n")
         assert load_region_peak_names(bed_path) == {"0": "pk1"}
+
+
+class TestBigWigAndFastaIO:
+    def test_load_fasta_index_with_and_without_fai(self, tmp_path):
+        fa = tmp_path / "genome.fa"
+        seq1 = "ACGTACGTAC" + "TTGGCCAATT" + "ACG"
+        seq2 = "ggggcccc"
+        fa.write_bytes(
+            b">chr1 extra description\n"
+            + seq1[:10].encode()
+            + b"\n"
+            + seq1[10:20].encode()
+            + b"\n"
+            + seq1[20:].encode()
+            + b"\n>chr2\n"
+            + seq2.encode()
+            + b"\n"
+        )
+        idx_scan = load_fasta_index(fa)
+        assert idx_scan["chr1"][0] == len(seq1)
+        assert idx_scan["chr1"][2:] == (10, 11)
+        assert idx_scan["chr2"][0] == len(seq2)
+
+        # Write matching .fai and confirm identical index
+        fai = tmp_path / "genome.fa.fai"
+        fai.write_text(
+            "".join(
+                f"{chrom}\t{ln}\t{off}\t{lb}\t{lw}\n"
+                for chrom, (ln, off, lb, lw) in idx_scan.items()
+            )
+        )
+        idx_file = load_fasta_index(fa)
+        assert idx_file == idx_scan
+
+        gz = tmp_path / "genome.fa.gz"
+        gz.write_bytes(b"")
+        with pytest.raises(ValueError, match="Compressed FASTA"):
+            load_fasta_index(gz)
+
+    def test_resolve_bigwig_region_layout_modes(self, tmp_path):
+        # 1) Summit-centered narrowPeak + region_width + crop_width
+        npk = tmp_path / "peaks.narrowPeak"
+        npk.write_text(
+            "chr1\t10000\t10200\tp0\t0\t.\t0\t-1\t-1\t100\n"
+            "chr1\t20000\t20300\tp1\t0\t.\t0\t-1\t-1\t150\n"
+        )
+        reg, wlen, coff = resolve_bigwig_region_layout(
+            regions_bed=npk, region_width=2114, crop_width=1000
+        )
+        assert wlen == 1000
+        assert coff == 557
+        assert reg["0"] == ("chr1", 10100 - 1057)
+
+        # Variable-width BED without region_width or crop_offset raises
+        with pytest.raises(ValueError, match="region-width"):
+            resolve_bigwig_region_layout(regions_bed=npk, crop_width=1000)
+        with pytest.raises(ValueError, match="region-width"):
+            resolve_bigwig_region_layout(regions_bed=npk)
+
+        # 2) Uniform-width BED without region_width
+        bed = tmp_path / "uniform.bed"
+        bed.write_text("chr1\t100\t300\nchr1\t500\t700\n")
+        reg_u, wlen_u, coff_u = resolve_bigwig_region_layout(regions_bed=bed)
+        assert (wlen_u, coff_u) == (200, 0)
+        assert reg_u == {"0": ("chr1", 100), "1": ("chr1", 500)}
+        _, wlen_uc, coff_uc = resolve_bigwig_region_layout(regions_bed=bed, crop_width=100)
+        assert (wlen_uc, coff_uc) == (100, 50)
+
+        # 3) Fi-NeMo regions.npz infers width from sequences.npy header
+        rnpz = tmp_path / "regions.npz"
+        np.savez(
+            rnpz,
+            chr=np.array(["chr1", "chr1"]),
+            start=np.array([1000, 5000]),
+            sequences=np.zeros((2, 4, 200), dtype=np.int8),
+        )
+        reg_n, wlen_n, coff_n = resolve_bigwig_region_layout(regions_npz=rnpz, crop_width=100)
+        assert (wlen_n, coff_n) == (100, 50)
+        assert reg_n["0"] == ("chr1", 1000)
+
+        with pytest.raises(ValueError, match="exceeds region width"):
+            resolve_bigwig_region_layout(regions_bed=bed, crop_width=300)
+
+    def test_load_attribution_batch_from_bigwig_matches_npz_and_handles_edge_cases(self, tmp_path):
+        from figwig import write_bigwig
+
+        rng = np.random.default_rng(7)
+        chrom_len = 300
+        bases_str = "".join("ACGT"[int(i)] for i in rng.integers(0, 4, size=chrom_len))
+        # Put an N at pos 65 and lowercase bases at pos 70..75
+        bases_str = (
+            bases_str[:65] + "N" + bases_str[66:70] + bases_str[70:75].lower() + bases_str[75:]
+        )
+        fa = tmp_path / "ref.fa"
+        wrapped = "\n".join(bases_str[i : i + 60] for i in range(0, chrom_len, 60))
+        fa.write_text(f">chr1\n{wrapped}\n")
+
+        track = rng.normal(0.0, 0.2, size=chrom_len).astype(np.float32)
+        bw_path = tmp_path / "contrib.bigWig"
+        write_bigwig(bw_path, {"chr1": chrom_len}, ["chr1"], [0], track[None, :], n_jobs=1)
+
+        # Build matching NPZ for two windows [50, 110) and [150, 210)
+        base_map = {"A": 0, "C": 1, "G": 2, "T": 3}
+        ohe = np.zeros((2, 4, 60), dtype=np.int8)
+        attr = np.zeros((2, 4, 60), dtype=np.float32)
+        for ex, start in enumerate((50, 150)):
+            for j in range(60):
+                ch = bases_str[start + j].upper()
+                if ch in base_map:
+                    b = base_map[ch]
+                    ohe[ex, b, j] = 1
+                    attr[ex, b, j] = track[start + j]
+        attr_npz = tmp_path / "attr.npz"
+        ohe_npz = tmp_path / "ohe.npz"
+        np.savez(attr_npz, attr)
+        np.savez(ohe_npz, ohe)
+
+        npz_batch = load_attribution_batch(attr_npz, ohe_npz, crop_width=40, warn_projected=False)
+        regions = {"0": ("chr1", 50), "1": ("chr1", 150)}
+        bw_batch = load_attribution_batch_from_bigwig(
+            bw_path, fa, regions, window_len=40, crop_offset=10, n_jobs=1
+        )
+        assert bw_batch.sequence_ids == ["0", "1"]
+        np.testing.assert_array_equal(bw_batch.packed_bases, npz_batch.packed_bases)
+        np.testing.assert_allclose(bw_batch.attributions, npz_batch.attributions, atol=1e-6)
+        # Position 65 -> offset 5 in [60, 100) is 'N', so all 4 channels must be zero
+        assert np.all(bw_batch.attributions[0, :, 5] == 0.0)
+
+        # Subset via indices + max_examples
+        sub_int = load_attribution_batch_from_bigwig(
+            bw_path, fa, regions, window_len=40, crop_offset=10, indices=np.array([1]), n_jobs=1
+        )
+        assert sub_int.sequence_ids == ["1"]
+        np.testing.assert_allclose(sub_int.attributions[0], npz_batch.attributions[1], atol=1e-6)
+
+        sub_bool = load_attribution_batch_from_bigwig(
+            bw_path,
+            fa,
+            regions,
+            window_len=40,
+            crop_offset=10,
+            indices=np.array([True, False]),
+            n_jobs=1,
+        )
+        assert sub_bool.sequence_ids == ["0"]
+
+        # Boundary-clipped region (negative start / past end) zero-pads cleanly
+        clip_batch = load_attribution_batch_from_bigwig(
+            bw_path, fa, {"edge": ("chr1", -5)}, window_len=20, crop_offset=0, n_jobs=1
+        )
+        assert np.all(clip_batch.attributions[0, :, :5] == 0.0)
+        assert np.any(clip_batch.attributions[0, :, 5:] != 0.0)
+
+        # Missing chromosome in FASTA raises clear error
+        with pytest.raises(ValueError, match="not found in FASTA"):
+            load_attribution_batch_from_bigwig(
+                bw_path, fa, {"bad": ("chrMissing", 0)}, window_len=20, n_jobs=1
+            )
