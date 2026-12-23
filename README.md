@@ -1,4 +1,4 @@
-# 😤 hmmmph
+# hmmmph 😤
 
 **Hidden Markov Model Motif Phinder** — a fast Python library and CLI for annotating deep learning attribution maps (e.g., BPNet, ChromBPNet) with curated transcription factor (TF) binding motifs using an exact semi-Markov HMM.
 
