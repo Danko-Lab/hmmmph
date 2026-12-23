@@ -17,14 +17,14 @@ class MotifMetaplot:
     """Aggregated hit-centered signal profile around instances of a single motif.
 
     All hits are oriented 5' -> 3' in the motif's canonical direction:
-    - For **unstranded** assays (e.g. ATAC-seq, DNase-seq, ChIP-seq), minus-strand
+    - For **unstranded** assays (e.g. ATAC-seq, DNase-seq), minus-strand
       hits are reversed left-to-right; ``sense`` holds the mean profile and
       ``antisense`` is ``None``.
-    - For **stranded** assays (e.g. PRO-cap, PRO-seq, GRO-cap), minus-strand hits
-      are reversed left-to-right *and* have their plus/minus channels swapped so
-      ``sense`` is always the same-strand signal (non-negative magnitude) and
-      ``antisense`` is always the opposite-strand signal (non-negative magnitude,
-      plotted downward as ``-antisense``).
+    - For **stranded** assays (e.g. PRO-cap, PRO-seq, ChIP-seq, ChIP-nexus),
+      minus-strand hits are reversed left-to-right *and* have their plus/minus
+      channels swapped so ``sense`` is always the same-strand signal
+      (non-negative magnitude) and ``antisense`` is always the opposite-strand
+      signal (non-negative magnitude, plotted downward as ``-antisense``).
     """
 
     motif_name: str
@@ -286,8 +286,8 @@ def compute_metaplots_from_bigwigs(
 ) -> dict[str, MotifMetaplot]:
     """Compute hit-centered metaplots directly from BigWig files using ``figwig``.
 
-    Provide either *signal_bw* (unstranded assay, e.g. ATAC-seq / ChIP-seq)
-    or both *signal_plus_bw* and *signal_minus_bw* (stranded assay, e.g. PRO-cap).
+    Provide either *signal_bw* (unstranded assay, e.g. ATAC-seq / DNase-seq)
+    or both *signal_plus_bw* and *signal_minus_bw* (stranded assay, e.g. PRO-cap / ChIP-seq).
     All sampled hit windows across all motifs are read in a single multi-threaded
     ``figwig.read_bigwig`` batch call.
     """

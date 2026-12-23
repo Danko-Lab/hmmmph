@@ -1,14 +1,15 @@
 # Architecture Review & Redesign Plan
 
-> **Implementation status:** Phases 1–3 of this redesign have been implemented and benchmarked on K562 PRO-cap BPNet (`notes/k562_benchmark_results.md`). The production defaults are `--emission-model gaussian_bayes --attr-mode hybrid --background-model two_state --active-bg-quantile 80.0 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp` (with `--attr-mode projected` as the high-precision / low-FPR alternative). The audit below is retained as the mathematical rationale for those changes.
+> **Implementation status:** Phases 1–3 of this redesign have been implemented and benchmarked on K562 PRO-cap BPNet ([`docs/benchmarks.md`](../docs/benchmarks.md)). The production defaults are `--emission-model gaussian_bayes --attr-mode hybrid --background-model two_state --active-bg-quantile 80.0 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp` (with `--attr-mode projected` as the high-precision / low-FPR alternative). The audit below is retained as the mathematical rationale for those changes.
 
 This document audits the pre-redesign mathematical formulation, calibration design, and implementation of HMMMPH as an alternative to [Fi-NeMo](https://github.com/kundajelab/Fi-NeMo) for motif instance calling on deep learning attribution maps, and lays out the phased redesign plan.
 
-It complements the other design and operational notes:
-- `notes/k562_benchmark_results.md` — K562 PRO-cap accuracy, calibration, and full-dataset runtime/RSS benchmarks
-- `notes/implementation_plan.md` — current architecture, execution pipeline, and maintenance notes
-- `notes/idea_log.md` — original modeling brainstorm
-- `notes/calibration_handoff.md` — historical pre-redesign overcalling observations
+For current documentation, see:
+- [`docs/benchmarks.md`](../docs/benchmarks.md) — K562 PRO-cap accuracy, calibration, and full-dataset runtime/RSS benchmarks
+- [`docs/architecture.md`](../docs/architecture.md) — current subpackage architecture and execution pipeline
+- [`docs/model-and-calibration.md`](../docs/model-and-calibration.md) — current emission, calibration, and diffuse-pattern filters
+- [`historical_notes/idea_log.md`](idea_log.md) — original modeling brainstorm
+- [`historical_notes/calibration_handoff.md`](calibration_handoff.md) — historical pre-redesign overcalling observations
 
 ---
 

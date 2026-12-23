@@ -34,7 +34,7 @@ uv run python scripts/benchmark_decode_throughput.py --help
 
 ## Architecture
 
-See `notes/architecture_review_and_redesign.md` for the redesigned architecture, `notes/k562_benchmark_results.md` for K562 PRO-cap benchmarks, and `notes/idea_log.md` for original design notes.
+See `docs/architecture.md` for the current subpackage & performance architecture, `docs/model-and-calibration.md` for emission/calibration details, `docs/benchmarks.md` for K562 PRO-cap benchmarks, and `historical_notes/` for archived pre-redesign audits and early design logs.
 
 **Semi-Markov HMM** over joint (base, attribution) observations:
 
@@ -59,4 +59,5 @@ See `notes/architecture_review_and_redesign.md` for the redesigned architecture,
 - `src/hmmmph/calibration.py` — CWM-supported `sigma2` calibration spans
 - `scripts/` — Fi-NeMo benchmark harness (`benchmark_vs_finemo.py`), calibration sweeps, motif-filter audits, and throughput benchmarking
 - `tests/` — unit tests
-- `notes/` — architecture review, K562 benchmark results, design notes, and implementation plan
+- `docs/` — CLI reference, model & calibration guide, report QC guide, K562 benchmarks, and architecture
+- `historical_notes/` — archived pre-redesign audits and early design logs
