@@ -7,8 +7,9 @@
 Given a TF-MoDISco HDF5 motif library and sequence attribution maps (either `(n, 4, N)` DeepLIFT/SHAP `.npz` arrays + one-hot DNA, or a scalar contribution BigWig + indexed reference FASTA + peak BED), `hmmmph` segments each sequence into **non-overlapping motif instances** plus background by running exact semi-Markov Viterbi decoding over the joint `(sequence, attribution)` signal:
 
 - **Zero overlapping or self-fragmented hits** by construction — especially helpful for short and self-similar motifs (e.g., 4–5 bp Inr, TATA).
-- **Shared-variance Bayesian emission (`gaussian_bayes`, default)** with an empirical positive-amplitude prior fitted from TF-MoDISco seqlets, sticky **two-state background** (`bg_quiet` + `bg_active`), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**.
-- **Self-contained Fi-NeMo-style HTML QC reports** with vector SVG logos, seqlet recall, projected & hypothetical $R^2$, empirical Hit–Seqlet CWM similarity, and multi-threaded **`figwig` BigWig metaplots** (stranded and unstranded).
+- **Shared-variance Bayesian emission (`gaussian_bayes`, default)** with an empirical positive-amplitude prior fitted from TF-MoDISco seqlets, sticky **two-state background** (`bg_quiet` + `bg_active`, calibrated with `--active-bg-quantile 85.0 --active-bg-floor-frac 0.25` across PRO-cap, ATAC, DNase, and TF ChIP-seq), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**.
+- **Exact semi-Markov Forward–Backward posteriors (`--posteriors`)** — opt-in calibrated `[0, 1]` per-hit `posterior_prob` (`P(hit)`) and `motif_occupancy` (`P(any)`) confidence scores separating motif-family/shift ambiguity from background noise, with optional `--min-posterior` and `--min-occupancy` filtering.
+- **Self-contained Fi-NeMo-style HTML QC reports** with vector SVG logos, seqlet recall, projected & hypothetical $R^2$, empirical Hit–Seqlet CWM similarity, posterior summaries, and multi-threaded **`figwig` BigWig metaplots** (stranded and unstranded).
 
 ## Installation
 
@@ -31,7 +32,7 @@ Standard `pip` is also supported (`pip install hmmmph`). For editable/developmen
 
 ### 1. Call motif instances (`hmmmph annotate`)
 
-Two recommended configurations from K562 PRO-cap BPNet benchmarks ([docs/benchmarks.md](docs/benchmarks.md)):
+Recommended configurations validated across K562 PRO-cap BPNet and ENCODE GRAMMAR ATAC/DNase/TF ChIP-seq benchmarks ([docs/benchmarks.md](docs/benchmarks.md)):
 
 ```bash
 # Default pick: gaussian_bayes + projected + two_state (from .npz attributions + OHE)
@@ -41,9 +42,9 @@ hmmmph annotate \
   --ohe ohe.npz \
   --crop-width 1000 \
   --output annotations.tsv \
-  --workers 8 --chunk-size 250 --verbose
+  --workers 8 --verbose
 
-# Or directly from a contribution score BigWig + indexed FASTA + peak BED (~3.6x faster load)
+# Directly from a contribution score BigWig + indexed FASTA + peak BED (~3.6x faster load)
 hmmmph annotate \
   --motifs motifs.h5 \
   --attr-bw contrib.bigWig \
@@ -51,7 +52,15 @@ hmmmph annotate \
   --regions-bed peaks.narrowPeak.gz --region-width 2114 --crop-width 1000 \
   --output annotations.tsv \
   --output-genomic hits_unique.tsv.gz --output-bed hits_unique.bed.gz \
-  --workers 8 --chunk-size 250 --verbose
+  --workers 8 --verbose
+
+# With exact Forward-Backward posterior probabilities (and optional filtering)
+hmmmph annotate \
+  --motifs motifs.h5 \
+  --attr-bw contrib.bigWig --fasta hg38.fa --regions-bed regions.bed.gz \
+  --posteriors --min-occupancy 0.8 \
+  --output annotations_post.tsv \
+  --workers 8 --verbose
 
 # Optional hybrid mode (projected + 4-channel hypothetical; requires dense hypothetical .npz)
 hmmmph annotate \
@@ -61,10 +70,10 @@ hmmmph annotate \
   --crop-width 1000 \
   --attr-mode hybrid \
   --output annotations_hybrid.tsv \
-  --workers 8 --chunk-size 250 --verbose
+  --workers 8 --verbose
 ```
 
-Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score`. See [docs/cli.md](docs/cli.md) for all flags (including `--min-snr 0.25` to exclude low-SNR repeat elements).
+Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score` (plus `posterior_prob`, `motif_occupancy` when `--posteriors`, `--min-posterior`, or `--min-occupancy` is enabled). See [docs/cli.md](docs/cli.md) for all flags (including `--min-snr 0.25` to exclude low-SNR repeat elements).
 
 ### 2. Generate an HTML QC report (`hmmmph report`)
 
@@ -100,25 +109,29 @@ from hmmmph import AttributionMap, Motif, annotate
 motif = Motif(name="CTCF", pwm=pwm_array, mean_hyp_contrib=mhc_array)
 attr_map = AttributionMap(sequence="ACGT...", attributions=attr_array)
 
-anns = annotate(attr_map, [motif], trans_motif=0.05, sigma2=0.5, sigma2_bg=1.0)
+anns = annotate(
+    attr_map, [motif], trans_motif=0.05, sigma2=0.5, sigma2_bg=1.0, compute_posteriors=True
+)
 for a in anns:
-    print(a.motif_name, a.strand, a.start, a.end, a.alpha)
+    print(a.motif_name, a.strand, a.start, a.end, a.alpha, a.posterior_prob, a.motif_occupancy)
 ```
 
-For batch decoding and automatic calibration from Python, see `ViterbiDecoder`, `AttributionBatch`, and the calibration helpers (`fit_alpha_priors`, `fit_student_t_scale`, `fit_active_bg_scale`, `fit_seqlet_coherence`, `make_trans_motif`) exported from `hmmmph`.
+For batch decoding, exact Forward–Backward tables (`ViterbiDecoder.forward_backward`, `segment_posteriors`, `ForwardBackwardResult`), and automatic calibration from Python, see `ViterbiDecoder`, `AttributionBatch`, and the calibration helpers (`fit_alpha_priors`, `fit_student_t_scale`, `fit_active_bg_scale`, `fit_seqlet_coherence`, `make_trans_motif`) exported from `hmmmph`.
 
 ## Performance & Memory
 
-The pipeline streams `.npz` inputs into **2-bit byte-packed DNA** (`AttributionBatch`) and runs **length-bucketed OpenBLAS `float32` `SGEMM`** + **exact branch-and-bound lazy PWM scoring** inside `nogil` Numba threads.
+The pipeline streams `.npz` or contribution BigWig inputs into **2-bit byte-packed DNA** + compact 2-D scalar projected arrays (`AttributionBatch`), then runs **length-bucketed OpenBLAS `float32` `SGEMM`**, **specialized `float32` Stage-0 + exact PWM-before-CDF branch-and-bound pruning**, **sparsity-guarded `nogil` Numba DP**, and (when `--posteriors` is enabled) **two-pass active-halo Forward–Backward**.
 
-Full K562 PRO-cap BPNet (**56,129 peaks × 1,000 bp**, 8 CPUs, `--workers 8 --chunk-size 250`):
+Measured on 8 CPUs (`projected` + `gaussian_bayes` + `two_state`, `1,000 bp` windows):
 
-| Task | Wall Time (8 CPUs) | Peak RSS | Output |
-| --- | ---: | ---: | --- |
-| `hmmmph annotate` — Count (`22/22` motifs / `44` states, `projected`) | **24–33s** (`~7,500 seq/s` decode, `7.4s`) | **0.9 GiB** | `293,448` hits (`.npz`) / `283,688` (`--attr-bw`) |
-| `hmmmph report` — Count (full QC + `figwig` BigWig metaplots) | **22–23s** | **1.4 GiB** | `2.5 MB` HTML + TSVs |
-| `hmmmph annotate` — Profile (`38/82` motifs / `76` states, `projected`) | **21–33s** (`~4,270 seq/s` decode, `13.1s`) | **0.9 GiB** | `229,021` hits (`.npz`) / `223,173` (`--attr-bw`) |
-| `hmmmph report` — Profile (full QC + `figwig` BigWig metaplots) | **17–24s** | **1.4 GiB** | `7.1 MB` HTML + TSVs |
+| Dataset (ENCODE ID) | Peaks | States ($K$) | Decode — Viterbi | Decode — `+Posteriors` | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| K562 PRO-cap count (`ENCSR220XSM`) | 56,129 | 44 | **3.44s** (`16,300 seq/s`) | **14.97s** | **0.9 GiB** |
+| K562 PRO-cap profile (`ENCSR220XSM`) | 56,129 | 76 | **4.19s** (`13,400 seq/s`) | **13.24s** | **0.9 GiB** |
+| K562 CTCF ChIP-seq (`ENCSR263BFL`) | 45,913 | 6 | **0.57s** (`80,500 seq/s`) | **2.00s** | **0.8 GiB** |
+| K562 ATAC-seq (`ENCSR893SUD`, 25k) | 25,000 | 120 | **1.49s** (`16,800 seq/s`) | **7.44s** | **~1.1 GiB** |
+
+Full-dataset `hmmmph report` (QC evaluation + empirical Hit CWMs + `figwig` BigWig metaplots + vector SVG HTML + TSVs) completes in **17–24s** (`1.4 GiB` RSS) for 56,129 K562 PRO-cap peaks and **37–43s** for all 269,718 K562 ATAC-seq peaks. See [docs/benchmarks.md](docs/benchmarks.md) for full accuracy and runtime tables.
 
 ## Documentation
 
