@@ -2,9 +2,7 @@ import numpy as np
 import pytest  # noqa
 
 from hmmmph.emission import (
-    _score_motif_rows_numpy,
     _sliding_inner,
-    _sliding_log_pwm,
     _sliding_sq_sum,
     _sliding_sq_sums_by_length,
     background_score_track,
@@ -13,7 +11,6 @@ from hmmmph.emission import (
     motif_score_track,
     score_matrix,
     smooth_pwm,
-    template_from_pwm,
 )
 from hmmmph.types import AttributionMap, Motif
 
@@ -98,7 +95,8 @@ def score_matrix_reference(
             n_seqlets=motif.n_seqlets,
             pseudocount=pwm_pseudocount,
         )
-        log_seq = _sliding_log_pwm(pwm_s, base_idx)
+        windows = np.lib.stride_tricks.sliding_window_view(base_idx, L)
+        log_seq = np.log(np.clip(pwm_s, 1e-9, 1.0))[windows, np.arange(L)].sum(axis=1)
         row_scores = seq_weight * log_seq + log_attr
         if not allow_negative_alpha:
             row_scores = np.where(motif_alphas > 0.0, row_scores, -np.inf)
@@ -135,28 +133,6 @@ class TestInformationContent:
         ic = information_content(pwm)
         assert np.all(ic >= -1e-10)
         assert np.all(ic <= 2.0 + 1e-10)
-
-
-# ---------------------------------------------------------------------------
-# template_from_pwm
-# ---------------------------------------------------------------------------
-
-
-class TestTemplateFromPWM:
-    def test_shape(self):
-        assert template_from_pwm(uniform_pwm(6)).shape == (4, 6)
-
-    def test_uniform_pwm_gives_zero_template(self):
-        # IC = 0 everywhere → template should be all zeros
-        T = template_from_pwm(uniform_pwm(6))
-        np.testing.assert_allclose(T, 0.0, atol=1e-10)
-
-    def test_conserved_position_dominates(self):
-        pwm = uniform_pwm(4).copy()
-        pwm[:, 2] = [1.0, 0.0, 0.0, 0.0]  # position 2 fully conserved for A
-        T = template_from_pwm(pwm)
-        # Position 2 should have larger magnitude than degenerate positions
-        assert np.abs(T[:, 2]).sum() > np.abs(T[:, 0]).sum()
 
 
 # ---------------------------------------------------------------------------
@@ -228,32 +204,6 @@ class TestSlidingSqSumsByLength:
         np.testing.assert_allclose(result[0, :3], 8.0)
         np.testing.assert_allclose(result[0, 3:], 0.0)
         np.testing.assert_allclose(result[1], 0.0)
-
-
-class TestSlidingLogPWM:
-    def test_perfect_match_gives_zero(self):
-        # PWM = conserved A; sequence = "AAA"
-        pwm = conserved_pwm(2, base=0)
-        base_idx = np.array([0, 0, 0])  # AAA
-        np.testing.assert_allclose(_sliding_log_pwm(pwm, base_idx), [0.0, 0.0])
-
-    def test_mismatch_penalises(self):
-        pwm = conserved_pwm(2, base=0)
-        match_idx = np.array([0, 0, 0])  # AAA — matches
-        miss_idx = np.array([1, 0, 0])  # CAA — first position misses
-        s_match = _sliding_log_pwm(pwm, match_idx)
-        s_miss = _sliding_log_pwm(pwm, miss_idx)
-        assert s_match[0] > s_miss[0]
-
-    def test_shape(self):
-        assert _sliding_log_pwm(uniform_pwm(4), np.zeros(10, dtype=int)).shape == (7,)
-
-    def test_uniform_pwm_constant(self):
-        # log(0.25) * L * 2 at every position regardless of sequence
-        L = 3
-        result = _sliding_log_pwm(uniform_pwm(L), np.array([0, 1, 2, 3, 0]))
-        expected = np.log(0.25) * L
-        np.testing.assert_allclose(result, expected, rtol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -478,30 +428,19 @@ class TestScoreMatrix:
                         allow_negative_alpha=allow_neg,
                         min_alpha=min_alpha,
                     )
-                    scores_np = np.full_like(scores_auto, -np.inf)
-                    alphas_np = np.zeros_like(alphas_auto)
-                    scores_np[-1] = background_score_track(
-                        attr_map.attributions,
-                        attr_map.base_indices(),
-                        np.log(bg),
-                        1.2,
-                        seq_weight=seq_weight,
-                    )
-                    _score_motif_rows_numpy(
-                        attr_map.attributions,
-                        attr_map.base_indices(),
+                    scores_ref, alphas_ref = score_matrix_reference(
+                        attr_map,
                         motifs,
-                        sigma2,
-                        scores_np,
-                        alphas_np,
+                        sigma2=sigma2,
+                        sigma2_bg=1.2,
                         bg_freqs=bg,
                         pwm_pseudocount=2.0,
                         seq_weight=seq_weight,
                         allow_negative_alpha=allow_neg,
                         min_alpha=min_alpha,
                     )
-                    np.testing.assert_allclose(scores_auto, scores_np, rtol=1e-12, atol=1e-12)
-                    np.testing.assert_allclose(alphas_auto, alphas_np, rtol=1e-12, atol=1e-12)
+                    np.testing.assert_allclose(scores_auto, scores_ref, rtol=1e-12, atol=1e-12)
+                    np.testing.assert_allclose(alphas_auto, alphas_ref, rtol=1e-12, atol=1e-12)
 
     def test_motif_longer_than_sequence(self):
         attr_map = make_attr_map("ACGT")  # N=4

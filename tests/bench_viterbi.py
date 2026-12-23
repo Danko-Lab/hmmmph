@@ -1,4 +1,4 @@
-"""Benchmark scalar, numpy, numba, and length-grouped numba Viterbi kernels.
+"""Benchmark Python, Numba, and length-grouped Numba Viterbi kernels.
 
 Run with:
     uv run python tests/bench_viterbi.py
@@ -9,12 +9,9 @@ import timeit
 import numpy as np
 
 from hmmmph.viterbi import (
-    _USE_NUMBA,
-    _precompute_group_best_motif,
+    _precompute_group_best,
     _viterbi_dp,
     _viterbi_dp_grouped,
-    _viterbi_dp_np,
-    _viterbi_dp_scalar,
     make_decoder_params,
 )
 
@@ -43,15 +40,17 @@ def make_inputs(N: int, lengths: list[int]):
     log_stay = float(np.log(0.5))
     motifs = [DummyMotif(int(L)) for L in lengths]
     params = make_decoder_params(motifs, trans_motif=np.full(K, 0.5 / K))
-    group_best_motif = _precompute_group_best_motif(scores, params)
+    gb_val, gb_mot = _precompute_group_best(
+        scores, params.log_trans, params.group_idx_by_motif, params.unique_lengths.shape[0]
+    )
     scalar_args = scores, alphas, lengths_arr, log_trans, log_stay
     grouped_args = (
         scores,
         alphas,
         params.lengths,
         params.unique_lengths,
-        group_best_motif,
-        params.log_trans,
+        gb_val,
+        gb_mot,
         params.log_stay,
     )
     return scalar_args, grouped_args, params.unique_lengths.shape[0]
@@ -64,39 +63,27 @@ def bench(fn, args, repeat: int = 5, number: int = 3) -> float:
 
 
 def main():
-    print(f"numba available: {_USE_NUMBA}\n")
-
     header = (
         f"{'scenario':<10}  {'N':>6}  {'K':>4}  {'G':>4}  "
-        f"{'scalar-py (ms)':>15}  {'numpy (ms)':>12}  {'np/py':>7}"
+        f"{'scalar-py (ms)':>15}  {'numba (ms)':>12}  {'grouped (ms)':>13}  {'numba/group':>12}"
     )
-    if _USE_NUMBA:
-        header += f"  {'numba (ms)':>12}  {'grouped (ms)':>13}  {'numba/group':>12}"
     print(header)
     print("-" * (len(header) + 2))
 
     for label, p in SCENARIOS:
         args, grouped_args, G = make_inputs(**p)
 
-        t_scalar = bench(_viterbi_dp_scalar, args)
-        t_np = bench(_viterbi_dp_np, args)
+        t_scalar = bench(_viterbi_dp.py_func, args)
+        _viterbi_dp(*args)
+        _viterbi_dp_grouped(*grouped_args)
+        t_numba = bench(_viterbi_dp, args)
+        t_grouped = bench(_viterbi_dp_grouped, grouped_args)
 
-        row = (
+        print(
             f"{label}  {p['N']:>6}  {len(p['lengths']):>4}  {G:>4}  "
-            f"{t_scalar:>15.2f}  {t_np:>12.2f}  {t_scalar / t_np:>6.1f}×"
+            f"{t_scalar:>15.2f}  {t_numba:>12.3f}  {t_grouped:>13.3f}  "
+            f"{t_numba / t_grouped:>11.1f}×"
         )
-
-        if _USE_NUMBA:
-            _viterbi_dp(*args)  # warm up JIT
-            _viterbi_dp_grouped(*grouped_args)
-            t_numba = bench(_viterbi_dp, args)
-            t_grouped = bench(_viterbi_dp_grouped, grouped_args)
-            row += f"  {t_numba:>12.3f}  {t_grouped:>13.3f}  {t_numba / t_grouped:>11.1f}×"
-
-        print(row)
-
-    if not _USE_NUMBA:
-        print("\nInstall numba for compiled timings: uv pip install -e '.[fast]'")
 
 
 if __name__ == "__main__":
