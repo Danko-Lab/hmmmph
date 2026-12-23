@@ -437,6 +437,18 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
             "called motif instance. Values > 0 automatically enable --posteriors."
         ),
     )
+    ann.add_argument(
+        "--min-occupancy",
+        type=float,
+        default=0.0,
+        metavar="PROB",
+        help=(
+            "Minimum mean per-position any-motif posterior occupancy (motif_occupancy) "
+            "in [0, 1] required to retain a called hit. Preserves paralog/shift-ambiguous "
+            "strong sites while filtering background-borderline calls. Values > 0 "
+            "automatically enable --posteriors."
+        ),
+    )
 
 
 def _filter_motifs(
@@ -581,7 +593,12 @@ def _run_annotate(args: argparse.Namespace) -> None:
     min_posterior = float(getattr(args, "min_posterior", 0.0))
     if not (0.0 <= min_posterior <= 1.0):
         raise ValueError(f"--min-posterior must be in [0, 1]; got {min_posterior}")
-    compute_posteriors = bool(getattr(args, "posteriors", False)) or min_posterior > 0.0
+    min_occupancy = float(getattr(args, "min_occupancy", 0.0))
+    if not (0.0 <= min_occupancy <= 1.0):
+        raise ValueError(f"--min-occupancy must be in [0, 1]; got {min_occupancy}")
+    compute_posteriors = (
+        bool(getattr(args, "posteriors", False)) or min_posterior > 0.0 or min_occupancy > 0.0
+    )
 
     has_npz = args.attr is not None or args.ohe is not None
     has_bw = attr_bw is not None or fasta is not None
@@ -843,14 +860,21 @@ def _run_annotate(args: argparse.Namespace) -> None:
             compute_posteriors=compute_posteriors,
         )
 
-    if min_posterior > 0.0:
+    if min_posterior > 0.0 or min_occupancy > 0.0:
         results = [
             (
                 sid,
                 [
                     a
                     for a in anns
-                    if a.posterior_prob is not None and a.posterior_prob >= min_posterior
+                    if (
+                        min_posterior <= 0.0
+                        or (a.posterior_prob is not None and a.posterior_prob >= min_posterior)
+                    )
+                    and (
+                        min_occupancy <= 0.0
+                        or (a.motif_occupancy is not None and a.motif_occupancy >= min_occupancy)
+                    )
                 ],
             )
             for sid, anns in results

@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Streaming chunked `.npz` loader with 2-bit DNA byte-packing (`AttributionBatch`, 4 bases/byte, ~3× peak RSS reduction) and `--crop-width` / `--max-sequences` slicing.
   - Length-bucketed OpenBLAS `float32` `SGEMM` + `nogil` Numba fused Viterbi DP + exact branch-and-bound lazy PWM scoring with shared-memory multi-threading (`--workers`, `--chunk-size`).
   - Single-pass compiled Numba QC evaluation and pure-Python vector SVG rendering (~2–4× faster full-dataset annotation and reporting).
-- **Semi-Markov Forward–Backward posterior probabilities (`--posteriors`, `--min-posterior`)**:
+- **Semi-Markov Forward–Backward posterior probabilities (`--posteriors`, `--min-posterior`, `--min-occupancy`)**:
   - Added compiled length-grouped semi-Markov Forward–Backward inference (`src/hmmmph/viterbi/forward_backward.py`, `ForwardBackwardResult`, `ViterbiDecoder.forward_backward`, `ViterbiDecoder.segment_posteriors`) supporting both `single` and `two_state` backgrounds and length-neutral transitions.
   - Added per-hit `posterior_prob` ($P(\text{motif } m \text{ at } [s, e) \mid X, S)$) and `motif_occupancy` (mean per-position any-motif posterior occupancy across $[s, e)$) to `Annotation`, `GenomicHit`, TSV/genomic exports, and `hmmmph report` (summary table, motif cards, and `motif_report.tsv`).
   - Integrated margin-pruned (`25` nats, $<1.4\times 10^{-11}$ relative path mass) Forward–Backward accumulation into the fused `gaussian_bayes` SGEMM minibatch kernel with bit-for-bit identical Viterbi calls.

@@ -96,6 +96,7 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--sigma2-floor-frac FRAC` | `1.0` | Legacy `--emission-model gaussian` variance floor relative to `sigma2_bg`. |
 | `--posteriors` / `--no-posteriors` | `--no-posteriors` | Run exact semi-Markov forward–backward inference to append `posterior_prob` and `motif_occupancy` columns to output TSVs (and summarize them in `hmmmph report`). |
 | `--min-posterior PROB` | `0.0` | Retain only hits with exact `posterior_prob >= PROB` in `[0, 1]`. Values `> 0` automatically enable `--posteriors`. |
+| `--min-occupancy PROB` | `0.0` | Retain only hits with mean any-motif occupancy `motif_occupancy >= PROB` in `[0, 1]` (preserves paralog/shift-ambiguous strong sites while filtering background noise). Values `> 0` automatically enable `--posteriors`. |
 
 ### Motif Trimming & Quality Filters
 

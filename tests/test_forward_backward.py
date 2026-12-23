@@ -515,6 +515,7 @@ class TestPosteriorIOCliAndReport:
         )
         assert args.posteriors is True
         assert args.min_posterior == 0.5
+        assert args.min_occupancy == 0.0
         _run_annotate(args)
 
         loaded = load_annotations(out_tsv)
@@ -524,6 +525,53 @@ class TestPosteriorIOCliAndReport:
             for a in anns:
                 assert a.posterior_prob is not None and a.posterior_prob >= 0.5
                 assert a.motif_occupancy is not None and a.motif_occupancy >= a.posterior_prob
+
+        # Verify --min-occupancy auto-enables --posteriors and validates bounds
+        out_occ_tsv = tmp_path / "hits_occ.tsv"
+        args_occ = _build_parser().parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5_path),
+                "--attr",
+                str(attr_path),
+                "--ohe",
+                str(ohe_path),
+                "--output",
+                str(out_occ_tsv),
+                "--min-occupancy",
+                "0.8",
+                "--no-revcomp",
+            ]
+        )
+        assert args_occ.posteriors is False
+        assert args_occ.min_occupancy == 0.8
+        _run_annotate(args_occ)
+        loaded_occ = load_annotations(out_occ_tsv)
+        assert len(loaded_occ) == n_seqs
+        for anns in loaded_occ.values():
+            assert len(anns) >= 1
+            for a in anns:
+                assert a.posterior_prob is not None
+                assert a.motif_occupancy is not None and a.motif_occupancy >= 0.8
+
+        args_bad = _build_parser().parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5_path),
+                "--attr",
+                str(attr_path),
+                "--ohe",
+                str(ohe_path),
+                "--output",
+                str(tmp_path / "bad.tsv"),
+                "--min-occupancy",
+                "1.5",
+            ]
+        )
+        with pytest.raises(ValueError, match="--min-occupancy"):
+            _run_annotate(args_bad)
 
         # Verify report surfaces posterior columns in HTML and companion TSV
         rep_html = tmp_path / "report.html"
