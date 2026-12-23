@@ -10,8 +10,8 @@ The implemented system is the redesigned semi-Markov HMM over joint (sequence, a
 - Default `--emission-model gaussian_bayes` shares variance across motifs and active background and marginalizes positive amplitude $\alpha > 0$ analytically under an empirical truncated-normal prior fitted from TF-MoDISco seqlets (with heavy-tailed `student_t` and legacy plug-in MLE `gaussian` also available).
 
 Current architecture, CLI surface, calibration defaults, and benchmarks live in
-`notes/implementation_plan.md`, `notes/architecture_review_and_redesign.md`, and
-`notes/k562_benchmark_results.md`. Keep this file as early design history rather than an
+[`docs/architecture.md`](../docs/architecture.md), [`docs/model-and-calibration.md`](../docs/model-and-calibration.md), and
+[`docs/benchmarks.md`](../docs/benchmarks.md). Keep this file as early design history rather than an
 operational handoff.
 
 ---

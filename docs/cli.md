@@ -1,0 +1,162 @@
+# CLI Reference
+
+`hmmmph` provides two subcommands:
+
+- `hmmmph annotate` — calibrate the semi-Markov HMM from TF-MoDISco seqlets and attribution maps, then decode non-overlapping motif instances.
+- `hmmmph report` — generate a self-contained HTML QC report (plus optional companion TSVs and hit-centered BigWig/`.npz` signal metaplots).
+
+---
+
+## `hmmmph annotate`
+
+### Recommended Presets
+
+1. **Balanced general-purpose default** (`gaussian_bayes` + `hybrid` + `two_state`): best overall balance across count and profile heads and projected + hypothetical reconstruction.
+   ```bash
+   hmmmph annotate \
+     --motifs motifs.h5 \
+     --attr attr.npz \
+     --ohe ohe.npz \
+     --output hits_hybrid.tsv \
+     --workers 8 --chunk-size 250 --verbose
+   ```
+
+2. **High-precision / low-FPR pick** (`gaussian_bayes` + `projected` + `two_state`): add `--attr-mode projected`. Achieves nearly identical seqlet recall, the highest profile projected $R^2$ and CWM cosine similarity, **4–6× lower shuffled-null FPR (<1 hit/kb)**, and ~30% faster decoding. Also works directly when `--attr` contains OHE-masked projected scores.
+   ```bash
+   hmmmph annotate \
+     --motifs motifs.h5 \
+     --attr attr.npz \
+     --ohe ohe.npz \
+     --attr-mode projected \
+     --output hits_projected.tsv \
+     --workers 8 --chunk-size 250 --verbose
+   ```
+
+3. **Excluding low-SNR repeat elements:** raise `--min-snr` (e.g., `--min-snr 0.25`) to filter out weak, flanking repeat patterns (such as Alu copies) while retaining active core TFs and transcribed elements.
+
+### Required Arguments
+
+| Flag | Description |
+| --- | --- |
+| `--motifs MOTIFS_H5` | TF-MoDISco HDF5 file (`pos_patterns`, `neg_patterns`). |
+| `--attr ATTR_NPZ` | Attribution maps `.npz`, shape `(n, 4, N)` (dense hypothetical contributions for `hybrid`/`hypothetical`, or projected scores for `projected`). |
+| `--ohe OHE_NPZ` | One-hot encoded sequences `.npz`, shape `(n, 4, N)` (`A, C, G, T`). |
+| `--output OUT_TSV` | Output annotation TSV path. |
+
+### Dataset Slicing & Performance
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--pattern-groups GROUP [...]` | `pos_patterns neg_patterns` | HDF5 groups to load motifs from. |
+| `--indices IDX [...]` | `None` | Annotate a specific subset of 0-based sequence indices. |
+| `--max-sequences N` | `None` | Cap leading sequences loaded from `--attr`/`--ohe`. |
+| `--crop-width W` | `None` | Central crop width (e.g., `1000` for 2,114 bp BPNet windows matching TF-MoDISco seqlets). |
+| `--workers N` | `1` | Shared-memory worker threads (GIL-free Numba + single-threaded OpenBLAS per worker). |
+| `--chunk-size N` | `None` | Sequences per worker task when `--workers > 1` (e.g., `250`). |
+| `--verbose` | `False` | Print progress bar, stage timings, and peak RSS. |
+
+### Emission, Background & Transition Model
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--emission-model` | `gaussian_bayes` | `gaussian_bayes` (shared-variance marginalized truncated-normal $\alpha > 0$), `student_t` (heavy-tailed Log-Normal $\alpha > 0$), or `gaussian` (legacy plug-in MLE). |
+| `--attr-mode` | `hybrid` | `hybrid` (projected `contrib_scores` + 4-channel `hypothetical_contribs`), `projected`, or `hypothetical`. |
+| `--hybrid-proj-weight W` | `0.5` | Weight on the projected channel in `--attr-mode hybrid`. |
+| `--background-model` | `two_state` | `two_state` (`bg_quiet` + sticky `bg_active`) or `single`. |
+| `--active-bg-quantile Q` | `80.0` | Upper quantile of background window variance calibrating `bg_active`; raise to call fewer, stronger hits. |
+| `--student-t-df NU` | `4.0` | Degrees of freedom for `--emission-model student_t`. |
+| `--revcomp` / `--no-revcomp` | `--revcomp` | Include reverse-complement motif states. |
+| `--prior-mode` | `seqlet` | `seqlet` (smoothed TF-MoDISco seqlet counts) or `uniform`. |
+| `--expected-gap BP` | `20.0` | Expected background bp between motif hits (sets total transition mass `1 / expected_gap`). |
+| `--length-neutral-transitions` / `--no-length-neutral-transitions` | enabled | Compensate geometric background self-transition cost across motif lengths. |
+| `--seq-weight W` | `0.25` | Weight on sequence log-likelihood ratio vs. attribution log-likelihood. |
+| `--seq-weight-cap-len BP` | `10.0` | Cap sequence LLR scaling for motifs longer than `BP` (`0` disables). |
+| `--pwm-pseudocount C` | `1.0` | Dirichlet pseudocount for PWM smoothing. |
+| `--uniform-bg-freqs` | `False` | Use uniform `0.25` base frequencies instead of empirical `--ohe` frequencies. |
+| `--min-alpha A` | `0.0` | Minimum allowed amplitude enforced inside emission scoring. |
+| `--keep-negative-alpha` | `False` | Allow $\alpha \le 0$ placements during decoding (disallowed by default). |
+| `--sigma2-floor-frac FRAC` | `1.0` | Legacy `--emission-model gaussian` variance floor relative to `sigma2_bg`. |
+
+### Motif Trimming & Quality Filters
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--decode-cwm-trim-threshold FRAC` | `0.3` | Trim padded TF-MoDISco flanks to CWM/contrib support before filtering & decoding (`0.0` disables). |
+| `--sigma2-cwm-trim-threshold FRAC` | `None` | Optional override for `sigma2` calibration trimming only. |
+| `--min-snr VAL` | `0.05` | Drop motifs with $\|F\|_F^2 / (4 L \sigma^2)$ below threshold (raise to e.g. `0.25` to drop low-SNR repeats). |
+| `--min-mean-ic BITS` | `0.4` | Drop low-IC diffuse patterns by trimmed mean PWM IC (`0` disables). |
+| `--min-seqlet-cosine VAL` | `0.4` | Drop incoherent clusters by median per-seqlet cosine similarity to the motif CWM (`0` disables). |
+| `--min-informative-cols N` | `0` | Require at least `N` columns above `--informative-ic-threshold`. |
+| `--informative-ic-threshold BITS` | `0.5` | Column IC threshold used with `--min-informative-cols`. |
+
+### Output Format (`annotations.tsv`)
+
+Tab-separated file with one row per called motif instance (sequences with zero hits are omitted):
+
+```text
+sequence_id	motif_name	strand	start	end	alpha	log_score
+```
+
+- `sequence_id`: 0-based index of the sequence in `--attr`/`--ohe` (matching original indices if `--indices` was passed).
+- `motif_name`: canonical TF-MoDISco pattern name (e.g., `pos_pattern_0`, `neg_pattern_1`).
+- `strand`: `+` (forward) or `-` (reverse complement).
+- `start`, `end`: 0-based half-open `[start, end)` coordinates within the decoded (possibly cropped) window.
+- `alpha`: estimated motif amplitude ($\alpha > 0$).
+- `log_score`: motif emission log-likelihood at `[start, end)`.
+
+---
+
+## `hmmmph report`
+
+### Usage Examples
+
+```bash
+# Minimal report (hit vs. seqlet counts, logos, alpha & hit-density histograms, co-occurrence)
+hmmmph report \
+  --annotations annotations.tsv \
+  --motifs motifs.h5 \
+  --output report.html
+
+# Full QC report + stranded PRO-cap BigWig metaplots + companion TSVs
+hmmmph report \
+  --annotations annotations.tsv \
+  --motifs motifs.h5 \
+  --attr attr.npz --ohe ohe.npz --crop-width 1000 \
+  --signal-plus sample_pl.bigWig --signal-minus sample_mn.bigWig \
+  --regions-npz regions.npz \
+  --signal-label "PRO-cap signal" --metaplot-flank 100 \
+  --tsv-dir report_tsvs/ \
+  --output report_procap.html
+
+# Full QC report + unstranded ATAC-seq/ChIP-seq BigWig metaplots
+hmmmph report \
+  --annotations annotations.tsv \
+  --motifs motifs.h5 \
+  --attr attr.npz --ohe ohe.npz \
+  --signal sample_atac.bigWig --regions-bed peaks.narrowPeak.gz --region-width 2114 \
+  --signal-label "ATAC-seq signal" \
+  --output report_atac.html
+```
+
+### Arguments
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--annotations ANNOTATIONS_TSV` | *(required)* | TSV produced by `hmmmph annotate`. |
+| `--motifs MOTIFS_H5` | *(required)* | TF-MoDISco HDF5 file used during annotation. |
+| `--output REPORT_HTML` | *(required)* | Output self-contained HTML report path. |
+| `--attr ATTR_NPZ`, `--ohe OHE_NPZ` | `None` | Enable full attribution & seqlet QC (recall, $R^2$, empirical Hit CWMs, CWM similarity). |
+| `--n-seqs N` | inferred | Total evaluated sequences (including sequences with 0 hits) when `--attr`/`--ohe` are omitted. |
+| `--tsv-dir DIR` | `None` | Write companion `motif_report.tsv` and `motif_occurrences.tsv` tables. |
+| `--signal SIGNAL_BW` | `None` | Unstranded BigWig (ATAC-seq, DNase-seq, ChIP-seq) for metaplots. |
+| `--signal-plus PLUS_BW`, `--signal-minus MINUS_BW` | `None` | Stranded BigWig pair (PRO-cap, PRO-seq, CAGE) for sense/antisense metaplots. |
+| `--signal-npz SIGNAL_NPZ` (`--signal-npz-key KEY`) | `None` | Pre-extracted signal array `(n, N)` / `(n, 1, N)` (unstranded) or `(n, 2, N)` (stranded). |
+| `--regions-npz REGIONS_NPZ` | `None` | Fi-NeMo `regions.npz` providing `(chr, start)` genomic anchors for BigWig metaplots. |
+| `--regions-bed REGIONS_BED` (`--region-width W`) | `None` | BED / `narrowPeak(.gz)` genomic anchors (optional `--region-width` centers on peak summits). |
+| `--crop-offset BP` | auto-inferred | Base-pair offset from region start to annotation window start (inferred from `--attr` + `--crop-width` when omitted). |
+| `--metaplot-flank BP` | `100` | Half-window flank around each hit center. |
+| `--metaplot-max-hits N` | `5000` | Max hits sampled per motif for metaplot aggregation. |
+| `--signal-label LABEL` | `None` | Y-axis label on metaplot figures. |
+| `--workers N` | `4` | Threads used for BigWig metaplot I/O via `figwig`. |
+
+Dataset slicing flags (`--pattern-groups`, `--indices`, `--max-sequences`, `--crop-width`, `--decode-cwm-trim-threshold`, `--verbose`) match `hmmmph annotate`.

@@ -58,8 +58,10 @@ hmmmph = "hmmmph.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Danko-Lab/hmmmph"
+Documentation = "https://github.com/Danko-Lab/hmmmph/tree/main/docs"
 Repository = "https://github.com/Danko-Lab/hmmmph"
 Issues = "https://github.com/Danko-Lab/hmmmph/issues"
+Changelog = "https://github.com/Danko-Lab/hmmmph/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hmmmph"]
@@ -69,6 +71,7 @@ include = [
     "/src",
     "/tests",
     "/README.md",
+    "/CHANGELOG.md",
     "/LICENSE",
     "/pyproject.toml",
 ]
