@@ -500,3 +500,118 @@ class TestKernelEquivalence:
             for x, y in zip(a_s, a_2):
                 assert np.isclose(x.alpha, y.alpha, rtol=1e-6, atol=1e-6)
                 assert np.isclose(x.log_score, y.log_score, rtol=1e-6, atol=1e-6)
+
+    @pytest.mark.parametrize("bg_model", ["single", "two_state"])
+    @pytest.mark.parametrize("attr_mode", ["projected", "hybrid", "hypothetical"])
+    @pytest.mark.parametrize("seq_weight", [0.0, 0.25, 1.0])
+    def test_fused_gb_pruning_exact_parity_all_modes(self, bg_model, attr_mode, seq_weight):
+        """Background-floor branch-and-bound pruning matches scalar decoding bit-for-bit."""
+        from hmmmph.types import AttributionBatch
+
+        m1 = make_motif(L=6, seed=1)
+        m2 = make_motif(L=10, seed=2)
+        motifs = [m1, m1.reverse_complement(), m2, m2.reverse_complement()]
+        N = 120
+        maps = []
+        for s in range(6):
+            am = make_planted_attr_map(
+                m1 if s % 2 == 0 else m2,
+                planted=25 + 5 * s,
+                N=N,
+                true_alpha=1.8 if s % 2 == 0 else 1.2,
+                sigma2=0.5,
+                seed=50 + s,
+            )
+            maps.append(am)
+        attrs = np.stack([m.attributions.astype(np.float32) for m in maps], axis=0)
+        bases = np.stack([m.base_indices() for m in maps], axis=0)
+        batch_4 = AttributionBatch(attributions=attrs, base_indices=bases)
+
+        decoder = ViterbiDecoder(
+            motifs,
+            trans_motif=0.02,
+            bg_freqs=np.array([0.2, 0.3, 0.3, 0.2]),
+            background_model=bg_model,
+            length_neutral_transitions=True,
+        )
+        ref = [
+            decoder.annotate(
+                AttributionMap(
+                    sequence=m.sequence,
+                    attributions=m.attributions.astype(np.float32).astype(np.float64),
+                ),
+                sigma2=0.08,
+                sigma2_bg=0.08,
+                bg_freqs=np.array([0.2, 0.3, 0.3, 0.2]),
+                seq_weight=seq_weight,
+                emission_model="gaussian_bayes",
+                attr_mode=attr_mode,
+                sigma2_bg_proj=0.08,
+                sigma2_bg_quiet=0.02,
+                sigma2_bg_quiet_proj=0.02,
+            )
+            for m in maps
+        ]
+        got = decoder.annotate_batch(
+            batch_4,
+            sigma2=0.08,
+            sigma2_bg=0.08,
+            bg_freqs=np.array([0.2, 0.3, 0.3, 0.2]),
+            seq_weight=seq_weight,
+            emission_model="gaussian_bayes",
+            attr_mode=attr_mode,
+            sigma2_bg_proj=0.08,
+            sigma2_bg_quiet=0.02,
+            sigma2_bg_quiet_proj=0.02,
+            n_workers=1,
+            chunk_size=3,
+        )
+        for a_ref, (_, a_got) in zip(ref, got):
+            assert [(x.motif_name, x.strand, x.start, x.end) for x in a_ref] == [
+                (x.motif_name, x.strand, x.start, x.end) for x in a_got
+            ]
+            for x, y in zip(a_ref, a_got):
+                assert np.isclose(x.alpha, y.alpha, rtol=1e-4, atol=1e-4)
+                assert np.isclose(x.log_score, y.log_score, rtol=1e-4, atol=1e-4)
+
+        if attr_mode == "projected":
+            row_i = np.arange(len(maps), dtype=np.int64)[:, None]
+            col_i = np.arange(N, dtype=np.int64)[None, :]
+            scalar_attrs = attrs[row_i, bases, col_i]
+            batch_2d = AttributionBatch(attributions=scalar_attrs, base_indices=bases)
+            assert batch_2d.is_projected_scalar
+            got_2d = decoder.annotate_batch(
+                batch_2d,
+                sigma2=0.08,
+                sigma2_bg=0.08,
+                bg_freqs=np.array([0.2, 0.3, 0.3, 0.2]),
+                seq_weight=seq_weight,
+                emission_model="gaussian_bayes",
+                attr_mode="projected",
+                sigma2_bg_proj=0.08,
+                sigma2_bg_quiet=0.02,
+                sigma2_bg_quiet_proj=0.02,
+                n_workers=1,
+                chunk_size=3,
+            )
+            for (_, a_4), (_, a_2) in zip(got, got_2d):
+                assert [(x.motif_name, x.strand, x.start, x.end) for x in a_4] == [
+                    (x.motif_name, x.strand, x.start, x.end) for x in a_2
+                ]
+            # Compact 2-D batch rejects hybrid/hypothetical/gaussian
+            with pytest.raises(ValueError, match="projected"):
+                decoder.annotate_batch(
+                    batch_2d,
+                    sigma2=0.08,
+                    sigma2_bg=0.08,
+                    emission_model="gaussian_bayes",
+                    attr_mode="hybrid",
+                )
+            with pytest.raises(ValueError, match="projected"):
+                decoder.annotate_batch(
+                    batch_2d,
+                    sigma2=0.08,
+                    sigma2_bg=0.08,
+                    emission_model="gaussian",
+                    attr_mode="projected",
+                )

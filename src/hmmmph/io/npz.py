@@ -62,6 +62,50 @@ def _pack_ohe_chunk_2bit(
             out_packed[dst_row, b_idx] = byte_val
 
 
+@numba.njit(cache=True, nogil=True)
+def _pack_ohe_and_project_chunk(
+    attr_chunk: np.ndarray,
+    ohe_chunk: np.ndarray,
+    offset: int,
+    out_len: int,
+    out_attr: np.ndarray,
+    out_packed: np.ndarray,
+    out_row_start: int,
+) -> None:
+    """Fused OHE 2-bit packing + observed-base scalar projection into ``(n, out_len)``."""
+    B = ohe_chunk.shape[0]
+    n_bytes = (out_len + 3) >> 2
+    for i in range(B):
+        dst_row = out_row_start + i
+        for b_idx in range(n_bytes):
+            byte_val = 0
+            dst_base = b_idx << 2
+            base_pos = offset + dst_base
+            rem = out_len - dst_base
+            if rem > 4:
+                rem = 4
+            for r in range(rem):
+                p = base_pos + r
+                v0 = ohe_chunk[i, 0, p]
+                v1 = ohe_chunk[i, 1, p]
+                v2 = ohe_chunk[i, 2, p]
+                v3 = ohe_chunk[i, 3, p]
+                best_b = 0
+                best_v = v0
+                if v1 > best_v:
+                    best_v = v1
+                    best_b = 1
+                if v2 > best_v:
+                    best_v = v2
+                    best_b = 2
+                if v3 > best_v:
+                    best_v = v3
+                    best_b = 3
+                byte_val |= best_b << (r << 1)
+                out_attr[dst_row, dst_base + r] = attr_chunk[i, best_b, p]
+            out_packed[dst_row, b_idx] = byte_val
+
+
 def _read_exact(fh: IO[bytes], n_bytes: int) -> bytes:
     """Read exactly *n_bytes* from a binary stream (handling short ZipExtFile reads)."""
     if n_bytes <= 0:
@@ -273,13 +317,15 @@ def load_attribution_batch(
     warn_projected: bool = True,
     dtype: np.dtype | type = np.float32,
     chunk_rows: int = 2048,
+    projected_only: bool = False,
 ) -> AttributionBatch:
     """Load attribution maps into a compact contiguous :class:`AttributionBatch`.
 
     Streams chunks directly from ``.npz`` zip archives when *indices* is ``None``,
-    cropping on the fly into a single pre-allocated ``(n, 4, L)`` array (default
-    ``float32``) and 2-bit packed base array. This avoids materializing full
-    uncropped arrays, ``float64`` copies, or per-sequence Python strings.
+    cropping on the fly into a single pre-allocated ``(n, 4, L)`` array (or
+    2-D ``(n, L)`` observed-base scalar array when *projected_only* is True) and
+    2-bit packed base array. This avoids materializing full uncropped arrays,
+    ``float64`` copies, or per-sequence Python strings.
     """
     out_dtype = np.dtype(dtype)
     p_attr = Path(attr_path)
@@ -302,13 +348,55 @@ def load_attribution_batch(
                     )
                     offset, out_len = _resolve_crop_bounds(seq_len, crop_width)
 
-                    out_attr = np.empty((n_out, 4, out_len), dtype=out_dtype)
                     out_packed = np.empty((n_out, (out_len + 3) >> 2), dtype=np.uint8)
-
                     row_elems = 4 * seq_len
                     a_row_bytes = row_elems * dtype_a.itemsize
                     o_row_bytes = row_elems * dtype_o.itemsize
                     step = max(1, int(chunk_rows))
+
+                    if projected_only:
+                        out_attr = np.empty((n_out, out_len), dtype=out_dtype)
+                        need_cast_a = dtype_a == np.float16
+                        need_cast_o = dtype_o == np.float16
+                        a_numba_dtype = out_dtype if need_cast_a else dtype_a
+                        o_numba_dtype = np.float32 if need_cast_o else dtype_o
+                        if n_out > 0:
+                            _pack_ohe_and_project_chunk(
+                                np.zeros((1, 4, seq_len), dtype=a_numba_dtype),
+                                np.zeros((1, 4, seq_len), dtype=o_numba_dtype),
+                                offset,
+                                out_len,
+                                out_attr[:1],
+                                out_packed[:1],
+                                0,
+                            )
+                        with ThreadPoolExecutor(max_workers=2) as io_pool:
+                            pos = 0
+                            while pos < n_out:
+                                take = min(step, n_out - pos)
+                                f_a = io_pool.submit(_read_exact, fh_attr, take * a_row_bytes)
+                                f_o = io_pool.submit(_read_exact, fh_ohe, take * o_row_bytes)
+                                chunk_a = np.frombuffer(f_a.result(), dtype=dtype_a).reshape(
+                                    (take, 4, seq_len)
+                                )
+                                chunk_o = np.frombuffer(f_o.result(), dtype=dtype_o).reshape(
+                                    (take, 4, seq_len)
+                                )
+                                if need_cast_a:
+                                    chunk_a = chunk_a.astype(a_numba_dtype, copy=False)
+                                if need_cast_o:
+                                    chunk_o = chunk_o.astype(o_numba_dtype, copy=False)
+                                _pack_ohe_and_project_chunk(
+                                    chunk_a, chunk_o, offset, out_len, out_attr, out_packed, pos
+                                )
+                                pos += take
+                        return AttributionBatch(
+                            attributions=out_attr,
+                            packed_bases=out_packed,
+                            sequence_ids=[str(i) for i in range(n_out)],
+                        )
+
+                    out_attr = np.empty((n_out, 4, out_len), dtype=out_dtype)
                     first_attr_sample: list[np.ndarray] = []
                     first_ohe_sample: list[np.ndarray] = []
 
@@ -399,11 +487,21 @@ def load_attribution_batch(
         attr_data = attr_data[:, :, offset : offset + out_len]
         ohe_data = ohe_data[:, :, offset : offset + out_len]
 
-    if warn_projected:
+    if warn_projected and not projected_only:
         _warn_if_projected(attr_path, attr_data, ohe_data)
 
-    out_attr = np.ascontiguousarray(attr_data, dtype=out_dtype)
-    out_packed = pack_bases_2bit(ohe_data.argmax(axis=1).astype(np.uint8, copy=False))
+    bases = ohe_data.argmax(axis=1).astype(np.uint8, copy=False)
+    out_packed = pack_bases_2bit(bases)
+    if projected_only:
+        n_rows, _, n_cols = attr_data.shape
+        if n_rows == 0 or n_cols == 0:
+            out_attr = np.zeros((n_rows, n_cols), dtype=out_dtype)
+        else:
+            row_idx = np.arange(n_rows, dtype=np.int64)[:, None]
+            col_idx = np.arange(n_cols, dtype=np.int64)[None, :]
+            out_attr = np.ascontiguousarray(attr_data[row_idx, bases, col_idx], dtype=out_dtype)
+    else:
+        out_attr = np.ascontiguousarray(attr_data, dtype=out_dtype)
     return AttributionBatch(
         attributions=out_attr,
         packed_bases=out_packed,

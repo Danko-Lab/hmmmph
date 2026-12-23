@@ -283,7 +283,11 @@ def _reconstruct_sequence(
                 dot = float(np.sum(ti[:, os - si : oe - si] * tj[:, os - sj : oe - sj]))
                 gram[i, j] = dot
                 gram[j, i] = dot
-    coeffs = np.linalg.lstsq(gram, rhs, rcond=None)[0]
+    try:
+        coeffs = np.linalg.lstsq(gram, rhs, rcond=None)[0]
+    except np.linalg.LinAlgError:
+        ridge = 1e-6 * max(1.0, float(np.max(np.diag(gram))))
+        coeffs = np.linalg.solve(gram + ridge * np.eye(M, dtype=np.float64), rhs)
     coeffs = np.maximum(coeffs, 0.0)
     for (s, e, tmpl, _), c in zip(placed, coeffs):
         recon[:, s:e] += float(c) * tmpl
@@ -298,6 +302,16 @@ def _as_eval_arrays(
     seq_ids = _resolve_seq_ids(attr_maps, sequence_ids)
     if isinstance(attr_maps, AttributionBatch):
         seq_lens = np.full(attr_maps.n_sequences, attr_maps.seq_len, dtype=np.int64)
+        if attr_maps.is_projected_scalar:
+            n_s = attr_maps.n_sequences
+            L = attr_maps.seq_len
+            attr_4 = np.zeros((n_s, 4, L), dtype=attr_maps.attributions.dtype)
+            if n_s > 0 and L > 0:
+                bases = attr_maps.base_indices
+                rows = np.arange(n_s, dtype=np.int64)[:, None]
+                cols = np.arange(L, dtype=np.int64)[None, :]
+                attr_4[rows, bases, cols] = attr_maps.attributions
+            return attr_4, attr_maps.packed_bases, seq_lens, seq_ids
         return attr_maps.attributions, attr_maps.packed_bases, seq_lens, seq_ids
 
     n_seqs = len(attr_maps)

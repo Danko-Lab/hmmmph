@@ -239,13 +239,15 @@ def load_attribution_batch_from_bigwig(
     max_examples: int | None = None,
     n_jobs: int = 4,
     dtype: np.dtype | type = np.float32,
+    projected_only: bool = False,
 ) -> AttributionBatch:
     """Load projected attribution maps from a contribution BigWig and indexed FASTA.
 
     Reads 2-bit DNA sequences from *fasta_path* (using ``<fasta>.fai`` when
     present) and scalar observed-base attribution tracks from *attr_bw* via
-    ``figwig``, scattering each position's scalar score into its observed base
-    channel in a compact ``(n, 4, window_len)`` :class:`AttributionBatch`.
+    ``figwig``. When *projected_only* is True, stores scalar observed-base scores
+    directly in a compact 2-D ``(n, window_len)`` :class:`AttributionBatch`
+    (4× smaller memory footprint); otherwise scatters into ``(n, 4, window_len)``.
     """
     if window_len <= 0:
         raise ValueError(f"window_len must be positive; got {window_len}")
@@ -272,8 +274,9 @@ def load_attribution_batch_from_bigwig(
     n_seqs = len(selected_sids)
     n_bytes = (window_len + 3) >> 2
     if n_seqs == 0:
+        empty_shape = (0, window_len) if projected_only else (0, 4, window_len)
         return AttributionBatch(
-            attributions=np.zeros((0, 4, window_len), dtype=out_dtype),
+            attributions=np.zeros(empty_shape, dtype=out_dtype),
             packed_bases=np.zeros((0, n_bytes), dtype=np.uint8),
             sequence_ids=[],
         )
@@ -320,13 +323,14 @@ def load_attribution_batch_from_bigwig(
             valid_mask[i, dst_lo:dst_hi] = _ASCII_VALID[arr]
 
     packed_bases = pack_bases_2bit(base_indices)
+    if projected_only:
+        del base_indices
 
     from figwig import BigWigReader, read_bigwig
 
     reader = BigWigReader(attr_bw)
     bw_chroms = reader.chrom_sizes
 
-    scalar_attr = np.zeros((n_seqs, window_len), dtype=np.float32)
     in_rows: list[int] = []
     in_chroms: list[str] = []
     in_starts: list[int] = []
@@ -347,7 +351,7 @@ def load_attribution_batch_from_bigwig(
             if rs < re:
                 clipped_rows.append((i, chrom, rs, re - rs, rs - s))
 
-    if in_rows:
+    if len(in_rows) == n_seqs:
         vals = read_bigwig(
             reader,
             in_chroms,
@@ -356,11 +360,21 @@ def load_attribution_batch_from_bigwig(
             n_jobs=max(1, int(n_jobs)),
             missing=0.0,
         )
-        vals_arr = np.nan_to_num(np.asarray(vals, dtype=np.float32), nan=0.0)
-        if len(in_rows) == n_seqs:
-            scalar_attr = vals_arr
-        else:
-            scalar_attr[np.asarray(in_rows, dtype=np.int64)] = vals_arr
+        scalar_attr = np.nan_to_num(np.asarray(vals, dtype=np.float32), nan=0.0, copy=False)
+    else:
+        scalar_attr = np.zeros((n_seqs, window_len), dtype=np.float32)
+        if in_rows:
+            vals = read_bigwig(
+                reader,
+                in_chroms,
+                in_starts,
+                width=window_len,
+                n_jobs=max(1, int(n_jobs)),
+                missing=0.0,
+            )
+            scalar_attr[np.asarray(in_rows, dtype=np.int64)] = np.nan_to_num(
+                np.asarray(vals, dtype=np.float32), nan=0.0, copy=False
+            )
 
     for i, chrom, rs, sub_w, dst_lo in clipped_rows:
         sub = read_bigwig(reader, [chrom], [rs], width=sub_w, n_jobs=1, missing=0.0)
@@ -370,6 +384,14 @@ def load_attribution_batch_from_bigwig(
 
     # Zero out positions where FASTA base is N or out-of-bounds (matches OHE-masked .npz)
     scalar_attr[~valid_mask] = 0.0
+    del valid_mask
+
+    if projected_only:
+        return AttributionBatch(
+            attributions=np.ascontiguousarray(scalar_attr, dtype=out_dtype),
+            packed_bases=packed_bases,
+            sequence_ids=selected_sids,
+        )
 
     attr_4 = np.zeros((n_seqs, 4, window_len), dtype=out_dtype)
     row_idx = np.arange(n_seqs, dtype=np.int64)[:, None]
