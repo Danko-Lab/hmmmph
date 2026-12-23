@@ -12,17 +12,20 @@ Given a TF-MoDISco HDF5 motif library and sequence attribution maps (`(n, 4, N)`
 
 ## Installation
 
-```bash
-pip install hmmmph
-```
-
-Or with [uv](https://docs.astral.sh/uv/):
+Requires Python 3.11–3.14. We recommend installing with [uv](https://docs.astral.sh/uv/):
 
 ```bash
+# Install as a standalone CLI tool
+uv tool install hmmmph
+
+# Or add to a uv-managed project
 uv add hmmmph
+
+# Or install into an active virtual environment
+uv pip install hmmmph
 ```
 
-Requires Python 3.11–3.14. For editable/development installation, testing, and linting, see [CONTRIBUTING.md](CONTRIBUTING.md).
+Standard `pip` is also supported (`pip install hmmmph`). For editable/development installation, testing, and linting, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Quick Start
 
