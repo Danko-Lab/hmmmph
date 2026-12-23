@@ -78,19 +78,19 @@ def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
         "--signal",
         default=None,
         metavar="SIGNAL_BW",
-        help="Unstranded assay BigWig (e.g. ATAC-seq, DNase-seq, ChIP-seq) for metaplots.",
+        help="Unstranded assay BigWig (e.g. ATAC-seq, DNase-seq) for metaplots.",
     )
     rep.add_argument(
         "--signal-plus",
         default=None,
         metavar="PLUS_BW",
-        help="Plus-strand assay BigWig (pair with --signal-minus, e.g. PRO-cap / PRO-seq).",
+        help="Plus-strand BigWig (pair with --signal-minus, e.g. PRO-cap, ChIP-seq, ChIP-nexus).",
     )
     rep.add_argument(
         "--signal-minus",
         default=None,
         metavar="MINUS_BW",
-        help="Minus-strand assay BigWig (pair with --signal-plus, e.g. PRO-cap / PRO-seq).",
+        help="Minus-strand BigWig (pair with --signal-plus, e.g. PRO-cap, ChIP-seq, ChIP-nexus).",
     )
     rep.add_argument(
         "--signal-npz",

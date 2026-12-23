@@ -1,6 +1,6 @@
 # hmmmph 😤
 
-**Hidden Markov Model Motif Phinder** — a fast Python library and CLI for annotating deep learning attribution maps (e.g., BPNet, ChromBPNet) with curated transcription factor (TF) binding motifs using an exact semi-Markov HMM.
+**Hidden Markov Model Motif Phinder** — a fast Python library and CLI for annotating deep learning attribution maps (e.g., BPNet, ChromBPNet, ProCapNet, ReporterNet, Cherimoya) with curated transcription factor (TF) binding motifs using an exact semi-Markov HMM.
 
 ## Overview
 
@@ -59,7 +59,7 @@ Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand
 ### 2. Generate an HTML QC report (`hmmmph report`)
 
 ```bash
-# Full QC report + stranded PRO-cap BigWig metaplots + companion TSVs
+# Full QC report + stranded BigWig metaplots (e.g., PRO-cap, ChIP-seq / ChIP-nexus) + companion TSVs
 hmmmph report \
   --annotations annotations.tsv \
   --motifs motifs.h5 \
@@ -70,7 +70,7 @@ hmmmph report \
   --tsv-dir report_tsvs/ \
   --output report.html
 
-# Unstranded assay (ATAC-seq / DNase-seq / ChIP-seq)
+# Unstranded assay (ATAC-seq / DNase-seq)
 hmmmph report \
   --annotations annotations.tsv \
   --motifs motifs.h5 \

@@ -19,7 +19,7 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
   - Implement semi-Markov forward–backward inference to compute per-hit posterior probabilities and top-2 motif ambiguity ratios (soft confidence scores complementing Viterbi `log_score` and `alpha`).
   - Enable optional EM refinement of transition priors and background variance scales on unlabeled datasets without TF-MoDISco seqlet windows.
 - **Cross-assay validation & calibration presets**
-  - Benchmark and document recommended settings across additional sequence-to-function assays beyond PRO-cap BPNet — including ATAC-seq / ChromBPNet, ChIP-nexus / ChIP-seq BPNet, DNase-seq, and RNA-binding / splicing models.
+  - Benchmark and document recommended settings across additional sequence-to-function assays and models beyond PRO-cap BPNet — including ATAC-seq / ChromBPNet, ChIP-nexus / ChIP-seq BPNet, ProCapNet, ReporterNet, Cherimoya, DNase-seq, and RNA-binding / splicing models.
 
 ---
 

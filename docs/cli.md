@@ -117,7 +117,7 @@ hmmmph report \
   --motifs motifs.h5 \
   --output report.html
 
-# Full QC report + stranded PRO-cap BigWig metaplots + companion TSVs
+# Full QC report + stranded BigWig metaplots (PRO-cap / ChIP-seq / ChIP-nexus) + companion TSVs
 hmmmph report \
   --annotations annotations.tsv \
   --motifs motifs.h5 \
@@ -128,7 +128,7 @@ hmmmph report \
   --tsv-dir report_tsvs/ \
   --output report_procap.html
 
-# Full QC report + unstranded ATAC-seq/ChIP-seq BigWig metaplots
+# Full QC report + unstranded ATAC-seq/DNase-seq BigWig metaplots
 hmmmph report \
   --annotations annotations.tsv \
   --motifs motifs.h5 \
@@ -148,8 +148,8 @@ hmmmph report \
 | `--attr ATTR_NPZ`, `--ohe OHE_NPZ` | `None` | Enable full attribution & seqlet QC (recall, $R^2$, empirical Hit CWMs, CWM similarity). |
 | `--n-seqs N` | inferred | Total evaluated sequences (including sequences with 0 hits) when `--attr`/`--ohe` are omitted. |
 | `--tsv-dir DIR` | `None` | Write companion `motif_report.tsv` and `motif_occurrences.tsv` tables. |
-| `--signal SIGNAL_BW` | `None` | Unstranded BigWig (ATAC-seq, DNase-seq, ChIP-seq) for metaplots. |
-| `--signal-plus PLUS_BW`, `--signal-minus MINUS_BW` | `None` | Stranded BigWig pair (PRO-cap, PRO-seq, CAGE) for sense/antisense metaplots. |
+| `--signal SIGNAL_BW` | `None` | Unstranded BigWig (ATAC-seq, DNase-seq) for metaplots. |
+| `--signal-plus PLUS_BW`, `--signal-minus MINUS_BW` | `None` | Stranded BigWig pair (PRO-cap, PRO-seq, CAGE, ChIP-seq, ChIP-nexus) for sense/antisense metaplots. |
 | `--signal-npz SIGNAL_NPZ` (`--signal-npz-key KEY`) | `None` | Pre-extracted signal array `(n, N)` / `(n, 1, N)` (unstranded) or `(n, 2, N)` (stranded). |
 | `--regions-npz REGIONS_NPZ` | `None` | Fi-NeMo `regions.npz` providing `(chr, start)` genomic anchors for BigWig metaplots. |
 | `--regions-bed REGIONS_BED` (`--region-width W`) | `None` | BED / `narrowPeak(.gz)` genomic anchors (optional `--region-width` centers on peak summits). |
