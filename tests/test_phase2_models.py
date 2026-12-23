@@ -596,6 +596,20 @@ class TestPhase2ParamHelpers:
         assert active > quiet * 2.0
         assert active < 0.25  # never blown up to median(noisy_motif_s2) = 1.5
 
+    def test_fit_active_bg_scale_default_floor_protects_sparse_windows(self):
+        # Sparse single-TF ChIP-seq-like window: 95% near-zero flanks + 5% active sites
+        bg = [np.array([1e-4]) for _ in range(950)] + [np.array([0.5]) for _ in range(50)]
+        seqlet_s2 = np.array([0.08, 0.10, 0.12])
+        # Default quantile=85 falls in the quiet 95% flank, so default floor_frac=0.25 kicks in
+        active_sparse = fit_active_bg_scale(bg, seqlet_s2, dof=1.0)
+        assert np.isclose(active_sparse, 0.25 * 0.10)
+        # Broad active assay where q85 > 0.25 * median(seqlet_s2) stays purely empirical
+        broad_bg = [np.array([0.3]) for _ in range(1000)]
+        active_broad = fit_active_bg_scale(broad_bg, seqlet_s2, dof=1.0)
+        assert active_broad > 0.25 * 0.10
+        with pytest.raises(ValueError, match="floor_frac"):
+            fit_active_bg_scale(bg, seqlet_s2, dof=1.0, floor_frac=-0.1)
+
     def test_sample_projected_bg_windows_returns_1d_scalars(self):
         am = AttributionMap(sequence="ACGTACGT", attributions=np.arange(32.0).reshape(4, 8))
         samples = sample_projected_bg_windows([am], max_windows=100)

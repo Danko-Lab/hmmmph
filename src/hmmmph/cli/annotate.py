@@ -363,12 +363,23 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--active-bg-quantile",
         type=float,
-        default=80.0,
+        default=85.0,
         metavar="Q",
         help=(
             "Empirical background quantile in (0, 100) used to calibrate active-region "
-            "noise scale for gaussian_bayes and two_state background (default: 80.0; "
+            "noise scale for gaussian_bayes and two_state background (default: 85.0; "
             "higher values call fewer, stronger hits)."
+        ),
+    )
+    ann.add_argument(
+        "--active-bg-floor-frac",
+        type=float,
+        default=0.25,
+        metavar="FRAC",
+        help=(
+            "Minimum active-background variance floor relative to median seqlet residual "
+            "variance (default: 0.25). Prevents sparse single-TF ChIP-seq peaks whose "
+            "flanks are >90%% near-zero from collapsing the active noise scale."
         ),
     )
     ann.add_argument(
@@ -492,6 +503,7 @@ def _calibrate_emission_params(
     sigma2_dof3 = sigma2_raw * (4.0 / 3.0)
     bg_proj_windows = sample_projected_bg_windows(attr_batch)
 
+    active_bg_floor_frac = getattr(args, "active_bg_floor_frac", 0.25)
     if args.emission_model == "student_t" and args.background_model == "single":
         sigma2_bg = fit_student_t_scale(bg_windows, sigma2_dof3, dof=3.0, floor_frac=0.05)
         sigma2_bg_proj = fit_student_t_scale(bg_proj_windows, sigma2_raw, dof=1.0, floor_frac=0.05)
@@ -501,14 +513,14 @@ def _calibrate_emission_params(
             sigma2_dof3,
             dof=3.0,
             quantile=args.active_bg_quantile,
-            floor_frac=0.05,
+            floor_frac=active_bg_floor_frac,
         )
         sigma2_bg_proj = fit_active_bg_scale(
             bg_proj_windows,
             sigma2_raw,
             dof=1.0,
             quantile=args.active_bg_quantile,
-            floor_frac=0.05,
+            floor_frac=active_bg_floor_frac,
         )
 
     sigma2_bg_quiet: float | None = None

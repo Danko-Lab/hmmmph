@@ -80,7 +80,8 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--attr-mode` | `projected` | `projected` (default: OHE-masked `contrib_scores`, compatible with `--attr-bw`), `hybrid` (projected + 4-channel `hypothetical_contribs`), or `hypothetical`. |
 | `--hybrid-proj-weight W` | `0.5` | Weight on the projected channel in `--attr-mode hybrid`. |
 | `--background-model` | `two_state` | `two_state` (`bg_quiet` + sticky `bg_active`) or `single`. |
-| `--active-bg-quantile Q` | `80.0` | Upper quantile of background window variance calibrating `bg_active`; raise to call fewer, stronger hits. |
+| `--active-bg-quantile Q` | `85.0` | Upper quantile of background window variance calibrating `bg_active`; raise to call fewer, stronger hits. |
+| `--active-bg-floor-frac FRAC` | `0.25` | Minimum `bg_active` variance floor relative to median seqlet residual variance (prevents sparse single-TF ChIP-seq flanks from collapsing active scale). |
 | `--student-t-df NU` | `4.0` | Degrees of freedom for `--emission-model student_t`. |
 | `--revcomp` / `--no-revcomp` | `--revcomp` | Include reverse-complement motif states. |
 | `--prior-mode` | `seqlet` | `seqlet` (smoothed TF-MoDISco seqlet counts) or `uniform`. |

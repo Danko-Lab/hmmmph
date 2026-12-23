@@ -547,20 +547,23 @@ def fit_active_bg_scale(
     sigma2_seqlets: np.ndarray | None = None,
     *,
     dof: float = 3.0,
-    quantile: float = 80.0,
-    floor_frac: float = 0.05,
+    quantile: float = 85.0,
+    floor_frac: float = 0.25,
 ) -> float:
     """Estimate active-region background noise scale for the two-state background model.
 
-    Computes the upper *quantile* (default 80th percentile) of per-position
+    Computes the upper *quantile* (default 85th percentile) of per-position
     squared norms ``||w||^2 / dof`` divided by ``median(chi^2_dof / dof)``,
-    capturing elevated background noise inside active regulatory regions
-    without being inflated by noisy low-complexity motif templates.
+    floored at ``floor_frac * median(sigma2_seqlets)`` (default ``0.25``) so
+    sparse single-TF ChIP-seq windows whose flanks are >90% near-zero do not
+    collapse the active noise scale.
     """
     if dof <= 0.0:
         raise ValueError(f"dof must be positive; got {dof}")
     if not (0.0 < quantile < 100.0):
         raise ValueError(f"quantile must be in (0, 100); got {quantile}")
+    if floor_frac < 0.0:
+        raise ValueError(f"floor_frac must be non-negative; got {floor_frac}")
 
     per_pos_sq: list[float] = []
     for w in bg_windows:

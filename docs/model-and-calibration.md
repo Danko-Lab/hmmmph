@@ -45,7 +45,7 @@ Real attribution maps are strongly heteroscedastic: flanks are near zero while p
 
 1. **Two-state background calibration (`--background-model two_state`):**
    - `bg_quiet` scale is estimated from the robust median background scale (`fit_student_t_scale`).
-   - `bg_active` scale is estimated from the empirical upper quantile of background attribution variance (`fit_active_bg_scale`, default `--active-bg-quantile 80.0`). Raise `--active-bg-quantile` (e.g., `85`–`90`) to call fewer, stronger hits; lower it to increase sensitivity.
+   - `bg_active` scale is estimated from the empirical upper quantile of background attribution variance (`fit_active_bg_scale`, default `--active-bg-quantile 85.0`), floored at `--active-bg-floor-frac 0.25` × median seqlet residual variance so sparse single-TF ChIP-seq peaks (whose flanks are >90% near-zero) do not collapse the active noise scale. Raise `--active-bg-quantile` (e.g., `90`) to call fewer, stronger hits; lower it to increase sensitivity.
 2. **Trim-before-filter (`--decode-cwm-trim-threshold 0.3`):**
    - Padded TF-MoDISco flanks are cropped to each motif's `contrib_scores` support span *before* computing SNR, mean IC, and seqlet coherence. This preserves genuine short motifs (4–5 bp Inr / TATA) without letting 40+ empty flank bases dilute their metrics.
 3. **Diffuse & incoherent motif filtering:**
