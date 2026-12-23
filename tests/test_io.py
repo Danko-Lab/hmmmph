@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 
 import h5py
@@ -10,14 +11,20 @@ import pytest
 
 from hmmmph.io import (
     contribution_support_span,
+    deduplicate_genomic_hits,
     is_projected_attribution_array,
+    load_annotations,
     load_attribution_maps,
     load_motifs,
+    load_region_peak_names,
     load_seqlet_windows,
+    project_annotations_to_genome,
     trim_motifs_by_contrib_scores,
     write_annotations,
+    write_genomic_hits_bed,
+    write_genomic_hits_tsv,
 )
-from hmmmph.types import Annotation, Motif
+from hmmmph.types import Annotation, GenomicHit, Motif
 
 # ---------------------------------------------------------------------------
 # Fixture builders
@@ -665,3 +672,147 @@ class TestWriteAnnotations:
         write_annotations(p, [("s1", [self._make_ann("m", 1, 7)])])
         lines = p.read_text().splitlines()
         assert len(lines[1].split("\t")) == 7
+
+    def test_write_and_load_gzip_annotations(self, tmp_path):
+        p = tmp_path / "nested" / "out.tsv.gz"
+        write_annotations(p, [("s1", [self._make_ann("m", 2, 9)])])
+        loaded = load_annotations(p)
+        assert list(loaded.keys()) == ["s1"]
+        assert loaded["s1"][0].start == 2 and loaded["s1"][0].end == 9
+
+
+class TestGenomicExportAndDedup:
+    def _gh(
+        self,
+        chrom: str,
+        start: int,
+        end: int,
+        motif: str = "pos_pattern_0",
+        strand: str = "+",
+        alpha: float = 1.0,
+        log_score: float = 10.0,
+        seq_id: str = "0",
+        peak_name: str = "pk0",
+    ) -> GenomicHit:
+        return GenomicHit(
+            chrom=chrom,
+            start=start,
+            end=end,
+            motif_name=motif,
+            strand=strand,
+            alpha=alpha,
+            log_score=log_score,
+            sequence_id=seq_id,
+            rel_start=10,
+            rel_end=10 + (end - start),
+            peak_name=peak_name,
+        )
+
+    def test_genomic_hit_validation(self):
+        with pytest.raises(ValueError, match="end"):
+            self._gh("chr1", 100, 100)
+        with pytest.raises(ValueError, match="strand"):
+            self._gh("chr1", 100, 110, strand="*")
+        with pytest.raises(ValueError, match="rel_end"):
+            GenomicHit("chr1", 100, 110, "m", "+", 1.0, 5.0, "0", 10, 10)
+
+    def test_project_annotations_to_genome_with_crop_offset(self):
+        results = [
+            ("0", [Annotation("m0", 10, 18, 1.5, 12.0, "+")]),
+            ("1", [Annotation("m0", 5, 13, 2.0, 15.0, "-")]),
+            ("missing", [Annotation("m0", 0, 5, 1.0, 5.0, "+")]),
+        ]
+        intervals = {"0": ("chr2", 1000), "1": ("chr1", 5000)}
+        names = {"0": "peakA", "1": "peakB"}
+        hits = project_annotations_to_genome(results, intervals, crop_offset=50, peak_names=names)
+        assert len(hits) == 2
+        # Sorted by chrom, so chr1 comes before chr2
+        assert hits[0].chrom == "chr1"
+        assert (hits[0].start, hits[0].end) == (5055, 5063)
+        assert (hits[0].rel_start, hits[0].rel_end) == (5, 13)
+        assert hits[0].peak_name == "peakB"
+        assert hits[1].chrom == "chr2"
+        assert (hits[1].start, hits[1].end) == (1060, 1068)
+        assert hits[1].peak_name == "peakA"
+
+    def test_deduplicate_exact_keeps_highest_score(self):
+        h_low = self._gh("chr1", 1000, 1008, log_score=8.0, alpha=1.2, seq_id="0")
+        h_high = self._gh("chr1", 1000, 1008, log_score=14.0, alpha=1.8, seq_id="1")
+        h_other_strand = self._gh("chr1", 1000, 1008, strand="-", log_score=9.0, seq_id="2")
+        h_shifted = self._gh("chr1", 1002, 1010, log_score=7.0, seq_id="3")
+
+        all_hits = [h_low, h_high, h_other_strand, h_shifted]
+        none_hits = deduplicate_genomic_hits(all_hits, mode="none")
+        assert len(none_hits) == 4
+
+        exact = deduplicate_genomic_hits(all_hits, mode="exact")
+        assert len(exact) == 3
+        assert h_high in exact and h_low not in exact
+        assert h_other_strand in exact and h_shifted in exact
+
+    def test_deduplicate_same_motif_preserves_nonoverlapping_chain_ends(self):
+        # 3-hit chain: [100,110) score 20, [108,118) score 5 (bridge), [116,126) score 15
+        # Greedy non-overlap keeps BOTH outer hits and drops the lower-scoring bridge.
+        h_left = self._gh("chr1", 100, 110, motif="m0", log_score=20.0, seq_id="0")
+        h_mid = self._gh("chr1", 108, 118, motif="m0", log_score=5.0, seq_id="1")
+        h_right = self._gh("chr1", 116, 126, motif="m0", log_score=15.0, seq_id="2")
+        h_other_motif = self._gh("chr1", 102, 112, motif="m1", log_score=12.0, seq_id="3")
+
+        same = deduplicate_genomic_hits([h_left, h_mid, h_right, h_other_motif], mode="same_motif")
+        assert same == [h_left, h_other_motif, h_right]
+
+        any_ov = deduplicate_genomic_hits(
+            [h_left, h_mid, h_right, h_other_motif], mode="any_overlap"
+        )
+        assert any_ov == [h_left, h_right]
+
+    def test_deduplicate_invalid_mode_raises(self):
+        with pytest.raises(ValueError, match="deduplicate mode"):
+            deduplicate_genomic_hits([], mode="bogus")
+
+    def test_write_genomic_tsv_and_bed_plain_and_gzip(self, tmp_path):
+        hits = [
+            self._gh("chr1", 100, 108, motif="m0", strand="+", alpha=2.5, log_score=12.3),
+            self._gh("chr2", 200, 206, motif="m1", strand="-", alpha=15.0, log_score=9.5),
+        ]
+        tsv_gz = tmp_path / "hits.tsv.gz"
+        bed_gz = tmp_path / "hits.bed.gz"
+        write_genomic_hits_tsv(tsv_gz, hits)
+        write_genomic_hits_bed(bed_gz, hits)
+
+        with gzip.open(tsv_gz, "rt") as fh:
+            tsv_lines = fh.read().splitlines()
+        assert tsv_lines[0].startswith("chr\tstart\tend\tmotif_name\tstrand\talpha\tlog_score")
+        assert len(tsv_lines) == 3
+
+        # load_annotations recovers peak-local rel_start/rel_end from genomic TSV
+        reloaded = load_annotations(tsv_gz)
+        assert reloaded["0"][0].start == 10 and reloaded["0"][0].end == 18
+
+        with gzip.open(bed_gz, "rt") as fh:
+            bed_lines = fh.read().splitlines()
+        assert len(bed_lines) == 2
+        cols0 = bed_lines[0].split("\t")
+        cols1 = bed_lines[1].split("\t")
+        assert cols0 == ["chr1", "100", "108", "m0", "250", "+"]
+        assert cols1 == ["chr2", "200", "206", "m1", "1000", "-"]  # clamped to 1000
+
+    def test_load_region_peak_names_npz_and_bed(self, tmp_path):
+        npz_path = tmp_path / "regions.npz"
+        np.savez(
+            npz_path,
+            chr=np.array(["chr1", "chr2"]),
+            start=np.array([100, 200]),
+            peak_id=np.array([10, 20]),
+            peak_name=np.array(["pkA", "pkB"]),
+        )
+        assert load_region_peak_names(npz_path) == {"10": "pkA", "20": "pkB"}
+
+        npz_no_name = tmp_path / "regions_noname.npz"
+        np.savez(npz_no_name, chr=np.array(["chr1"]), start=np.array([100]))
+        assert load_region_peak_names(npz_no_name) == {}
+
+        bed_path = tmp_path / "peaks.narrowPeak.gz"
+        with gzip.open(bed_path, "wt") as fh:
+            fh.write("# comment\nchr1\t100\t200\tpk1\t0\t.\nchr2\t300\t400\t.\t0\t.\n")
+        assert load_region_peak_names(bed_path) == {"0": "pk1"}

@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Streaming chunked `.npz` loader with 2-bit DNA byte-packing (`AttributionBatch`, 4 bases/byte, ~3× peak RSS reduction) and `--crop-width` / `--max-sequences` slicing.
   - Length-bucketed OpenBLAS `float32` `SGEMM` + `nogil` Numba fused Viterbi DP + exact branch-and-bound lazy PWM scoring with shared-memory multi-threading (`--workers`, `--chunk-size`).
   - Single-pass compiled Numba QC evaluation and pure-Python vector SVG rendering (~2–4× faster full-dataset annotation and reporting).
+- **Genomic coordinate export & overlapping-peak deduplication**:
+  - Added `--regions-npz` / `--regions-bed` / `--region-width` / `--crop-offset`, `--output-genomic` (TSV / `.tsv.gz`), `--output-bed` (UCSC BED6 / `.bed.gz`), and `--deduplicate {exact,same_motif,any_overlap,none}` to `hmmmph annotate`.
+  - Added `GenomicHit`, `project_annotations_to_genome`, `deduplicate_genomic_hits`, `write_genomic_hits_tsv`, `write_genomic_hits_bed`, `load_region_peak_names`, and transparent `.gz` support in `write_annotations` / `load_annotations`.
 - **Packaging, CI, and documentation**:
   - Release-ready `pyproject.toml` with PEP 735 `[dependency-groups]` (`dev`), PEP 639 MIT license metadata, required `numba` and `figwig` dependencies, and Python 3.11–3.14 support.
   - GitHub Actions CI (`ruff check`, `ruff format --check`, `ty check src/`, `pytest` across Python 3.11–3.14, wheel/sdist build verification) and OIDC Trusted Publishing workflow for TestPyPI/PyPI.

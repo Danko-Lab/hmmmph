@@ -420,3 +420,30 @@ class SeqletInterval:
             raise ValueError(f"end ({self.end}) must be greater than start ({self.start})")
         if self.strand not in ("+", "-"):
             raise ValueError(f"strand must be '+' or '-', got {self.strand!r}")
+
+
+@dataclass(frozen=True)
+class GenomicHit:
+    """A motif instance projected onto 0-based half-open genomic coordinates."""
+
+    chrom: str
+    start: int
+    end: int
+    motif_name: str
+    strand: str
+    alpha: float
+    log_score: float
+    sequence_id: str
+    rel_start: int
+    rel_end: int
+    peak_name: str = ""
+
+    def __post_init__(self) -> None:
+        if self.end <= self.start:
+            raise ValueError(f"end ({self.end}) must be greater than start ({self.start})")
+        if self.rel_end <= self.rel_start:
+            raise ValueError(
+                f"rel_end ({self.rel_end}) must be greater than rel_start ({self.rel_start})"
+            )
+        if self.strand not in ("+", "-"):
+            raise ValueError(f"strand must be '+' or '-', got {self.strand!r}")

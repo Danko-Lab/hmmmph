@@ -12,7 +12,9 @@ from typing import TextIO
 
 import numpy as np
 
-from hmmmph.types import Annotation
+from hmmmph.types import Annotation, GenomicHit
+
+VALID_DEDUP_MODES = ("none", "exact", "same_motif", "any_overlap")
 
 
 def _open_text(path: str | Path) -> TextIO:
@@ -23,17 +25,25 @@ def _open_text(path: str | Path) -> TextIO:
     return p.open(newline="")
 
 
+def _open_write_text(path: str | Path) -> TextIO:
+    """Open a plain or gzip-compressed text file for writing (creating parent dirs)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.suffix == ".gz":
+        return gzip.open(p, "wt", newline="")
+    return p.open("w", newline="")
+
+
 def write_annotations(
     path: str | Path,
     results: Iterable[tuple[str, list[Annotation]]],
 ) -> None:
-    """Write annotations to a tab-separated file.
+    """Write annotations to a tab-separated file (plain or ``.gz``).
 
     Sequences with no annotations are silently omitted.
     Output columns: ``sequence_id, motif_name, strand, start, end, alpha, log_score``.
     """
-    path = Path(path)
-    with path.open("w") as fh:
+    with _open_write_text(path) as fh:
         fh.write("sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n")
         for seq_id, seq_anns in results:
             for ann in seq_anns:
@@ -44,10 +54,13 @@ def write_annotations(
 
 
 def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
-    """Load an hmmmph annotations TSV (plain or ``.gz``, 7-col or 6-col) grouped by sequence_id."""
+    """Load an hmmmph annotations TSV (plain or ``.gz``; peak-local or genomic) by sequence_id."""
     by_seq: dict[str, list[Annotation]] = defaultdict(list)
     with _open_text(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
+        fields = set(reader.fieldnames or ())
+        start_col = "rel_start" if "rel_start" in fields else "start"
+        end_col = "rel_end" if "rel_end" in fields else "end"
         for row in reader:
             seq_id = row.get("sequence_id")
             motif_name = row.get("motif_name")
@@ -56,8 +69,8 @@ def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
             by_seq[seq_id].append(
                 Annotation(
                     motif_name=motif_name,
-                    start=int(row["start"]),
-                    end=int(row["end"]),
+                    start=int(row[start_col]),
+                    end=int(row[end_col]),
                     alpha=float(row["alpha"]),
                     log_score=float(row.get("log_score", 0.0)),
                     strand=row.get("strand", "+") or "+",
@@ -316,3 +329,199 @@ def load_finemo_hits(
                 )
             )
     return dict(by_seq)
+
+
+def load_region_peak_names(path: str | Path) -> dict[str, str]:
+    """Load optional per-region peak names from a Fi-NeMo ``regions.npz`` or BED/narrowPeak."""
+    p = Path(path)
+    if p.suffix == ".npz":
+        with np.load(p) as data:
+            if "peak_name" not in data:
+                return {}
+            names = [str(n) for n in data["peak_name"]]
+            if "peak_id" in data:
+                peak_ids = np.asarray(data["peak_id"], dtype=np.int64)
+                return {str(int(pid)): name for pid, name in zip(peak_ids, names)}
+            return {str(i): name for i, name in enumerate(names)}
+
+    out: dict[str, str] = {}
+    idx = 0
+    with _open_text(p) as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith(("#", "track ", "browser ")):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                parts = line.split()
+            if len(parts) < 3:
+                continue
+            if len(parts) >= 4 and parts[3] and parts[3] != ".":
+                out[str(idx)] = parts[3]
+            idx += 1
+    return out
+
+
+def _hit_sort_key(h: GenomicHit) -> tuple[str, int, int, str, str, str]:
+    return (h.chrom, h.start, h.end, h.motif_name, h.strand, h.sequence_id)
+
+
+def _hit_rank_key(h: GenomicHit) -> tuple[float, float, int, int, str, str, str]:
+    return (-h.log_score, -h.alpha, h.start, h.end, h.motif_name, h.strand, h.sequence_id)
+
+
+def _greedy_nonoverlap(hits: list[GenomicHit]) -> list[GenomicHit]:
+    """Select non-overlapping intervals within a single bucket by descending score."""
+    if len(hits) <= 1:
+        return list(hits)
+    ordered = sorted(hits, key=lambda h: (h.start, h.end))
+    kept: list[GenomicHit] = []
+    comp: list[GenomicHit] = [ordered[0]]
+    comp_end = ordered[0].end
+
+    def _resolve_component(group: list[GenomicHit]) -> None:
+        if len(group) == 1:
+            kept.append(group[0])
+            return
+        starts: list[int] = []
+        ends: list[int] = []
+        for h in sorted(group, key=_hit_rank_key):
+            pos = bisect.bisect_left(starts, h.start)
+            if pos > 0 and ends[pos - 1] > h.start:
+                continue
+            if pos < len(starts) and starts[pos] < h.end:
+                continue
+            starts.insert(pos, h.start)
+            ends.insert(pos, h.end)
+            kept.append(h)
+
+    for h in ordered[1:]:
+        if h.start >= comp_end:
+            _resolve_component(comp)
+            comp = [h]
+            comp_end = h.end
+        else:
+            comp.append(h)
+            if h.end > comp_end:
+                comp_end = h.end
+    _resolve_component(comp)
+    return kept
+
+
+def project_annotations_to_genome(
+    results: Iterable[tuple[str, list[Annotation]]],
+    region_intervals: dict[str, tuple[str, int]],
+    *,
+    crop_offset: int = 0,
+    peak_names: dict[str, str] | None = None,
+) -> list[GenomicHit]:
+    """Project peak-local annotations onto 0-based half-open genomic coordinates."""
+    hits: list[GenomicHit] = []
+    for seq_id, seq_anns in results:
+        anchor = region_intervals.get(seq_id)
+        if anchor is None:
+            continue
+        chrom, reg_start = anchor
+        base = reg_start + crop_offset
+        pname = peak_names.get(seq_id, "") if peak_names else ""
+        for ann in seq_anns:
+            hits.append(
+                GenomicHit(
+                    chrom=chrom,
+                    start=base + ann.start,
+                    end=base + ann.end,
+                    motif_name=ann.motif_name,
+                    strand=ann.strand,
+                    alpha=ann.alpha,
+                    log_score=ann.log_score,
+                    sequence_id=seq_id,
+                    rel_start=ann.start,
+                    rel_end=ann.end,
+                    peak_name=pname,
+                )
+            )
+    hits.sort(key=_hit_sort_key)
+    return hits
+
+
+def deduplicate_genomic_hits(
+    hits: Iterable[GenomicHit],
+    *,
+    mode: str = "exact",
+) -> list[GenomicHit]:
+    """Deduplicate genomic motif hits across overlapping peak windows.
+
+    Parameters
+    ----------
+    hits:
+        Iterable of :class:`GenomicHit` instances.
+    mode:
+        - ``"none"``: keep all hits (sorted by genomic coordinates).
+        - ``"exact"``: keep the highest-scoring hit per unique
+          ``(chrom, start, end, motif_name, strand)`` (Fi-NeMo ``hits_unique`` semantics).
+        - ``"same_motif"``: resolve overlapping hits of the same ``motif_name`` on a
+          chromosome greedily by ``(log_score, alpha)``.
+        - ``"any_overlap"``: resolve all overlapping genomic hits on a chromosome
+          greedily by ``(log_score, alpha)``, guaranteeing 0% genome-wide overlap.
+    """
+    if mode not in VALID_DEDUP_MODES:
+        raise ValueError(f"deduplicate mode must be one of {VALID_DEDUP_MODES}; got {mode!r}")
+
+    hit_list = list(hits)
+    if mode == "none" or not hit_list:
+        hit_list.sort(key=_hit_sort_key)
+        return hit_list
+
+    if mode == "exact":
+        best_by_key: dict[tuple[str, int, int, str, str], GenomicHit] = {}
+        for h in hit_list:
+            key = (h.chrom, h.start, h.end, h.motif_name, h.strand)
+            prev = best_by_key.get(key)
+            if prev is None or _hit_rank_key(h) < _hit_rank_key(prev):
+                best_by_key[key] = h
+        out = list(best_by_key.values())
+        out.sort(key=_hit_sort_key)
+        return out
+
+    buckets: dict[str | tuple[str, str], list[GenomicHit]] = defaultdict(list)
+    if mode == "same_motif":
+        for h in hit_list:
+            buckets[(h.chrom, h.motif_name)].append(h)
+    else:
+        for h in hit_list:
+            buckets[h.chrom].append(h)
+
+    out = []
+    for bucket in buckets.values():
+        out.extend(_greedy_nonoverlap(bucket))
+    out.sort(key=_hit_sort_key)
+    return out
+
+
+def write_genomic_hits_tsv(
+    path: str | Path,
+    hits: Iterable[GenomicHit],
+) -> None:
+    """Write genomic motif hits to a tab-separated file (plain or ``.gz``)."""
+    with _open_write_text(path) as fh:
+        fh.write(
+            "chr\tstart\tend\tmotif_name\tstrand\talpha\tlog_score"
+            "\tsequence_id\trel_start\trel_end\tpeak_name\n"
+        )
+        for h in hits:
+            fh.write(
+                f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{h.strand}"
+                f"\t{h.alpha:.6g}\t{h.log_score:.6g}\t{h.sequence_id}"
+                f"\t{h.rel_start}\t{h.rel_end}\t{h.peak_name}\n"
+            )
+
+
+def write_genomic_hits_bed(
+    path: str | Path,
+    hits: Iterable[GenomicHit],
+) -> None:
+    """Write genomic motif hits as UCSC BED6 (plain or ``.gz``; col 5 scaled ``0..1000``)."""
+    with _open_write_text(path) as fh:
+        for h in hits:
+            score = min(1000, max(0, int(round(h.alpha * 100.0))))
+            fh.write(f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{score}\t{h.strand}\n")
