@@ -978,3 +978,28 @@ class TestBigWigAndFastaIO:
             load_attribution_batch_from_bigwig(
                 bw_path, fa, {"bad": ("chrMissing", 0)}, window_len=20, n_jobs=1
             )
+
+        # Compact projected_only=True on both NPZ (streaming & indices & float16) and BigWig
+        bw_2d = load_attribution_batch_from_bigwig(
+            bw_path, fa, regions, window_len=40, crop_offset=10, n_jobs=1, projected_only=True
+        )
+        assert bw_2d.is_projected_scalar
+        assert bw_2d.attributions.shape == (2, 40)
+
+        attr_f16 = tmp_path / "attr_f16.npz"
+        np.savez(attr_f16, attr.astype(np.float16))
+        npz_2d_stream = load_attribution_batch(
+            attr_f16, ohe_npz, crop_width=40, warn_projected=False, projected_only=True
+        )
+        npz_2d_idx = load_attribution_batch(
+            attr_f16,
+            ohe_npz,
+            indices=np.array([0, 1]),
+            crop_width=40,
+            warn_projected=False,
+            projected_only=True,
+        )
+        assert npz_2d_stream.is_projected_scalar and npz_2d_idx.is_projected_scalar
+        np.testing.assert_array_equal(npz_2d_stream.packed_bases, bw_2d.packed_bases)
+        np.testing.assert_allclose(npz_2d_stream.attributions, bw_2d.attributions, atol=1e-3)
+        np.testing.assert_allclose(npz_2d_stream.attributions, npz_2d_idx.attributions, atol=1e-6)

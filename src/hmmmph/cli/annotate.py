@@ -592,6 +592,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
     _log_step(verbose, f"  {len(windows)} seqlet windows.", t0)
 
     t0 = time.perf_counter()
+    use_compact_proj = args.attr_mode == "projected" and args.emission_model != "gaussian"
     bw_region_intervals: dict[str, tuple[str, int]] | None = None
     bw_crop_offset: int | None = None
     if has_bw:
@@ -617,6 +618,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             indices=indices,
             max_examples=args.max_sequences,
             n_jobs=max(1, args.workers),
+            projected_only=use_compact_proj,
         )
     else:
         assert args.attr is not None and args.ohe is not None
@@ -628,6 +630,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             max_examples=args.max_sequences,
             crop_width=args.crop_width,
             warn_projected=(args.attr_mode != "projected"),
+            projected_only=use_compact_proj,
         )
     _log_step(verbose, f"  {attr_batch.n_sequences} sequences (len={attr_batch.seq_len}).", t0)
 

@@ -110,6 +110,7 @@ class _MinibatchBuffers:
     gb_raw: np.ndarray
     gb_alpha: np.ndarray
     gb_mot: np.ndarray
+    cs_bg_a: np.ndarray
     best_q: np.ndarray
     best_a: np.ndarray
     back_q: np.ndarray
@@ -163,6 +164,7 @@ class _MinibatchBuffers:
             gb_raw=np.empty((G, N), dtype=np.float64),
             gb_alpha=np.empty((G, N), dtype=np.float64),
             gb_mot=np.empty((G, N), dtype=np.int64),
+            cs_bg_a=np.empty(N + 1, dtype=np.float64),
             best_q=np.empty(N + 1, dtype=np.float64),
             best_a=np.empty(N + 1, dtype=np.float64),
             back_q=np.empty(N + 1, dtype=np.int64),
@@ -222,42 +224,38 @@ def _prep_minibatch_gb(
 
         seq_attr = attributions[seq_i]
         for i in range(N):
-            v0 = np.float32(seq_attr[0, i])
-            v1 = np.float32(seq_attr[1, i])
-            v2 = np.float32(seq_attr[2, i])
-            v3 = np.float32(seq_attr[3, i])
-            a_pad[0, i] = v0
-            a_pad[1, i] = v1
-            a_pad[2, i] = v2
-            a_pad[3, i] = v3
-
-            f0 = float(v0)
-            f1 = float(v1)
-            f2 = float(v2)
-            f3 = float(v3)
-            h_sq = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3
-
             b = base_row[i]
-            p_pad[0, i] = zero_f32
-            p_pad[1, i] = zero_f32
-            p_pad[2, i] = zero_f32
-            p_pad[3, i] = zero_f32
-            if b == 0:
-                ov = f0
-                p_pad[0, i] = v0
-            elif b == 1:
-                ov = f1
-                p_pad[1, i] = v1
-            elif b == 2:
-                ov = f2
-                p_pad[2, i] = v2
-            else:
-                ov = f3
-                p_pad[3, i] = v3
+            if use_hyp:
+                v0 = np.float32(seq_attr[0, i])
+                v1 = np.float32(seq_attr[1, i])
+                v2 = np.float32(seq_attr[2, i])
+                v3 = np.float32(seq_attr[3, i])
+                a_pad[0, i] = v0
+                a_pad[1, i] = v1
+                a_pad[2, i] = v2
+                a_pad[3, i] = v3
 
-            o_sq = ov * ov
-            cs_h[i + 1] = cs_h[i] + h_sq
-            cs_p[i + 1] = cs_p[i] + o_sq
+                f0 = float(v0)
+                f1 = float(v1)
+                f2 = float(v2)
+                f3 = float(v3)
+                h_sq = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3
+                cs_h[i + 1] = cs_h[i] + h_sq
+            else:
+                h_sq = 0.0
+
+            if use_proj:
+                v_obs = np.float32(seq_attr[b, i])
+                p_pad[0, i] = zero_f32
+                p_pad[1, i] = zero_f32
+                p_pad[2, i] = zero_f32
+                p_pad[3, i] = zero_f32
+                p_pad[b, i] = v_obs
+                ov = float(v_obs)
+                o_sq = ov * ov
+                cs_p[i + 1] = cs_p[i] + o_sq
+            else:
+                o_sq = 0.0
 
             seq_bg = seq_weight * bg_log_freqs[b] if use_seq else 0.0
             bg_a[i] = seq_bg + bg_const_active - 0.5 * (w_hyp_inv_s2 * h_sq + w_proj_inv_s2 * o_sq)
@@ -284,6 +282,69 @@ def _prep_minibatch_gb(
 
 
 @numba.njit(cache=True, nogil=True)
+def _prep_minibatch_gb_scalar(
+    scalar_attrs: np.ndarray,
+    packed_bases: np.ndarray,
+    start_idx: int,
+    n_batch: int,
+    max_L: int,
+    bg_log_freqs: np.ndarray,
+    w_proj_inv_s2: float,
+    bg_const_active: float,
+    w_proj_inv_s2_q: float,
+    bg_const_quiet: float,
+    seq_weight: float,
+    use_seq: bool,
+    two_state_bg: bool,
+    base_mb: np.ndarray,
+    cs_proj_mb: np.ndarray,
+    bg_quiet_mb: np.ndarray,
+    bg_active_mb: np.ndarray,
+    X_proj: np.ndarray,
+    p_pad: np.ndarray,
+) -> None:
+    """Unpack 2-bit DNA & build projected im2col from compact 2-D ``(n, N)`` scalar attrs."""
+    N = scalar_attrs.shape[1]
+    zero_f32 = np.float32(0.0)
+
+    for bi in range(n_batch):
+        seq_i = start_idx + bi
+        base_row = base_mb[bi]
+        unpack_bases_2bit_1d(packed_bases[seq_i], N, base_row)
+
+        cs_p = cs_proj_mb[bi]
+        bg_a = bg_active_mb[bi]
+        bg_q = bg_quiet_mb[bi]
+        cs_p[0] = 0.0
+
+        seq_s = scalar_attrs[seq_i]
+        for i in range(N):
+            b = base_row[i]
+            v_obs = np.float32(seq_s[i])
+            p_pad[0, i] = zero_f32
+            p_pad[1, i] = zero_f32
+            p_pad[2, i] = zero_f32
+            p_pad[3, i] = zero_f32
+            p_pad[b, i] = v_obs
+            ov = float(v_obs)
+            o_sq = ov * ov
+            cs_p[i + 1] = cs_p[i] + o_sq
+
+            seq_bg = seq_weight * bg_log_freqs[b] if use_seq else 0.0
+            bg_a[i] = seq_bg + bg_const_active - 0.5 * (w_proj_inv_s2 * o_sq)
+            if two_state_bg:
+                bg_q[i] = seq_bg + bg_const_quiet - 0.5 * (w_proj_inv_s2_q * o_sq)
+
+        col_off = bi * N
+        for pos in range(max_L):
+            r_base = pos * 4
+            for ch in range(4):
+                row = r_base + ch
+                for i in range(N):
+                    X_proj[row, col_off + i] = p_pad[ch, i + pos]
+
+
+@numba.njit(cache=True, nogil=True)
 def _viterbi_minibatch_gb(
     ih_all: np.ndarray,
     ip_all: np.ndarray,
@@ -306,6 +367,7 @@ def _viterbi_minibatch_gb(
     m_prior_const: np.ndarray,
     m_bg_norm_win: np.ndarray,
     m_mu_inv_tau2: np.ndarray,
+    m_s_prec_min: np.ndarray,
     w_hyp_inv_s2: float,
     w_proj_inv_s2: float,
     seq_weight: float,
@@ -328,6 +390,7 @@ def _viterbi_minibatch_gb(
     group_best_raw: np.ndarray,
     group_best_alpha: np.ndarray,
     group_best_motif: np.ndarray,
+    cs_bg_a: np.ndarray,
     best_q: np.ndarray,
     best_a: np.ndarray,
     back_q: np.ndarray,
@@ -353,15 +416,30 @@ def _viterbi_minibatch_gb(
     out_score = np.empty(cap, dtype=np.float64)
     n_total_hits = 0
 
+    log_bg_stay = log_aa if two_state_bg else log_stay
+
     for bi in range(n_batch):
         seq_i = start_idx + bi
         col_off = bi * N
         base_buf = base_mb[bi]
         cs_hyp = cs_hyp_mb[bi]
         cs_proj = cs_proj_mb[bi]
+        bg_a_row = bg_active_mb[bi]
+
+        # Exact background-stay window floor: no motif with raw + lt_m <= bg_a_win + L*log_bg_stay
+        # can ever improve best_a[start + L] in either single- or two-state Viterbi DP.
+        cs_bg_a[0] = 0.0
+        for i in range(N):
+            cs_bg_a[i + 1] = cs_bg_a[i] + bg_a_row[i]
 
         for g in range(G):
-            for i in range(N):
+            L_g = unique_lengths[g]
+            nv_g = N - L_g + 1
+            stay_g = float(L_g) * log_bg_stay - 1e-11
+            for i in range(nv_g):
+                group_best_val[g, i] = (cs_bg_a[i + L_g] - cs_bg_a[i]) + stay_g
+                group_best_motif[g, i] = -1
+            for i in range(nv_g, N):
                 group_best_val[g, i] = neg_inf
                 group_best_motif[g, i] = -1
 
@@ -378,6 +456,7 @@ def _viterbi_minibatch_gb(
             p_const = m_prior_const[m]
             bg_nw = m_bg_norm_win[m]
             mu_it2 = m_mu_inv_tau2[m]
+            s_min_m = m_s_prec_min[m]
             lt_m = log_trans_eff[m]
 
             for start in range(n_valid):
@@ -388,24 +467,27 @@ def _viterbi_minibatch_gb(
                     if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0):
                         continue
                 s_prec = w_hyp_inv_s2 * ih + w_proj_inv_s2 * ip
+                # Stage 0 exact scalar prune before alpha_map, norm lookups, erfc, or PWM
+                if s_prec <= s_min_m:
+                    continue
                 alpha_map = vp * (s_prec + mu_it2)
                 if not allow_negative_alpha and alpha_map <= 0.0:
                     continue
                 if min_alpha > 0.0 and alpha_map < min_alpha:
                     continue
 
-                sq_hyp_win = cs_hyp[start + L] - cs_hyp[start]
-                sq_proj_win = cs_proj[start + L] - cs_proj[start]
+                sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if use_hyp else 0.0
+                sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if use_proj else 0.0
                 bg_attr_win = bg_nw - 0.5 * (
                     w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win
                 )
-                llr_attr = (
-                    p_const
-                    + 0.5 * alpha_map * alpha_map * inv_vp
-                    + _log_norm_cdf(alpha_map * inv_svp)
-                )
-                attr_score = bg_attr_win + llr_attr
-                # Exact branch-and-bound: log_pwms <= 0 so seq_weight * ls <= 0
+                # Stage 1 exact upper bound: log Phi(z) <= 0 and log_pwms <= 0
+                attr_ub = bg_attr_win + p_const + 0.5 * alpha_map * alpha_map * inv_vp
+                if attr_ub + lt_m <= group_best_val[g, start]:
+                    continue
+
+                # Stage 2 exact truncated-normal CDF, then lazy PWM
+                attr_score = attr_ub + _log_norm_cdf(alpha_map * inv_svp)
                 if attr_score + lt_m <= group_best_val[g, start]:
                     continue
 
@@ -558,6 +640,7 @@ def annotate_batch_gaussian_bayes(
     log_trans_eff = log_trans_active if two_state_bg else params.log_trans
 
     attrs_arr = batch.attributions
+    is_scalar_proj = batch.is_projected_scalar
     packed_arr = batch.packed_bases
     G = params.unique_lengths.shape[0]
     n_buckets = ep.sgemm_bucket_L.shape[0]
@@ -565,6 +648,8 @@ def annotate_batch_gaussian_bayes(
     use_hyp = w_hyp > 0.0
     use_proj = w_proj > 0.0
     use_seq = seq_weight > 0.0
+    if is_scalar_proj and use_hyp:
+        raise ValueError("Compact 2-D scalar AttributionBatch only supports attr_mode='projected'")
 
     w_hyp_inv_s2 = w_hyp / s2_hyp
     w_proj_inv_s2 = w_proj / s2_proj
@@ -590,6 +675,31 @@ def annotate_batch_gaussian_bayes(
     m_valid = m_valid.copy()
     m_valid[params.lengths > N] = 0
     m_bg_norm_win = params.lengths.astype(np.float64) * bg_const_active
+
+    # Precompute exact per-motif lower bound on s_prec so windows that cannot beat the
+    # background stay score even under maximum sequence LLR are skipped in one compare.
+    log_bg_stay = log_aa if two_state_bg else params.log_stay
+    min_bg_log = float(np.min(bg_log_freqs)) if use_seq else 0.0
+    m_s_prec_min = np.full(K, -np.inf, dtype=np.float64)
+    if not allow_neg:
+        for m in range(K):
+            if m_valid[m] == 0:
+                continue
+            L_m = float(params.lengths[m])
+            s_min = -float(m_mu_inv_tau2[m])
+            if min_alpha > 0.0:
+                s_min = max(
+                    s_min, float(min_alpha) * float(m_inv_v_post[m]) - float(m_mu_inv_tau2[m])
+                )
+            r_m = (
+                L_m * (log_bg_stay + float(seq_weight) * min_bg_log)
+                - float(m_prior_const[m])
+                - float(log_trans_eff[m])
+            )
+            if r_m > 0.0:
+                s_bg = math.sqrt(2.0 * r_m * float(m_inv_v_post[m])) - float(m_mu_inv_tau2[m])
+                s_min = max(s_min, s_bg - 1e-7)
+            m_s_prec_min[m] = s_min
 
     bucket_specs: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
     for b_idx in range(n_buckets):
@@ -630,34 +740,57 @@ def annotate_batch_gaussian_bayes(
             ih_v = bufs.ih_flat[: K * cols].reshape((K, cols)) if use_hyp else dummy_2d
             ip_v = bufs.ip_flat[: K * cols].reshape((K, cols)) if use_proj else dummy_2d
 
-            _prep_minibatch_gb(
-                attrs_arr,
-                packed_arr,
-                pos,
-                B,
-                max_L,
-                bg_log_freqs,
-                w_hyp_inv_s2,
-                w_proj_inv_s2,
-                bg_const_active,
-                w_hyp_inv_s2_q,
-                w_proj_inv_s2_q,
-                bg_const_quiet,
-                float(seq_weight),
-                use_hyp,
-                use_proj,
-                use_seq,
-                two_state_bg,
-                bufs.base_mb,
-                bufs.cs_hyp_mb,
-                bufs.cs_proj_mb,
-                bufs.bg_quiet_mb,
-                bufs.bg_active_mb,
-                X_h,
-                X_p,
-                bufs.a_pad,
-                bufs.p_pad,
-            )
+            if is_scalar_proj:
+                _prep_minibatch_gb_scalar(
+                    attrs_arr,
+                    packed_arr,
+                    pos,
+                    B,
+                    max_L,
+                    bg_log_freqs,
+                    w_proj_inv_s2,
+                    bg_const_active,
+                    w_proj_inv_s2_q,
+                    bg_const_quiet,
+                    float(seq_weight),
+                    use_seq,
+                    two_state_bg,
+                    bufs.base_mb,
+                    bufs.cs_proj_mb,
+                    bufs.bg_quiet_mb,
+                    bufs.bg_active_mb,
+                    X_p,
+                    bufs.p_pad,
+                )
+            else:
+                _prep_minibatch_gb(
+                    attrs_arr,
+                    packed_arr,
+                    pos,
+                    B,
+                    max_L,
+                    bg_log_freqs,
+                    w_hyp_inv_s2,
+                    w_proj_inv_s2,
+                    bg_const_active,
+                    w_hyp_inv_s2_q,
+                    w_proj_inv_s2_q,
+                    bg_const_quiet,
+                    float(seq_weight),
+                    use_hyp,
+                    use_proj,
+                    use_seq,
+                    two_state_bg,
+                    bufs.base_mb,
+                    bufs.cs_hyp_mb,
+                    bufs.cs_proj_mb,
+                    bufs.bg_quiet_mb,
+                    bufs.bg_active_mb,
+                    X_h,
+                    X_p,
+                    bufs.a_pad,
+                    bufs.p_pad,
+                )
 
             for k0, k1, D_b, W_h, W_p in bucket_specs:
                 if use_hyp:
@@ -687,6 +820,7 @@ def annotate_batch_gaussian_bayes(
                 m_prior_const,
                 m_bg_norm_win,
                 m_mu_inv_tau2,
+                m_s_prec_min,
                 w_hyp_inv_s2,
                 w_proj_inv_s2,
                 float(seq_weight),
@@ -709,6 +843,7 @@ def annotate_batch_gaussian_bayes(
                 bufs.gb_raw,
                 bufs.gb_alpha,
                 bufs.gb_mot,
+                bufs.cs_bg_a,
                 bufs.best_q,
                 bufs.best_a,
                 bufs.back_q,

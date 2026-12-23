@@ -29,7 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Streaming chunked `.npz` loader with 2-bit DNA byte-packing (`AttributionBatch`, 4 bases/byte, ~3× peak RSS reduction) and `--crop-width` / `--max-sequences` slicing.
   - Length-bucketed OpenBLAS `float32` `SGEMM` + `nogil` Numba fused Viterbi DP + exact branch-and-bound lazy PWM scoring with shared-memory multi-threading (`--workers`, `--chunk-size`).
   - Single-pass compiled Numba QC evaluation and pure-Python vector SVG rendering (~2–4× faster full-dataset annotation and reporting).
-- **Contribution BigWig + FASTA input support (`--attr-bw` / `--fasta`)**:
+- **Exact background-floor branch-and-bound pruning & compact projected `AttributionBatch`**:
+  - Added exact 3-stage background-stay upper-bound pruning (`m_s_prec_min` + `cs_bg_a` floor before `_log_norm_cdf` and lazy PWM scoring) in `fused_gb.py` (~3.5–4.8× faster `projected` decoding and ~2× faster `hybrid` decoding with bit-for-bit identical hits).
+  - Added compact 2-D `(n, N)` scalar projected `AttributionBatch` support (`projected_only=True` in `load_attribution_batch` and `load_attribution_batch_from_bigwig`, fused `_pack_ohe_and_project_chunk` Numba streaming, and `_prep_minibatch_gb_scalar`), cutting full-K562 peak RSS from `~1.4 GiB` to `~0.9 GiB`.
+  - Added ridge fallback to `np.linalg.solve` on `LinAlgError` in `eval/reconstruction.py` for degenerate overlapping-hit Gram systems.
+- **Contribution BigWig + FASTA input support (`--attr-bw` / `--fasta`)** ([#7](https://github.com/Danko-Lab/hmmmph/pull/7)):
   - Added `src/hmmmph/io/bigwig.py` (`load_fasta_index`, `resolve_bigwig_region_layout`, `load_attribution_batch_from_bigwig`) to load projected attribution maps directly from scalar contribution BigWigs via `figwig` and indexed FASTA (`.fai` or in-memory fallback) with zero new dependencies.
   - Wired `--attr-bw` and `--fasta` (paired with `--regions-bed` or `--regions-npz`) into both `hmmmph annotate` and `hmmmph report` (`write_report`).
 - **Genomic coordinate export & overlapping-peak deduplication** ([#6](https://github.com/Danko-Lab/hmmmph/pull/6)):

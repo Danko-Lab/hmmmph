@@ -235,6 +235,12 @@ class ViterbiDecoder:
                 progress_cb(n_seqs)
             return [(sid, []) for sid in seq_ids]
 
+        if batch.is_projected_scalar and (attr_mode != "projected" or emission_model == "gaussian"):
+            raise ValueError(
+                "Compact 2-D scalar AttributionBatch only supports attr_mode='projected' "
+                "with emission_model='gaussian_bayes' or 'student_t'"
+            )
+
         two_state_bg = self.background_model == "two_state"
         if emission_model == "gaussian_bayes":
             return annotate_batch_gaussian_bayes(
@@ -290,7 +296,7 @@ class ViterbiDecoder:
             for idx in range(start_idx, end_idx):
                 unpack_bases_2bit_1d(batch.packed_bases[idx], N, base_buf)
                 score_matrix_arrays(
-                    batch.attributions[idx],
+                    batch.row_4ch(idx, base_buf),
                     base_buf,
                     self.motifs,
                     sigma2,

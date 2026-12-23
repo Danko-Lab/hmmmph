@@ -604,10 +604,13 @@ def sample_projected_bg_windows(
             chosen = rng.choice(total, size=max_windows, replace=False)
         map_idx = chosen // L
         cols = chosen % L
-        bases = (
-            attr_maps.packed_bases[map_idx, cols >> 2] >> ((cols & 3) << 1).astype(np.uint8)
-        ) & np.uint8(3)
-        vals = attr_maps.attributions[map_idx, bases, cols].astype(np.float64, copy=False)
+        if attr_maps.is_projected_scalar:
+            vals = attr_maps.attributions[map_idx, cols].astype(np.float64, copy=False)
+        else:
+            bases = (
+                attr_maps.packed_bases[map_idx, cols >> 2] >> ((cols & 3) << 1).astype(np.uint8)
+            ) & np.uint8(3)
+            vals = attr_maps.attributions[map_idx, bases, cols].astype(np.float64, copy=False)
         return [vals.reshape(1, -1)]
 
     if not attr_maps:
@@ -703,7 +706,16 @@ def sample_bg_windows(
         map_idx = chosen // L
         cols = chosen % L
         # Return a single (4, M) array accepted by fit_sigma2_bg / fit_*_scale
-        sampled = attr_maps.attributions[map_idx, :, cols].T.astype(np.float64, copy=False)
+        if attr_maps.is_projected_scalar:
+            bases = (
+                attr_maps.packed_bases[map_idx, cols >> 2] >> ((cols & 3) << 1).astype(np.uint8)
+            ) & np.uint8(3)
+            sampled = np.zeros((4, chosen.size), dtype=np.float64)
+            sampled[bases, np.arange(chosen.size, dtype=np.int64)] = attr_maps.attributions[
+                map_idx, cols
+            ]
+        else:
+            sampled = attr_maps.attributions[map_idx, :, cols].T.astype(np.float64, copy=False)
         return [sampled]
 
     if not attr_maps:

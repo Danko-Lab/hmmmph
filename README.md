@@ -115,9 +115,9 @@ Full K562 PRO-cap BPNet (**56,129 peaks × 1,000 bp**, 8 CPUs, `--workers 8 --ch
 
 | Task | Wall Time (8 CPUs) | Peak RSS | Output |
 | --- | ---: | ---: | --- |
-| `hmmmph annotate` — Count (`22/22` motifs / `44` states) | **40–46s** (`2,230–2,730 seq/s` decode) | **1.4–1.5 GiB** | `428,498` hits |
+| `hmmmph annotate` — Count (`22/22` motifs / `44` states, `projected`) | **24–33s** (`~7,500 seq/s` decode, `7.4s`) | **0.9 GiB** | `293,448` hits (`.npz`) / `283,688` (`--attr-bw`) |
 | `hmmmph report` — Count (full QC + `figwig` BigWig metaplots) | **22–23s** | **1.4 GiB** | `2.5 MB` HTML + TSVs |
-| `hmmmph annotate` — Profile (`38/82` motifs / `76` states) | **32–44s** (`2,130–2,680 seq/s` decode) | **1.4 GiB** | `387,750` hits |
+| `hmmmph annotate` — Profile (`38/82` motifs / `76` states, `projected`) | **21–33s** (`~4,270 seq/s` decode, `13.1s`) | **0.9 GiB** | `229,021` hits (`.npz`) / `223,173` (`--attr-bw`) |
 | `hmmmph report` — Profile (full QC + `figwig` BigWig metaplots) | **17–24s** | **1.4 GiB** | `7.1 MB` HTML + TSVs |
 
 ## Documentation

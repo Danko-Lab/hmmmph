@@ -266,10 +266,10 @@ class AttributionMap:
 class AttributionBatch:
     """Memory-efficient contiguous batch of equal-length attribution maps.
 
-    Stores all sequences in a single ``(n, 4, N)`` ``float32`` attribution array
-    and a 2-bit byte-packed ``(n, ceil(N/4))`` ``uint8`` DNA array (4 bases per
-    byte; A=0, C=1, G=2, T=3), avoiding per-sequence Python object, ``float64``,
-    and DNA-string overhead.
+    Stores all sequences in either a dense ``(n, 4, N)`` ``float32`` attribution
+    array or a compact scalar projected ``(n, N)`` ``float32`` array (4× smaller
+    when only observed-base scores are needed) alongside a 2-bit byte-packed
+    ``(n, ceil(N/4))`` ``uint8`` DNA array (4 bases per byte; A=0, C=1, G=2, T=3).
 
     Callers may pass either ``packed_bases`` (already 2-bit packed) or
     unpacked ``base_indices`` ``(n, N)`` (automatically byte-packed).
@@ -282,10 +282,15 @@ class AttributionBatch:
         sequence_ids: list[str] | None = None,
         packed_bases: np.ndarray | None = None,
     ) -> None:
-        if attributions.ndim != 3 or attributions.shape[1] != 4:
-            raise ValueError(f"attributions must have shape (n, 4, N), got {attributions.shape}")
+        if attributions.ndim == 3 and attributions.shape[1] == 4:
+            n, _, seq_len = attributions.shape
+        elif attributions.ndim == 2:
+            n, seq_len = attributions.shape
+        else:
+            raise ValueError(
+                f"attributions must have shape (n, 4, N) or (n, N), got {attributions.shape}"
+            )
         self.attributions = attributions
-        n, _, seq_len = attributions.shape
         expected_bytes = (seq_len + 3) >> 2
 
         if packed_bases is not None:
@@ -313,6 +318,11 @@ class AttributionBatch:
             self.sequence_ids = sequence_ids
 
     @property
+    def is_projected_scalar(self) -> bool:
+        """True when attributions are stored compactly as 2-D ``(n, N)`` observed-base scalars."""
+        return self.attributions.ndim == 2
+
+    @property
     def base_indices(self) -> np.ndarray:
         """Return unpacked ``(n, N)`` ``uint8`` base indices (computed lazily)."""
         if self._unpacked_base_indices is None:
@@ -328,13 +338,24 @@ class AttributionBatch:
 
     @property
     def seq_len(self) -> int:
-        return int(self.attributions.shape[2])
+        return int(self.attributions.shape[-1])
 
     def base_indices_row(self, idx: int) -> np.ndarray:
         """Unpack a single sequence's base indices ``(N,)`` uint8."""
         assert self.packed_bases is not None
         out = np.empty(self.seq_len, dtype=np.uint8)
         unpack_bases_2bit_1d(self.packed_bases[idx], self.seq_len, out)
+        return out
+
+    def row_4ch(self, idx: int, base_buf: np.ndarray | None = None) -> np.ndarray:
+        """Return sequence *idx* attributions as a ``(4, N)`` array (expanding 2-D scalars)."""
+        if self.attributions.ndim == 3:
+            return self.attributions[idx]
+        seq_len = self.seq_len
+        if base_buf is None:
+            base_buf = self.base_indices_row(idx)
+        out = np.zeros((4, seq_len), dtype=self.attributions.dtype)
+        out[base_buf, np.arange(seq_len, dtype=np.int64)] = self.attributions[idx]
         return out
 
     def to_attribution_maps(self) -> list[AttributionMap]:
@@ -348,7 +369,7 @@ class AttributionBatch:
             out.append(
                 AttributionMap(
                     sequence=seq,
-                    attributions=self.attributions[i].astype(np.float64, copy=False),
+                    attributions=self.row_4ch(i, row_buf).astype(np.float64, copy=False),
                 )
             )
         return out
