@@ -5,8 +5,6 @@ from __future__ import annotations
 import numba
 import numpy as np
 
-from hmmmph.viterbi.params import ViterbiDecoderParams
-
 
 @numba.njit(cache=True, nogil=True)
 def _precompute_group_best(
@@ -34,20 +32,6 @@ def _precompute_group_best(
                 group_best_motif[g, start] = m
 
     return group_best_val, group_best_motif
-
-
-def _precompute_group_best_motif(
-    scores: np.ndarray,
-    params: ViterbiDecoderParams,
-) -> np.ndarray:
-    """Return best motif index for each length group and start position."""
-    _, group_best_motif = _precompute_group_best(
-        scores,
-        params.log_trans,
-        params.group_idx_by_motif,
-        params.unique_lengths.shape[0],
-    )
-    return group_best_motif
 
 
 @numba.njit(cache=True, nogil=True)

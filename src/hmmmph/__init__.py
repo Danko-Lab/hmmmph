@@ -61,7 +61,6 @@ from hmmmph.types import (
     SeqletInterval,
     expand_revcomp_motifs,
     pack_bases_2bit,
-    reverse_complement_motif,
     unpack_bases_2bit,
 )
 from hmmmph.viterbi import ViterbiDecoder, annotate, make_decoder_params, viterbi
@@ -109,7 +108,6 @@ __all__ = [
     "make_null_attr_maps",
     "make_trans_motif",
     "pack_bases_2bit",
-    "reverse_complement_motif",
     "sample_bg_windows",
     "sample_projected_bg_windows",
     "score_matrix",

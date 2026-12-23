@@ -31,7 +31,6 @@ from hmmmph.viterbi.dp import (
 from hmmmph.viterbi.fused_gb import annotate_batch_gaussian_bayes
 from hmmmph.viterbi.params import (
     VALID_BACKGROUND_MODELS,
-    _length_grouping_is_worthwhile,
     _run_chunked,
     _two_state_log_transitions,
     make_decoder_params,
@@ -103,7 +102,7 @@ class ViterbiDecoder:
 
         scores_arr = np.asarray(scores, dtype=np.float64)
         alphas_arr = np.asarray(alphas, dtype=np.float64)
-        use_grouped = _length_grouping_is_worthwhile(K, self.params.unique_lengths.shape[0])
+        use_grouped = self.params.unique_lengths.shape[0] * 2 <= K
         use_two_state = self.background_model == "two_state" or scores_arr.shape[0] == K + 2
 
         if use_two_state:
@@ -272,7 +271,7 @@ class ViterbiDecoder:
         allow_neg = not filter_negative_alpha
         tls = threading.local()
 
-        def _get_buffers():
+        def _decode_range(start_idx: int, end_idx: int) -> list[tuple[str, list[Annotation]]]:
             bufs = getattr(tls, "bufs", None)
             if bufs is None:
                 bufs = (
@@ -286,10 +285,7 @@ class ViterbiDecoder:
                     np.empty(N, dtype=np.uint8),
                 )
                 tls.bufs = bufs
-            return bufs
-
-        def _decode_range(start_idx: int, end_idx: int) -> list[tuple[str, list[Annotation]]]:
-            scores_buf, alphas_buf, scratch, base_buf = _get_buffers()
+            scores_buf, alphas_buf, scratch, base_buf = bufs
             out: list[tuple[str, list[Annotation]]] = []
             for idx in range(start_idx, end_idx):
                 unpack_bases_2bit_1d(batch.packed_bases[idx], N, base_buf)

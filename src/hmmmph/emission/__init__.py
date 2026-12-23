@@ -29,7 +29,6 @@ from hmmmph.emission.params import (
     resolve_emission_params,
     resolve_sigma2_scales,
     smooth_pwm,
-    template_from_pwm,
 )
 from hmmmph.emission.scoring import score_matrix, score_matrix_arrays
 
@@ -60,5 +59,4 @@ __all__ = [
     "score_matrix",
     "score_matrix_arrays",
     "smooth_pwm",
-    "template_from_pwm",
 ]

@@ -7,7 +7,6 @@ from hmmmph.types import (
     AttributionMap,
     Motif,
     expand_revcomp_motifs,
-    reverse_complement_motif,
 )
 
 
@@ -58,7 +57,7 @@ class TestMotif:
         mhc = np.arange(12, dtype=float).reshape(4, 3)
         m = Motif(name="ACG", pwm=pwm, mean_hyp_contrib=mhc, n_seqlets=42)
 
-        rc = reverse_complement_motif(m)
+        rc = m.reverse_complement()
         assert rc.name == "ACG"
         assert rc.strand == "-"
         assert rc.n_seqlets == 42

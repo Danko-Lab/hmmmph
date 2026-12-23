@@ -142,12 +142,6 @@ def information_content(pwm: np.ndarray) -> np.ndarray:
     return 2.0 - entropy
 
 
-def template_from_pwm(pwm: np.ndarray) -> np.ndarray:
-    """Build an attribution template from a PWM weighted by per-column information content."""
-    ic = information_content(pwm)
-    return ic[np.newaxis, :] * pwm
-
-
 def _build_sgemm_buckets(
     lengths: np.ndarray,
     templates_f32: np.ndarray,

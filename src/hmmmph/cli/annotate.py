@@ -37,14 +37,6 @@ from hmmmph.types import AttributionBatch, Motif, expand_revcomp_motifs
 from hmmmph.viterbi import VALID_BACKGROUND_MODELS, ViterbiDecoder
 
 
-def _length_distribution(lengths: np.ndarray) -> str:
-    """Summarize unique motif lengths as compact ``length:count`` pairs."""
-    if lengths.size == 0:
-        return "none"
-    unique, counts = np.unique(lengths, return_counts=True)
-    return ", ".join(f"{int(length)}:{int(count)}" for length, count in zip(unique, counts))
-
-
 def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann = sub.add_parser(
         "annotate",
@@ -567,14 +559,19 @@ def _run_annotate(args: argparse.Namespace) -> None:
         n_contrib_kept = sum(
             1 for m in decode_motifs if decode_trim_sources[m.name] == "contrib_scores"
         )
+        uniq_lens, uniq_counts = np.unique(decode_lengths, return_counts=True)
+        len_dist = (
+            ", ".join(f"{int(length)}:{int(c)}" for length, c in zip(uniq_lens, uniq_counts))
+            or "none"
+        )
         print(
             "  decoder motif spans: "
             f"{n_decode_trimmed}/{len(decode_motifs)} trimmed at "
             f"{args.decode_cwm_trim_threshold:g}; "
             f"length min/median/max="
             f"{decode_lengths.min()}/{np.median(decode_lengths):.1f}/{decode_lengths.max()}; "
-            f"unique lengths ({len(np.unique(decode_lengths))})="
-            f"{_length_distribution(decode_lengths)}; "
+            f"unique lengths ({len(uniq_lens)})="
+            f"{len_dist}; "
             f"trim source contrib_scores={n_contrib_kept}, "
             f"hypothetical_fallback={len(decode_motifs) - n_contrib_kept}",
             flush=True,

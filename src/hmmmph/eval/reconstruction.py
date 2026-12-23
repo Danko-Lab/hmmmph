@@ -219,11 +219,6 @@ def _eval_batch_nonoverlap(
     )
 
 
-def _oriented_template(motif: Motif, strand: str, projected: bool) -> np.ndarray:
-    base = motif.cwm_contrib if projected else motif.mean_hyp_contrib
-    return base[::-1, ::-1] if strand == "-" else base
-
-
 def _aligned_window_coords(
     hit: Annotation,
     template_len: int,
@@ -260,7 +255,8 @@ def _reconstruct_sequence(
         coords = _aligned_window_coords(h, motif.length, N)
         if coords is None:
             continue
-        tmpl = _oriented_template(motif, h.strand, projected=projected)
+        base = motif.cwm_contrib if projected else motif.mean_hyp_contrib
+        tmpl = base[::-1, ::-1] if h.strand == "-" else base
         placed.append((coords[0], coords[1], tmpl, float(h.alpha)))
 
     recon = np.zeros_like(target, dtype=np.float64)

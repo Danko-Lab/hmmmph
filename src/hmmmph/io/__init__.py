@@ -10,7 +10,6 @@ from hmmmph.io.annotations import (
     write_annotations,
 )
 from hmmmph.io.modisco import (
-    _sorted_pattern_keys,
     contribution_support_span,
     load_contrib_scores,
     load_motifs,
@@ -35,7 +34,6 @@ __all__ = [
     "_load_npz_array",
     "_read_npy_header",
     "_resolve_crop_bounds",
-    "_sorted_pattern_keys",
     "contribution_support_span",
     "is_projected_attribution_array",
     "load_annotations",

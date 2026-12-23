@@ -12,7 +12,6 @@ from hmmmph.eval.types import (
     BucketSummary,
     EvalReport,
     PerMotifEval,
-    _length_bucket,
     _resolve_seq_ids,
 )
 from hmmmph.types import Annotation, AttributionBatch, AttributionMap, Motif, SeqletInterval
@@ -86,7 +85,7 @@ def evaluate_annotations(
         alphas = hits_per_motif.get(m.name, [])
         n_hits = len(alphas)
         n_sq = recall.per_motif_seqlets.get(m.name, 0)
-        bkt = _length_bucket(m.length)
+        bkt = "short" if m.length <= 5 else ("medium" if m.length <= 10 else "long")
         r_val = recall.per_motif_recall.get(m.name, float("nan"))
         sr_val = recall.per_motif_strand_recall.get(m.name, float("nan"))
         ar_val = recall.per_motif_any_recall.get(m.name, float("nan"))

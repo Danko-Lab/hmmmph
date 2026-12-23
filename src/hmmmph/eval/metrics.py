@@ -6,7 +6,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from hmmmph.eval.types import FragmentationSummary, SeqletRecallSummary, _overlap_bp
+from hmmmph.eval.types import FragmentationSummary, SeqletRecallSummary
 from hmmmph.types import Annotation, AttributionMap, SeqletInterval
 
 
@@ -47,7 +47,7 @@ def evaluate_seqlet_recall(
         best_offset: float | None = None
 
         for h in seq_hits:
-            ov = _overlap_bp(sq.start, sq.end, h.start, h.end)
+            ov = min(sq.end, h.end) - max(sq.start, h.start)
             if ov <= 0:
                 continue
             min_len = min(sq_len, h.end - h.start)

@@ -11,7 +11,6 @@ from hmmmph.emission import (
     motif_score_track,
     score_matrix,
     smooth_pwm,
-    template_from_pwm,
 )
 from hmmmph.types import AttributionMap, Motif
 
@@ -134,28 +133,6 @@ class TestInformationContent:
         ic = information_content(pwm)
         assert np.all(ic >= -1e-10)
         assert np.all(ic <= 2.0 + 1e-10)
-
-
-# ---------------------------------------------------------------------------
-# template_from_pwm
-# ---------------------------------------------------------------------------
-
-
-class TestTemplateFromPWM:
-    def test_shape(self):
-        assert template_from_pwm(uniform_pwm(6)).shape == (4, 6)
-
-    def test_uniform_pwm_gives_zero_template(self):
-        # IC = 0 everywhere → template should be all zeros
-        T = template_from_pwm(uniform_pwm(6))
-        np.testing.assert_allclose(T, 0.0, atol=1e-10)
-
-    def test_conserved_position_dominates(self):
-        pwm = uniform_pwm(4).copy()
-        pwm[:, 2] = [1.0, 0.0, 0.0, 0.0]  # position 2 fully conserved for A
-        T = template_from_pwm(pwm)
-        # Position 2 should have larger magnitude than degenerate positions
-        assert np.abs(T[:, 2]).sum() > np.abs(T[:, 0]).sum()
 
 
 # ---------------------------------------------------------------------------

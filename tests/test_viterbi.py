@@ -5,9 +5,7 @@ from hmmmph.emission import score_matrix
 from hmmmph.types import AttributionMap, Motif, expand_revcomp_motifs
 from hmmmph.viterbi import (
     ViterbiDecoder,
-    _length_grouping_is_worthwhile,
     _precompute_group_best,
-    _precompute_group_best_motif,
     _viterbi_dp,
     _viterbi_dp_grouped,
     annotate,
@@ -422,19 +420,10 @@ class TestKernelEquivalence:
             params.group_idx_by_motif,
             params.unique_lengths.shape[0],
         )
-        dispatched = _precompute_group_best_motif(scores, params)
 
         np.testing.assert_array_equal(expected, compiled)
-        np.testing.assert_array_equal(expected, dispatched)
         np.testing.assert_allclose(exp_val, comp_val)
         assert expected[params.group_idx_by_motif[2], 8] == 2
-
-    def test_length_grouping_dispatch_uses_conservative_threshold(self):
-        assert _length_grouping_is_worthwhile(K=50, n_unique_lengths=1)
-        assert _length_grouping_is_worthwhile(K=50, n_unique_lengths=25)
-        assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=26)
-        assert not _length_grouping_is_worthwhile(K=50, n_unique_lengths=49)
-        assert not _length_grouping_is_worthwhile(K=10, n_unique_lengths=10)
 
     def test_annotate_batch_matches_sequential_two_state_hybrid(self):
         from hmmmph.types import AttributionBatch, expand_revcomp_motifs

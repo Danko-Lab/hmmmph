@@ -3,7 +3,6 @@
 from hmmmph.viterbi.decoder import ViterbiDecoder, annotate, viterbi
 from hmmmph.viterbi.dp import (
     _precompute_group_best,
-    _precompute_group_best_motif,
     _viterbi_dp,
     _viterbi_dp_grouped,
     _viterbi_dp_two_state,
@@ -12,15 +11,12 @@ from hmmmph.viterbi.dp import (
 from hmmmph.viterbi.params import (
     VALID_BACKGROUND_MODELS,
     ViterbiDecoderParams,
-    _length_grouping_is_worthwhile,
     _two_state_log_transitions,
     make_decoder_params,
 )
 
 __all__ = [
-    "_length_grouping_is_worthwhile",
     "_precompute_group_best",
-    "_precompute_group_best_motif",
     "_two_state_log_transitions",
     "_viterbi_dp",
     "_viterbi_dp_grouped",

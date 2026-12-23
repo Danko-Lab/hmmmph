@@ -11,11 +11,6 @@ import numpy as np
 from hmmmph.types import Motif, SeqletInterval
 
 
-def _sorted_pattern_keys(group: h5py.Group) -> list[str]:
-    """Return pattern keys sorted numerically (pattern_0, pattern_1, ..., pattern_10, ...)."""
-    return sorted(group.keys(), key=lambda k: int(k.split("_")[-1]))
-
-
 def _iter_h5_patterns(
     h5_path: str | Path,
     pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
@@ -27,7 +22,7 @@ def _iter_h5_patterns(
                 continue
             prefix = "pos" if "pos" in group_name else "neg"
             grp = f[group_name]
-            for pattern_key in _sorted_pattern_keys(grp):
+            for pattern_key in sorted(grp.keys(), key=lambda k: int(k.split("_")[-1])):
                 yield group_name, pattern_key, f"{prefix}_{pattern_key}", grp[pattern_key]
 
 

@@ -9,24 +9,12 @@ import numpy as np
 from hmmmph.types import AttributionBatch, AttributionMap
 
 
-def _length_bucket(length: int) -> str:
-    if length <= 5:
-        return "short"
-    if length <= 10:
-        return "medium"
-    return "long"
-
-
 def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     na = float(np.linalg.norm(a))
     nb = float(np.linalg.norm(b))
     if na <= 0.0 or nb <= 0.0:
         return float("nan")
     return float(np.sum(a * b) / (na * nb))
-
-
-def _overlap_bp(s1: int, e1: int, s2: int, e2: int) -> int:
-    return max(0, min(e1, e2) - max(s1, s2))
 
 
 def _resolve_seq_ids(

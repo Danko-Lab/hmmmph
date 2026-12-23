@@ -67,12 +67,6 @@ def _fmt_opt(val: float | None, fmt: str = "{:.3f}", *, missing: str = "—") ->
     return fmt.format(val)
 
 
-def _load_template() -> Template:
-    pkg = __package__ or "hmmmph.report"
-    html_src = importlib_resources.files(pkg).joinpath("template.html").read_text(encoding="utf-8")
-    return Template(html_src)
-
-
 def _write_companion_tsvs(
     tsv_dir: Path,
     summary_rows: list[dict[str, Any]],
@@ -588,7 +582,12 @@ def write_report(
             overlap_str=_fmt_opt(fr.frac_hits_overlapping, "{:.1%}"),
         )
 
-    html = _load_template().render(
+    html_src = (
+        importlib_resources.files(__package__ or "hmmmph.report")
+        .joinpath("template.html")
+        .read_text(encoding="utf-8")
+    )
+    html = Template(html_src).render(
         date=_date.today().isoformat(),
         n_motifs=len(motifs_raw),
         n_seqs_total=total_seqs,

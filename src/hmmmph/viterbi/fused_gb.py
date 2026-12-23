@@ -607,15 +607,11 @@ def annotate_batch_gaussian_bayes(
     tls_mb = threading.local()
     dummy_2d = np.empty((1, 1), dtype=np.float32)
 
-    def _get_mb_buffers() -> _MinibatchBuffers:
+    def _decode_chunk_fused(start_i: int, end_i: int) -> list[tuple[str, list[Annotation]]]:
         bufs: _MinibatchBuffers | None = getattr(tls_mb, "bufs", None)
         if bufs is None:
             bufs = _MinibatchBuffers.allocate(mb_size, N, K, G, max_L, use_hyp, use_proj)
             tls_mb.bufs = bufs
-        return bufs
-
-    def _decode_chunk_fused(start_i: int, end_i: int) -> list[tuple[str, list[Annotation]]]:
-        bufs = _get_mb_buffers()
         chunk_lists: list[list[Annotation]] = [[] for _ in range(end_i - start_i)]
         pos = start_i
         while pos < end_i:

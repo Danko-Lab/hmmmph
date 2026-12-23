@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 
 from hmmmph.io import (
-    _sorted_pattern_keys,
     contribution_support_span,
     is_projected_attribution_array,
     load_attribution_maps,
@@ -46,7 +45,7 @@ def _make_npz(path: Path, arr: np.ndarray) -> None:
 
 
 # ---------------------------------------------------------------------------
-# _sorted_pattern_keys
+# Pattern key ordering (via load_motifs)
 # ---------------------------------------------------------------------------
 
 
@@ -54,20 +53,13 @@ class TestSortedPatternKeys:
     def test_numeric_order(self, tmp_path):
         p = tmp_path / "t.h5"
         with h5py.File(p, "w") as f:
-            g = f.create_group("g")
+            g = f.create_group("pos_patterns")
             for k in ["pattern_10", "pattern_2", "pattern_0", "pattern_1"]:
-                g.create_group(k)
-        with h5py.File(p, "r") as f:
-            keys = _sorted_pattern_keys(f["g"])
-        assert keys == ["pattern_0", "pattern_1", "pattern_2", "pattern_10"]
-
-    def test_single_key(self, tmp_path):
-        p = tmp_path / "t.h5"
-        with h5py.File(p, "w") as f:
-            g = f.create_group("g")
-            g.create_group("pattern_0")
-        with h5py.File(p, "r") as f:
-            assert _sorted_pattern_keys(f["g"]) == ["pattern_0"]
+                pg = g.create_group(k)
+                pg.create_dataset("sequence", data=np.full((4, 4), 0.25))
+                pg.create_dataset("hypothetical_contribs", data=np.zeros((4, 4)))
+        names = [m.name for m in load_motifs(p)]
+        assert names == ["pos_pattern_0", "pos_pattern_1", "pos_pattern_2", "pos_pattern_10"]
 
 
 # ---------------------------------------------------------------------------

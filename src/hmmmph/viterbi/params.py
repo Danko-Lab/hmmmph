@@ -50,11 +50,6 @@ def make_decoder_params(
     )
 
 
-def _length_grouping_is_worthwhile(K: int, n_unique_lengths: int) -> bool:
-    """Return whether grouped Viterbi should beat the per-motif Numba kernel."""
-    return n_unique_lengths * 2 <= K
-
-
 def _two_state_log_transitions(
     log_trans: np.ndarray,
     log_stay: float,
