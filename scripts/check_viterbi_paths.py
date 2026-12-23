@@ -3,8 +3,8 @@
 Run with:
     uv run python scripts/check_viterbi_paths.py
 
-The exactness check treats ``_viterbi_dp_scalar`` as the reference and compares
-the numpy, compiled numba, grouped, public ``viterbi()``, and reusable
+The exactness check treats ``_viterbi_dp.py_func`` as the reference and compares
+the compiled Numba, grouped, public ``viterbi()``, and reusable
 ``ViterbiDecoder.decode()`` paths against it.
 """
 
@@ -26,16 +26,10 @@ if str(SRC) not in sys.path:
 
 from hmmmph.types import Annotation, Motif  # noqa: E402
 from hmmmph.viterbi import (  # noqa: E402
-    _USE_NUMBA,
     ViterbiDecoder,
-    _precompute_group_best_motif,
-    _precompute_group_best_motif_numba,
-    _precompute_group_best_motif_scalar,
+    _precompute_group_best,
     _viterbi_dp,
     _viterbi_dp_grouped,
-    _viterbi_dp_grouped_scalar,
-    _viterbi_dp_np,
-    _viterbi_dp_scalar,
     make_decoder_params,
     viterbi,
 )
@@ -104,22 +98,6 @@ def scalar_args(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
     return case.scores, case.alphas, params.lengths, params.log_trans, params.log_stay
 
 
-def grouped_args(
-    case: Case,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-    params = make_decoder_params(case.motifs, case.trans_motif)
-    group_best_motif = _precompute_group_best_motif(case.scores, params)
-    return (
-        case.scores,
-        case.alphas,
-        params.lengths,
-        params.unique_lengths,
-        group_best_motif,
-        params.log_trans,
-        params.log_stay,
-    )
-
-
 def precompute_args(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     params = make_decoder_params(case.motifs, case.trans_motif)
     return (
@@ -128,6 +106,34 @@ def precompute_args(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, int
         params.group_idx_by_motif,
         params.unique_lengths.shape[0],
     )
+
+
+def grouped_args_with_params(
+    case: Case,
+    params,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    gb_val, gb_mot = _precompute_group_best(
+        case.scores,
+        params.log_trans,
+        params.group_idx_by_motif,
+        params.unique_lengths.shape[0],
+    )
+    return (
+        case.scores,
+        case.alphas,
+        params.lengths,
+        params.unique_lengths,
+        gb_val,
+        gb_mot,
+        params.log_stay,
+    )
+
+
+def grouped_args(
+    case: Case,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    params = make_decoder_params(case.motifs, case.trans_motif)
+    return grouped_args_with_params(case, params)
 
 
 def annotations_from_kernel(case: Case, result: KernelResult) -> list[Annotation]:
@@ -173,34 +179,23 @@ def assert_annotations_exact(
 
 
 def check_exactness() -> None:
-    print(f"numba available: {_USE_NUMBA}")
-    print("\nExactness")
+    print("Exactness")
     print("-" * 9)
 
     for case in make_cases():
-        reference = _viterbi_dp_scalar(*scalar_args(case))
+        reference = _viterbi_dp.py_func(*scalar_args(case))
         expected_anns = annotations_from_kernel(case, reference)
 
+        pc_exp_val, pc_exp_mot = _precompute_group_best.py_func(*precompute_args(case))
+        pc_act_val, pc_act_mot = _precompute_group_best(*precompute_args(case))
+        if not np.array_equal(pc_exp_mot, pc_act_mot) or not np.array_equal(pc_exp_val, pc_act_val):
+            raise AssertionError(f"{case.name}: compiled group precompute mismatch")
+
         paths: list[tuple[str, Callable[[], KernelResult]]] = [
-            ("numpy", lambda case=case: _viterbi_dp_np(*scalar_args(case))),
-            (
-                "grouped-python",
-                lambda case=case: _viterbi_dp_grouped_scalar(*grouped_args(case)),
-            ),
+            ("grouped-python", lambda case=case: _viterbi_dp_grouped.py_func(*grouped_args(case))),
+            ("numba", lambda case=case: _viterbi_dp(*scalar_args(case))),
+            ("grouped-numba", lambda case=case: _viterbi_dp_grouped(*grouped_args(case))),
         ]
-        if _USE_NUMBA:
-            precompute_expected = _precompute_group_best_motif_scalar(*precompute_args(case))
-            precompute_actual = _precompute_group_best_motif_numba(*precompute_args(case))
-            if not np.array_equal(precompute_expected, precompute_actual):
-                raise AssertionError(f"{case.name}: compiled group precompute mismatch")
-
-            paths.extend(
-                [
-                    ("numba", lambda case=case: _viterbi_dp(*scalar_args(case))),
-                    ("grouped-numba", lambda case=case: _viterbi_dp_grouped(*grouped_args(case))),
-                ]
-            )
-
         for label, fn in paths:
             assert_kernel_exact(label, reference, fn())
 
@@ -238,11 +233,9 @@ def benchmark(repeat: int, number: int) -> None:
     print("-" * 7)
     header = (
         f"{'case':<16} {'N':>7} {'K':>4} {'G':>3} "
-        f"{'scalar':>9} {'numpy':>9} {'group-py':>9} "
-        f"{'viterbi':>9} {'decoder':>9}"
+        f"{'scalar':>9} {'group-py':>9} {'viterbi':>9} {'decoder':>9} "
+        f"{'numba':>9} {'precomp':>9} {'group-nb':>9} {'group-total':>11}"
     )
-    if _USE_NUMBA:
-        header += f" {'numba':>9} {'precomp':>9} {'group-nb':>9} {'group-total':>11}"
     print(header)
     print("-" * len(header))
 
@@ -258,66 +251,39 @@ def benchmark(repeat: int, number: int) -> None:
         )
         decoder = ViterbiDecoder(case.motifs, case.trans_motif)
 
+        _viterbi_dp(*s_args)
+        _viterbi_dp_grouped(*g_args)
+        _precompute_group_best(*pc_args)
+
         timings = {
-            "scalar": bench_ms(lambda: _viterbi_dp_scalar(*s_args), repeat, number),
-            "numpy": bench_ms(lambda: _viterbi_dp_np(*s_args), repeat, number),
-            "group-py": bench_ms(lambda: _viterbi_dp_grouped_scalar(*g_args), repeat, number),
+            "scalar": bench_ms(lambda: _viterbi_dp.py_func(*s_args), repeat, number),
+            "group-py": bench_ms(lambda: _viterbi_dp_grouped.py_func(*g_args), repeat, number),
             "viterbi": bench_ms(
                 lambda: viterbi(case.scores, case.alphas, case.motifs, case.trans_motif),
                 repeat,
                 number,
             ),
             "decoder": bench_ms(lambda: decoder.decode(case.scores, case.alphas), repeat, number),
-        }
-
-        if _USE_NUMBA:
-            _viterbi_dp(*s_args)
-            _viterbi_dp_grouped(*g_args)
-            _precompute_group_best_motif_numba(*pc_args)
-            timings["numba"] = bench_ms(lambda: _viterbi_dp(*s_args), repeat, number)
-            timings["precomp"] = bench_ms(
-                lambda: _precompute_group_best_motif_numba(*pc_args),
-                repeat,
-                number,
-            )
-            timings["group-nb"] = bench_ms(lambda: _viterbi_dp_grouped(*g_args), repeat, number)
-            timings["group-total"] = bench_ms(
+            "numba": bench_ms(lambda: _viterbi_dp(*s_args), repeat, number),
+            "precomp": bench_ms(lambda: _precompute_group_best(*pc_args), repeat, number),
+            "group-nb": bench_ms(lambda: _viterbi_dp_grouped(*g_args), repeat, number),
+            "group-total": bench_ms(
                 lambda case=case, params=params: _viterbi_dp_grouped(
                     *grouped_args_with_params(case, params)
                 ),
                 repeat,
                 number,
-            )
+            ),
+        }
 
-        row = (
+        print(
             f"{case.name:<16} {case.scores.shape[1]:>7} {len(case.motifs):>4} "
             f"{params.unique_lengths.shape[0]:>3} "
-            f"{timings['scalar']:>9.2f} {timings['numpy']:>9.2f} "
-            f"{timings['group-py']:>9.2f} {timings['viterbi']:>9.2f} "
-            f"{timings['decoder']:>9.2f}"
+            f"{timings['scalar']:>9.2f} {timings['group-py']:>9.2f} "
+            f"{timings['viterbi']:>9.2f} {timings['decoder']:>9.2f} "
+            f"{timings['numba']:>9.2f} {timings['precomp']:>9.2f} "
+            f"{timings['group-nb']:>9.2f} {timings['group-total']:>11.2f}"
         )
-        if _USE_NUMBA:
-            row += (
-                f" {timings['numba']:>9.2f} {timings['precomp']:>9.2f} "
-                f"{timings['group-nb']:>9.2f} {timings['group-total']:>11.2f}"
-            )
-        print(row)
-
-
-def grouped_args_with_params(
-    case: Case,
-    params,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-    group_best_motif = _precompute_group_best_motif(case.scores, params)
-    return (
-        case.scores,
-        case.alphas,
-        params.lengths,
-        params.unique_lengths,
-        group_best_motif,
-        params.log_trans,
-        params.log_stay,
-    )
 
 
 def main() -> None:

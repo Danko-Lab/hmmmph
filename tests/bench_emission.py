@@ -13,9 +13,7 @@ import numpy as np
 
 from hmmmph.emission import (
     _LOG2PI,
-    _USE_NUMBA,
     _sliding_inner,
-    _sliding_log_pwm,
     _sliding_sq_sum,
     background_score_track,
     make_emission_params,
@@ -93,7 +91,8 @@ def score_matrix_reference(
         log_attr = -2.0 * L * (_LOG2PI + np.log(sigma2[m])) - (sq_sum - explained) / (
             2.0 * sigma2[m]
         )
-        log_seq = _sliding_log_pwm(motif.pwm, base_idx)
+        windows = np.lib.stride_tricks.sliding_window_view(base_idx, L)
+        log_seq = np.log(np.clip(motif.pwm, 1e-9, 1.0))[windows, np.arange(L)].sum(axis=1)
         n_valid = N - L + 1
         scores[m, :n_valid] = log_seq + log_attr
         alphas[m, :n_valid] = motif_alphas
@@ -119,7 +118,6 @@ def bench_chunk_packing() -> None:
 
 def main() -> None:
     header = (
-        f"numba available: {_USE_NUMBA}\n\n"
         f"{'case':<16} {'N':>7} {'K':>4} {'G':>4} "
         f"{'emit-ref':>10} {'emit':>10} {'emit-cached':>12} "
         f"{'emit-speed':>11} {'viterbi':>10} {'decode':>10}"

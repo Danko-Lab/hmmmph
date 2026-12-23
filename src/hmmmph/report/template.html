@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>hmmmph Motif Hit Calling Report</title>
+<style>
+* { box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+       max-width: 1520px; margin: 0 auto; padding: 24px; color: #222; }
+h1 { border-bottom: 2px solid #222; padding-bottom: 0.3em; margin-bottom: 0.2em; }
+h2 { color: #222; margin-top: 2.2em; border-bottom: 1px solid #ddd; padding-bottom: 0.2em; }
+h3 { color: #555; font-size: 0.92em; margin: 0.8em 0 0.3em; font-weight: 600; }
+a { color: #1f6f9f; text-decoration: none; }
+a:hover { text-decoration: underline; }
+.meta { color: #777; font-size: 0.88em; margin-bottom: 1.8em; }
+.cards { display: flex; gap: 0.9em; flex-wrap: wrap; margin: 1em 0 1.8em; }
+.card { background: #f6f8fa; border: 1px solid #e5e8ec; border-radius: 6px;
+        padding: 0.9em 1.3em; min-width: 155px; }
+.card .val { font-size: 1.75em; font-weight: 700; color: #222; line-height: 1.15; }
+.card .lbl { font-size: 0.8em; color: #666; margin-top: 0.25em; }
+.card .sub { font-size: 0.74em; color: #888; margin-top: 0.15em; }
+.qc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+           gap: 1.6em; align-items: start; margin: 1em 0 1.5em; }
+.qc-panel { background: #fff; border: 1px solid #eceff2; border-radius: 6px; padding: 1em; }
+.qc-panel p { color: #777; font-size: 0.82em; margin: 0.2em 0 0.6em; }
+table { border-collapse: collapse; width: 100%; font-size: 0.82em; margin-top: 0.5em; }
+.table-wrap { overflow-x: auto; }
+th { background: #f0f2f5; text-align: left; padding: 7px 8px;
+     font-weight: 600; border-bottom: 2px solid #ccc; white-space: nowrap; }
+td { padding: 5px 8px; border-bottom: 1px solid #eee; vertical-align: middle; }
+tr:hover td { background: #fafafa; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.warn { color: #c0392b; font-weight: 600; }
+td.good { color: #1b7f46; font-weight: 600; }
+img.thumb { height: 42px; display: block; }
+img.mp-thumb { height: 50px; display: block; }
+img.logo { max-width: 100%; max-height: 110px; display: block; margin: 0.3em 0; }
+img.hist { max-width: 380px; width: 100%; display: block; }
+img.metaplot { max-width: 560px; width: 100%; display: block; }
+img.heatmap { max-width: 620px; width: 100%; display: block; margin: 1em 0; }
+img.scatter { max-width: 100%; display: block; margin: 0.4em 0; }
+.motif-section { margin: 2em 0; padding: 1.3em 1.5em; border: 1px solid #e6e9ed;
+                 border-radius: 8px; background: #fcfcfd; }
+.motif-stats { font-size: 0.88em; color: #555; margin: 0.3em 0 0.9em; }
+.motif-stats .hs { font-weight: 600; color: #222; }
+.cwm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+            gap: 1.2em; margin: 0.6em 0 1em; }
+.motif-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+              gap: 1.6em; margin-top: 0.8em; align-items: start; }
+code { background: #eef1f4; padding: 1px 5px; border-radius: 3px; font-size: 0.9em; }
+</style>
+</head>
+<body>
+
+<h1>hmmmph Motif Hit Calling Report</h1>
+<p class="meta">
+  Generated {{ date }}
+  &nbsp;|&nbsp; {{ n_motifs }} motifs
+  &nbsp;|&nbsp; {{ n_seqs_total }} sequences
+  {% if has_eval %}&nbsp;|&nbsp; Full attribution &amp; seqlet QC enabled{% endif %}
+  {% if has_metaplots %}
+    &nbsp;|&nbsp; {{ metaplot_mode_label }} signal metaplots (±{{ metaplot_flank }} bp)
+  {% endif %}
+</p>
+
+<h2>Overview &amp; Global QC</h2>
+<div class="cards">
+  <div class="card">
+    <div class="val">{{ "{:,}".format(total_annotations) }}</div>
+    <div class="lbl">Total motif hits</div>
+    <div class="sub">{{ "%.2f"|format(annotations_per_seq) }} hits / seq</div>
+  </div>
+  <div class="card">
+    <div class="val">{{ "{:,}".format(n_seqs_annotated) }}</div>
+    <div class="lbl">Sequences with ≥1 hit</div>
+    <div class="sub">
+      {{ "%.1f"|format(100 * n_seqs_annotated / n_seqs_total) if n_seqs_total else "0.0" }}%
+      of {{ n_seqs_total }}
+    </div>
+  </div>
+  {% if total_seqlets > 0 %}
+  <div class="card">
+    <div class="val">{{ "{:,}".format(total_seqlets) }}</div>
+    <div class="lbl">TF-MoDISco seqlets</div>
+    <div class="sub">{{ "%.1f"|format(overall_hits_per_seqlet) }}× hits / seqlets</div>
+  </div>
+  {% endif %}
+  {% if eval_summary %}
+  <div class="card">
+    <div class="val">{{ eval_summary.seqlet_recall_str }}</div>
+    <div class="lbl">Seqlet recall</div>
+    <div class="sub">
+      Strand: {{ eval_summary.strand_recall_str }} &nbsp;|&nbsp;
+      Any: {{ eval_summary.any_recall_str }}
+    </div>
+  </div>
+  <div class="card">
+    <div class="val">{{ eval_summary.r2_proj_str }}</div>
+    <div class="lbl">Projected R²</div>
+    <div class="sub">
+      Median seq: {{ eval_summary.med_r2_proj_str }} &nbsp;|&nbsp;
+      Hyp R²: {{ eval_summary.r2_hyp_str }}
+    </div>
+  </div>
+  <div class="card">
+    <div class="val">{{ eval_summary.cwm_proj_str }}</div>
+    <div class="lbl">Hit–Seqlet CWM sim</div>
+    <div class="sub">
+      Macro: {{ eval_summary.cwm_macro_str }} &nbsp;|&nbsp;
+      Hyp: {{ eval_summary.cwm_hyp_str }}
+    </div>
+  </div>
+  <div class="card">
+    <div class="val">{{ eval_summary.overlap_str }}</div>
+    <div class="lbl">Overlapping hits</div>
+    <div class="sub">Median offset: {{ eval_summary.offset_str }} bp</div>
+  </div>
+  {% endif %}
+</div>
+
+<div class="qc-grid">
+  {% if scatter_b64 %}
+  <div class="qc-panel">
+    <h3 style="margin-top:0">Hit vs. Seqlet Counts</h3>
+    <p>Points above 1:1 have more hits than seqlets; blue = pos patterns, orange = neg patterns.</p>
+    <img class="scatter" src="data:image/png;base64,{{ scatter_b64 }}" alt="Hit vs seqlet scatter">
+  </div>
+  {% endif %}
+  {% if hit_density_b64 %}
+  <div class="qc-panel">
+    <h3 style="margin-top:0">Genome-Wide Hit Density</h3>
+    <p>Distribution of total motif instances called per sequence across all evaluated sequences.</p>
+    <img
+      class="scatter"
+      src="data:image/png;base64,{{ hit_density_b64 }}"
+      alt="Hit density histogram"
+    >
+  </div>
+  {% endif %}
+  {% if qc_scatter_b64 %}
+  <div class="qc-panel">
+    <h3 style="margin-top:0">Per-Motif Recall vs. Hit–Seqlet CWM Similarity</h3>
+    <p>
+      Flags motifs with degraded hit CWM similarity (&lt;0.85, red dashed line)
+      or low seqlet recall.
+    </p>
+    <img
+      class="scatter"
+      src="data:image/png;base64,{{ qc_scatter_b64 }}"
+      alt="Recall vs CWM similarity"
+    >
+  </div>
+  {% endif %}
+</div>
+
+<h2>Motif Summary &amp; CWM Comparison</h2>
+<p style="color:#777;font-size:0.85em;margin:0.3em 0 0.6em;">
+  Sorted by hit count (descending). Click a motif name to jump to its detailed diagnostics.
+</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+  <th>Motif</th>
+  <th>TF-MoDISco CWM (FC)</th>
+  {% if has_eval %}<th>Hit CWM (FC)</th>{% endif %}
+  {% if has_metaplots %}<th>Signal Metaplot</th>{% endif %}
+  <th>L</th>
+  <th>Hits</th>
+  <th>Seqlets</th>
+  <th>Hits/seqlets</th>
+  {% if has_eval %}
+  <th>Recall</th>
+  <th>Strand rec</th>
+  <th>CWM sim (p)</th>
+  <th>CWM sim (h)</th>
+  {% endif %}
+  <th>Hits/seq</th>
+  <th>Seqs w/ hit</th>
+  <th>Mean α</th>
+  <th>Median α</th>
+  <th>α p25</th>
+  <th>α p75</th>
+  <th>% α&lt;0.5</th>
+  <th>+ Strand</th>
+</tr></thead>
+<tbody>
+{% for row in summary_rows %}
+<tr>
+  <td><a href="#motif-{{ row.name }}"><code>{{ row.name }}</code></a></td>
+  <td>
+    <img
+      class="thumb"
+      src="data:image/svg+xml;base64,{{ row.logo_b64 }}"
+      alt="{{ row.name }}"
+    >
+  </td>
+  {% if has_eval %}
+  <td>
+    {% if row.hit_logo_b64 %}
+    <img
+      class="thumb"
+      src="data:image/svg+xml;base64,{{ row.hit_logo_b64 }}"
+      alt="{{ row.name }} hit CWM"
+    >
+    {% else %}—{% endif %}
+  </td>
+  {% endif %}
+  {% if has_metaplots %}
+  <td>
+    {% if row.metaplot_thumb_b64 %}
+    <img
+      class="mp-thumb"
+      src="data:image/svg+xml;base64,{{ row.metaplot_thumb_b64 }}"
+      alt="{{ row.name }} metaplot"
+    >
+    {% else %}—{% endif %}
+  </td>
+  {% endif %}
+  <td class="num">{{ row.motif_length }}</td>
+  <td class="num">{{ row.hit_count }}</td>
+  <td class="num">{{ row.seqlet_count if row.seqlet_count > 0 else "—" }}</td>
+  <td class="num {% if row.hs_ratio_flag %}warn{% endif %}">{{ row.hs_ratio_str }}</td>
+  {% if has_eval %}
+  <td class="num">{{ row.seqlet_recall_str }}</td>
+  <td class="num">{{ row.strand_recall_str }}</td>
+  <td class="num {% if row.cwm_low_flag %}warn{% elif row.cwm_high_flag %}good{% endif %}">
+    {{ row.cwm_cos_proj_str }}
+  </td>
+  <td class="num">{{ row.cwm_cos_hyp_str }}</td>
+  {% endif %}
+  <td class="num">{{ "%.2f"|format(row.hits_per_seq) }}</td>
+  <td class="num">{{ row.seq_count }} ({{ row.seq_pct }}%)</td>
+  <td class="num">{{ "%.3f"|format(row.mean_alpha) }}</td>
+  <td class="num">{{ "%.3f"|format(row.median_alpha) }}</td>
+  <td class="num">{{ "%.3f"|format(row.alpha_p25) }}</td>
+  <td class="num">{{ "%.3f"|format(row.alpha_p75) }}</td>
+  <td class="num {% if row.frac_low_alpha > 0.5 %}warn{% endif %}">
+    {{ "%.0f"|format(row.frac_low_alpha * 100) }}%
+  </td>
+  <td class="num">{{ "%.0f"|format(row.strand_pos_frac * 100) }}%</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+
+{% if cooccurrence_b64 %}
+<h2>Motif Co-occurrence</h2>
+<p style="color:#777;font-size:0.85em;margin:0.3em 0 0.6em;">
+  Entry (i, j) = cosine-normalised sequence co-occurrence between motif i and motif j.
+</p>
+<img class="heatmap" src="data:image/png;base64,{{ cooccurrence_b64 }}" alt="Co-occurrence heatmap">
+{% endif %}
+
+<h2>Per-Motif Detail</h2>
+{% for motif in motif_details %}
+<div class="motif-section" id="motif-{{ motif.name }}">
+  <h2 style="margin-top:0;border-bottom:none;"><code>{{ motif.name }}</code></h2>
+  <p class="motif-stats">
+    <span class="hs">{{ motif.hit_count }} hits</span>
+    {% if motif.seqlet_count > 0 %}
+      / {{ motif.seqlet_count }} seqlets
+      &nbsp;&mdash;&nbsp; <span class="hs">{{ motif.hs_ratio_str }}</span>
+    {% endif %}
+    {% if motif.seqlet_recall_str != "—" %}
+      &nbsp;|&nbsp; recall = <span class="hs">{{ motif.seqlet_recall_str }}</span>
+      (strand {{ motif.strand_recall_str }})
+    {% endif %}
+    {% if motif.cwm_cos_proj_str != "—" %}
+      &nbsp;|&nbsp; CWM sim = <span class="hs">{{ motif.cwm_cos_proj_str }}</span>
+    {% endif %}
+    &nbsp;|&nbsp; {{ "%.2f"|format(motif.hits_per_seq) }} hits/seq
+    &nbsp;|&nbsp; mean α = {{ "%.3f"|format(motif.mean_alpha) }}
+    &nbsp;|&nbsp; + strand = {{ "%.0f"|format(motif.strand_pos_frac * 100) }}%
+  </p>
+
+  <div class="cwm-grid">
+    <div>
+      <h3>TF-MoDISco CWM (FC)</h3>
+      <img
+        class="logo"
+        src="data:image/svg+xml;base64,{{ motif.logo_b64 }}"
+        alt="{{ motif.name }} modisco FC"
+      >
+    </div>
+    <div>
+      <h3>TF-MoDISco CWM (RC)</h3>
+      <img
+        class="logo"
+        src="data:image/svg+xml;base64,{{ motif.logo_rc_b64 }}"
+        alt="{{ motif.name }} modisco RC"
+      >
+    </div>
+    {% if motif.hit_logo_b64 %}
+    <div>
+      <h3>Empirical Hit CWM (FC)</h3>
+      <img
+        class="logo"
+        src="data:image/svg+xml;base64,{{ motif.hit_logo_b64 }}"
+        alt="{{ motif.name }} hit FC"
+      >
+    </div>
+    <div>
+      <h3>Empirical Hit CWM (RC)</h3>
+      <img
+        class="logo"
+        src="data:image/svg+xml;base64,{{ motif.hit_logo_rc_b64 }}"
+        alt="{{ motif.name }} hit RC"
+      >
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="motif-grid">
+    {% if motif.metaplot_b64 %}
+    <div>
+      <h3>Hit-Centered Signal Metaplot</h3>
+      <img
+        class="metaplot"
+        src="data:image/svg+xml;base64,{{ motif.metaplot_b64 }}"
+        alt="{{ motif.name }} signal metaplot"
+      >
+    </div>
+    {% endif %}
+    <div>
+      <h3>Alpha distribution</h3>
+      <img
+        class="hist"
+        src="data:image/svg+xml;base64,{{ motif.alpha_hist_b64 }}"
+        alt="alpha distribution"
+      >
+    </div>
+    <div>
+      <h3>Hits per sequence</h3>
+      <img
+        class="hist"
+        src="data:image/svg+xml;base64,{{ motif.hits_per_seq_hist_b64 }}"
+        alt="hits per sequence"
+      >
+    </div>
+  </div>
+</div>
+{% endfor %}
+
+</body>
+</html>

@@ -1,0 +1,690 @@
+"""``hmmmph annotate`` subcommand: CLI flags, motif filtering, calibration, and decoding."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+
+import numpy as np
+from tqdm import tqdm
+
+from hmmmph.calibration import make_sigma2_calibration_inputs
+from hmmmph.cli.common import _add_common_dataset_args, _log_step, _peak_rss_mb, _positive_int
+from hmmmph.emission import VALID_ATTR_MODES, VALID_EMISSION_MODELS, information_content
+from hmmmph.io import (
+    load_attribution_batch,
+    load_motifs,
+    load_seqlet_windows,
+    trim_motifs_by_contrib_scores,
+    write_annotations,
+)
+from hmmmph.params import (
+    HMMParams,
+    apply_sigma2_floor,
+    estimate_bg_freqs,
+    fit_active_bg_scale,
+    fit_alpha_priors,
+    fit_seqlet_coherence,
+    fit_sigma2,
+    fit_sigma2_bg,
+    fit_student_t_scale,
+    make_trans_motif,
+    sample_bg_windows,
+    sample_projected_bg_windows,
+)
+from hmmmph.types import AttributionBatch, Motif, expand_revcomp_motifs
+from hmmmph.viterbi import VALID_BACKGROUND_MODELS, ViterbiDecoder
+
+
+def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
+    ann = sub.add_parser(
+        "annotate",
+        help="Annotate a set of attribution maps.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    ann.add_argument(
+        "--motifs",
+        required=True,
+        metavar="MOTIFS_H5",
+        help="TFModisco HDF5 file containing pos_patterns / neg_patterns.",
+    )
+    ann.add_argument(
+        "--attr",
+        required=True,
+        metavar="ATTR_NPZ",
+        help="npz file with attribution maps under key 'arr_0', shape (n, 4, N).",
+    )
+    ann.add_argument(
+        "--ohe",
+        required=True,
+        metavar="OHE_NPZ",
+        help="npz file with one-hot encoded sequences under key 'arr_0', shape (n, 4, N).",
+    )
+    ann.add_argument(
+        "--output",
+        required=True,
+        metavar="OUTPUT_TSV",
+        help="Output TSV file path.",
+    )
+
+    _add_common_dataset_args(
+        ann,
+        trim_help=(
+            "CWM support threshold used to crop motifs for decoding (and by default "
+            "for sigma2 calibration and motif filtering). The span is derived from "
+            "TF-MoDISco contrib_scores when available, falling back to hypothetical "
+            "contribs otherwise. Set 0.0 to decode with full stored motif width."
+        ),
+    )
+
+    ann.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "Number of parallel worker threads for GIL-free Numba/OpenBLAS decoding "
+            "over shared contiguous arrays (no pickling or forked RAM duplication). "
+            "Default: 1."
+        ),
+    )
+    ann.add_argument(
+        "--chunk-size",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help=(
+            "Number of sequences per worker task when --workers > 1 (e.g. 250). "
+            "Larger chunks reduce scheduling overhead while preserving output order."
+        ),
+    )
+
+    ann.add_argument(
+        "--revcomp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Include reverse-complement states for every motif (default: enabled). "
+            "Use --no-revcomp to decode forward-strand motifs only."
+        ),
+    )
+    ann.add_argument(
+        "--expected-gap",
+        type=float,
+        default=20.0,
+        metavar="BP",
+        help="Expected background base pairs between consecutive motif instances.",
+    )
+    ann.add_argument(
+        "--keep-negative-alpha",
+        action="store_true",
+        help=(
+            "Allow alpha <= 0 placements during decoding (anti-pattern matches). "
+            "Disallowed inside emission scoring by default."
+        ),
+    )
+    ann.add_argument(
+        "--min-alpha",
+        type=float,
+        default=0.0,
+        metavar="A",
+        help=(
+            "Minimum alpha threshold enforced inside emission scoring before Viterbi "
+            "decoding. Useful for suppressing weak positive-alpha matches."
+        ),
+    )
+    ann.add_argument(
+        "--seq-weight",
+        type=float,
+        default=0.25,
+        metavar="W",
+        help=(
+            "Weight applied to both motif and background sequence log-probabilities. "
+            "Default 0.25 prevents long low-complexity motifs from firing on sequence "
+            "alone; set to 0.0 for attribution-only scoring or 1.0 for full PWM weight."
+        ),
+    )
+    ann.add_argument(
+        "--seq-weight-cap-len",
+        type=float,
+        default=10.0,
+        metavar="BP",
+        help=(
+            "Cap effective sequence LLR scaling for motifs longer than BP by "
+            "interpolating log-PWMs toward background frequencies with weight BP/L. "
+            "Prevents 40–50 bp repeat/composition motifs from firing on sequence alone. "
+            "Set to 0 to disable. Default: 10.0."
+        ),
+    )
+    ann.add_argument(
+        "--length-neutral-transitions",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Compensate the geometric background self-transition cost across motif "
+            "lengths (relative to 8 bp) so long 40–50 bp patterns do not receive a "
+            "multi-nat transition discount over short TF motifs (default: enabled)."
+        ),
+    )
+    ann.add_argument(
+        "--pwm-pseudocount",
+        type=float,
+        default=1.0,
+        metavar="C",
+        help=(
+            "Dirichlet pseudocount added to motif PWMs before taking logs. "
+            "Default 1.0; set to 0.0 for legacy 1e-9 clipping."
+        ),
+    )
+    ann.add_argument(
+        "--uniform-bg-freqs",
+        action="store_true",
+        help=(
+            "Use uniform 0.25 background nucleotide frequencies instead of "
+            "estimating empirical base composition from --ohe."
+        ),
+    )
+    ann.add_argument(
+        "--sigma2-floor-frac",
+        type=float,
+        default=1.0,
+        metavar="FRAC",
+        help=(
+            "Floor each motif's sigma2 at FRAC * sigma2_bg after raising sigma2_bg "
+            "to at least median(sigma2). Default 1.0 ensures sigma2_m >= sigma2_bg, "
+            "eliminating the normalization bonus that causes degenerate neg patterns "
+            "to be called on near-zero attribution windows."
+        ),
+    )
+    ann.add_argument(
+        "--sigma2-cwm-trim-threshold",
+        type=float,
+        default=None,
+        metavar="FRAC",
+        help=(
+            "Optional override for the CWM support threshold used to crop seqlet "
+            "windows for sigma2 fitting. By default (unset), sigma2 calibration "
+            "uses the exact same motif spans as --decode-cwm-trim-threshold; set "
+            "0.0 to force full-window sigma2 fitting."
+        ),
+    )
+    ann.add_argument(
+        "--min-snr",
+        type=float,
+        default=0.05,
+        metavar="SNR",
+        help=(
+            "Minimum signal-to-noise ratio ||F||²_F / (4 * L * sigma2) for a motif "
+            "to be included. Motifs below this threshold have templates too weak to "
+            "discriminate signal from noise. Raise (e.g. --min-snr 0.25) to also "
+            "exclude low-SNR repeat elements such as Alu. Default: 0.05."
+        ),
+    )
+    ann.add_argument(
+        "--min-mean-ic",
+        type=float,
+        default=0.4,
+        metavar="BITS",
+        help=(
+            "Minimum mean PWM information content (bits) required for a motif to be "
+            "included. Filters out diffuse, unmatchable low-IC patterns while keeping "
+            "true TF motifs. Set to 0.0 to disable. Default: 0.4."
+        ),
+    )
+    ann.add_argument(
+        "--min-seqlet-cosine",
+        type=float,
+        default=0.4,
+        metavar="COS",
+        help=(
+            "Minimum median hypothetical cosine similarity between a motif's "
+            "TF-MoDISco seqlet windows and its template. Filters incoherent noise "
+            "clusters. Set to 0.0 to disable. Default: 0.4."
+        ),
+    )
+    ann.add_argument(
+        "--min-informative-cols",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "Minimum number of motif columns whose information content exceeds "
+            "--informative-ic-threshold."
+        ),
+    )
+    ann.add_argument(
+        "--emission-model",
+        choices=VALID_EMISSION_MODELS,
+        default="gaussian_bayes",
+        help=(
+            "Emission likelihood model: 'gaussian_bayes' (default: fast shared-variance "
+            "marginal likelihood with truncated-normal alpha prior), 'student_t' "
+            "(heavy-tailed per-position Student-t with Log-Normal prior on alpha > 0), "
+            "or 'gaussian' (legacy plug-in MLE)."
+        ),
+    )
+    ann.add_argument(
+        "--attr-mode",
+        choices=VALID_ATTR_MODES,
+        default="hybrid",
+        help=(
+            "Attribution channel representation: 'hybrid' (default: projected "
+            "CWM + hypothetical channels), 'projected' (OHE-masked contrib_scores "
+            "matching Fi-NeMo), or 'hypothetical' (full 4-channel hypothetical "
+            "contributions)."
+        ),
+    )
+    ann.add_argument(
+        "--background-model",
+        choices=VALID_BACKGROUND_MODELS,
+        default="two_state",
+        help=(
+            "Background HMM structure: 'two_state' (default: quiet flank background + "
+            "sticky active-peak background) or 'single' (one background state)."
+        ),
+    )
+    ann.add_argument(
+        "--student-t-df",
+        type=float,
+        default=4.0,
+        metavar="NU",
+        help="Degrees of freedom for --emission-model student_t.",
+    )
+    ann.add_argument(
+        "--hybrid-proj-weight",
+        type=float,
+        default=0.5,
+        metavar="W",
+        help="Projected-channel weight in (0, 1) for --attr-mode hybrid.",
+    )
+    ann.add_argument(
+        "--prior-mode",
+        choices=("uniform", "seqlet"),
+        default="seqlet",
+        help=(
+            "Motif transition prior weighting: 'seqlet' (default: weighted by "
+            "smoothed TFModisco seqlet counts) or 'uniform' (equal per motif)."
+        ),
+    )
+    ann.add_argument(
+        "--expected-quiet-len",
+        type=float,
+        default=200.0,
+        metavar="BP",
+        help="Expected quiet-background run length for --background-model two_state.",
+    )
+    ann.add_argument(
+        "--expected-active-len",
+        type=float,
+        default=150.0,
+        metavar="BP",
+        help="Expected active-peak run length for --background-model two_state.",
+    )
+    ann.add_argument(
+        "--active-bg-quantile",
+        type=float,
+        default=80.0,
+        metavar="Q",
+        help=(
+            "Empirical background quantile in (0, 100) used to calibrate active-region "
+            "noise scale for gaussian_bayes and two_state background (default: 80.0; "
+            "higher values call fewer, stronger hits)."
+        ),
+    )
+    ann.add_argument(
+        "--informative-ic-threshold",
+        type=float,
+        default=0.5,
+        metavar="BITS",
+        help="Per-column IC threshold used by --min-informative-cols.",
+    )
+
+
+def _filter_motifs(
+    args: argparse.Namespace,
+    motifs: list[Motif],
+    decode_motifs: list[Motif],
+    calib_motifs: list[Motif],
+    calib_windows: list[tuple[Motif, np.ndarray]],
+    sigma2_raw: np.ndarray,
+    sigma2_floored: np.ndarray,
+) -> tuple[list[Motif], list[Motif], list[Motif], np.ndarray, np.ndarray]:
+    """Filter motifs on trimmed core spans using SNR, mean IC, informative cols, and coherence."""
+    snr = np.array(
+        [m.cwm_sq_norm / (4.0 * m.length * s) for m, s in zip(decode_motifs, sigma2_floored)]
+    )
+    ic_tracks = [information_content(m.pwm) for m in decode_motifs]
+    mean_ic = np.array([ic.mean() for ic in ic_tracks])
+    informative_cols = np.array([(ic >= args.informative_ic_threshold).sum() for ic in ic_tracks])
+    seqlet_coherence = fit_seqlet_coherence(calib_motifs, calib_windows)
+    keep_mask = (
+        (snr >= args.min_snr)
+        & (mean_ic >= args.min_mean_ic)
+        & (informative_cols >= args.min_informative_cols)
+        & (seqlet_coherence >= args.min_seqlet_cosine)
+    )
+    if not keep_mask.all():
+        n_dropped = int((~keep_mask).sum())
+        if args.verbose:
+            print(
+                "  Dropping "
+                f"{n_dropped}/{len(decode_motifs)} motif(s) failing quality filters "
+                f"(SNR < {args.min_snr}: {int((snr < args.min_snr).sum())}, "
+                f"mean IC < {args.min_mean_ic}: {int((mean_ic < args.min_mean_ic).sum())}, "
+                f"informative cols < {args.min_informative_cols}: "
+                f"{int((informative_cols < args.min_informative_cols).sum())}, "
+                f"seqlet cosine < {args.min_seqlet_cosine}: "
+                f"{int((seqlet_coherence < args.min_seqlet_cosine).sum())}).",
+                flush=True,
+            )
+        motifs = [m for m, k in zip(motifs, keep_mask) if k]
+        decode_motifs = [m for m, k in zip(decode_motifs, keep_mask) if k]
+        calib_motifs = [m for m, k in zip(calib_motifs, keep_mask) if k]
+        sigma2_raw = sigma2_raw[keep_mask]
+        sigma2_floored = sigma2_floored[keep_mask]
+
+    if not decode_motifs:
+        print("No motifs remain after filtering — relax filter thresholds.", file=sys.stderr)
+        sys.exit(1)
+
+    return motifs, decode_motifs, calib_motifs, sigma2_raw, sigma2_floored
+
+
+def _calibrate_emission_params(
+    args: argparse.Namespace,
+    attr_batch: AttributionBatch,
+    decode_motifs: list[Motif],
+    calib_motifs: list[Motif],
+    calib_windows: list[tuple[Motif, np.ndarray]],
+    bg_windows: list[np.ndarray],
+    sigma2_raw: np.ndarray,
+    sigma2_floored: np.ndarray,
+    sigma2_bg_raw: float,
+    sigma2_bg_floored: float,
+) -> tuple[
+    np.ndarray,
+    float,
+    float | None,
+    float | None,
+    float | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Calibrate noise scales and empirical amplitude priors for the chosen emission model."""
+    if args.emission_model == "gaussian":
+        sigma2_bg_quiet = (
+            max(min(sigma2_bg_raw, sigma2_bg_floored), 1e-12)
+            if args.background_model == "two_state"
+            else None
+        )
+        return sigma2_floored, sigma2_bg_floored, None, sigma2_bg_quiet, None, None, None
+
+    prior_fit_mode = "log_normal" if args.emission_model == "student_t" else "normal"
+    alpha_mu, alpha_sigma = fit_alpha_priors(calib_motifs, calib_windows, mode=prior_fit_mode)
+    sigma2_dof3 = sigma2_raw * (4.0 / 3.0)
+    bg_proj_windows = sample_projected_bg_windows(attr_batch)
+
+    if args.emission_model == "student_t" and args.background_model == "single":
+        sigma2_bg = fit_student_t_scale(bg_windows, sigma2_dof3, dof=3.0, floor_frac=0.05)
+        sigma2_bg_proj = fit_student_t_scale(bg_proj_windows, sigma2_raw, dof=1.0, floor_frac=0.05)
+    else:
+        sigma2_bg = fit_active_bg_scale(
+            bg_windows,
+            sigma2_dof3,
+            dof=3.0,
+            quantile=args.active_bg_quantile,
+            floor_frac=0.05,
+        )
+        sigma2_bg_proj = fit_active_bg_scale(
+            bg_proj_windows,
+            sigma2_raw,
+            dof=1.0,
+            quantile=args.active_bg_quantile,
+            floor_frac=0.05,
+        )
+
+    sigma2_bg_quiet: float | None = None
+    sigma2_bg_quiet_proj: float | None = None
+    if args.background_model == "two_state":
+        quiet_hyp = fit_student_t_scale(bg_windows, dof=3.0)
+        quiet_proj = fit_student_t_scale(bg_proj_windows, dof=1.0)
+        sigma2_bg_quiet = max(min(quiet_hyp, sigma2_bg), 1e-12)
+        sigma2_bg_quiet_proj = max(min(quiet_proj, sigma2_bg_proj), 1e-12)
+
+    sigma2 = np.full(len(decode_motifs), sigma2_bg, dtype=np.float64)
+    return (
+        sigma2,
+        sigma2_bg,
+        sigma2_bg_proj,
+        sigma2_bg_quiet,
+        sigma2_bg_quiet_proj,
+        alpha_mu,
+        alpha_sigma,
+    )
+
+
+def _run_annotate(args: argparse.Namespace) -> None:
+    verbose = args.verbose
+    t_total = time.perf_counter()
+    pattern_groups = tuple(args.pattern_groups)
+    indices = np.array(args.indices) if args.indices is not None else None
+
+    t0 = time.perf_counter()
+    _log_step(verbose, f"Loading motifs from {args.motifs} ...")
+    motifs = load_motifs(args.motifs, pattern_groups=pattern_groups)
+    if not motifs:
+        print("No motifs found — check --pattern-groups.", file=sys.stderr)
+        sys.exit(1)
+    _log_step(verbose, f"  {len(motifs)} motifs loaded.", t0)
+
+    t0 = time.perf_counter()
+    _log_step(verbose, "Loading seqlet windows for sigma2 estimation ...")
+    windows = load_seqlet_windows(args.motifs, motifs=motifs, pattern_groups=pattern_groups)
+    _log_step(verbose, f"  {len(windows)} seqlet windows.", t0)
+
+    t0 = time.perf_counter()
+    _log_step(verbose, f"Loading attribution maps from {args.attr} / {args.ohe} ...")
+    attr_batch = load_attribution_batch(
+        args.attr,
+        args.ohe,
+        indices=indices,
+        max_examples=args.max_sequences,
+        crop_width=args.crop_width,
+        warn_projected=(args.attr_mode != "projected"),
+    )
+    _log_step(verbose, f"  {attr_batch.n_sequences} sequences (len={attr_batch.seq_len}).", t0)
+
+    t_calib = time.perf_counter()
+    _log_step(verbose, "Trimming motifs and estimating parameters ...")
+    decode_motifs, decode_spans, decode_trim_sources = trim_motifs_by_contrib_scores(
+        args.motifs,
+        motifs,
+        threshold=args.decode_cwm_trim_threshold,
+        pattern_groups=pattern_groups,
+    )
+    n_contrib = sum(1 for source in decode_trim_sources.values() if source == "contrib_scores")
+    n_fallback = len(decode_motifs) - n_contrib
+    if args.decode_cwm_trim_threshold > 0.0 and n_fallback:
+        print(
+            "Warning: decoder motif trimming fell back to hypothetical_contribs "
+            f"for {n_fallback}/{len(decode_motifs)} motif(s) because contrib_scores "
+            "was unavailable.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if args.sigma2_cwm_trim_threshold is None:
+        calib_motifs, calib_windows, calib_spans = make_sigma2_calibration_inputs(
+            motifs, windows, spans=decode_spans
+        )
+    else:
+        calib_motifs, calib_windows, calib_spans = make_sigma2_calibration_inputs(
+            motifs, windows, threshold=args.sigma2_cwm_trim_threshold
+        )
+    sigma2_raw = fit_sigma2(calib_motifs, calib_windows)
+    if verbose:
+        calib_lengths = np.array([end - start for start, end in calib_spans.values()])
+        trimmed = sum(
+            1
+            for motif in motifs
+            if (calib_spans[motif.name][1] - calib_spans[motif.name][0]) < motif.length
+        )
+        print(
+            "  sigma2 calibration spans: "
+            f"{trimmed}/{len(motifs)} trimmed; "
+            f"length min/median/max="
+            f"{calib_lengths.min()}/{np.median(calib_lengths):.1f}/{calib_lengths.max()}",
+            flush=True,
+        )
+
+    bg_windows = sample_bg_windows(attr_batch)
+    sigma2_bg_raw = fit_sigma2_bg(bg_windows)
+    sigma2_bg_floored, sigma2_floored = apply_sigma2_floor(
+        sigma2_raw, sigma2_bg_raw, floor_frac=args.sigma2_floor_frac
+    )
+
+    motifs, decode_motifs, calib_motifs, sigma2_raw, sigma2_floored = _filter_motifs(
+        args, motifs, decode_motifs, calib_motifs, calib_windows, sigma2_raw, sigma2_floored
+    )
+
+    if verbose:
+        decode_lengths = np.array([m.length for m in decode_motifs])
+        n_decode_trimmed = sum(
+            1
+            for motif in motifs
+            if (decode_spans[motif.name][1] - decode_spans[motif.name][0]) < motif.length
+        )
+        n_contrib_kept = sum(
+            1 for m in decode_motifs if decode_trim_sources[m.name] == "contrib_scores"
+        )
+        uniq_lens, uniq_counts = np.unique(decode_lengths, return_counts=True)
+        len_dist = (
+            ", ".join(f"{int(length)}:{int(c)}" for length, c in zip(uniq_lens, uniq_counts))
+            or "none"
+        )
+        print(
+            "  decoder motif spans: "
+            f"{n_decode_trimmed}/{len(decode_motifs)} trimmed at "
+            f"{args.decode_cwm_trim_threshold:g}; "
+            f"length min/median/max="
+            f"{decode_lengths.min()}/{np.median(decode_lengths):.1f}/{decode_lengths.max()}; "
+            f"unique lengths ({len(uniq_lens)})="
+            f"{len_dist}; "
+            f"trim source contrib_scores={n_contrib_kept}, "
+            f"hypothetical_fallback={len(decode_motifs) - n_contrib_kept}",
+            flush=True,
+        )
+
+    (
+        sigma2,
+        sigma2_bg,
+        sigma2_bg_proj,
+        sigma2_bg_quiet,
+        sigma2_bg_quiet_proj,
+        alpha_mu,
+        alpha_sigma,
+    ) = _calibrate_emission_params(
+        args,
+        attr_batch,
+        decode_motifs,
+        calib_motifs,
+        calib_windows,
+        bg_windows,
+        sigma2_raw,
+        sigma2_floored,
+        sigma2_bg_raw,
+        sigma2_bg_floored,
+    )
+
+    if args.revcomp:
+        decode_motifs = expand_revcomp_motifs(decode_motifs)
+        sigma2 = np.repeat(sigma2, 2)
+        if alpha_mu is not None and alpha_sigma is not None:
+            alpha_mu = np.repeat(alpha_mu, 2)
+            alpha_sigma = np.repeat(alpha_sigma, 2)
+
+    bg_freqs = (
+        np.full(4, 0.25, dtype=np.float64)
+        if args.uniform_bg_freqs
+        else estimate_bg_freqs(attr_batch)
+    )
+    trans_motif = make_trans_motif(
+        decode_motifs, expected_gap=args.expected_gap, prior_mode=args.prior_mode
+    )
+    params = HMMParams(sigma2=sigma2, sigma2_bg=sigma2_bg, trans_motif=trans_motif)
+    params.validate(K=len(decode_motifs))
+    _log_step(
+        verbose,
+        f"  model={args.emission_model} attr_mode={args.attr_mode} "
+        f"bg={args.background_model} prior={args.prior_mode} "
+        f"states={len(decode_motifs)} (revcomp={args.revcomp})  "
+        f"sigma2 range [{float(np.min(sigma2)):.4g}, {float(np.max(sigma2)):.4g}]  "
+        f"sigma2_bg={sigma2_bg:.4g}  "
+        f"bg_freqs=[{', '.join(f'{x:.3f}' for x in bg_freqs)}]",
+        t_calib,
+    )
+
+    seq_weight_cap_len = args.seq_weight_cap_len if args.seq_weight_cap_len > 0.0 else None
+    decoder = ViterbiDecoder(
+        decode_motifs,
+        trans_motif,
+        bg_freqs=bg_freqs,
+        pwm_pseudocount=args.pwm_pseudocount,
+        seq_weight_cap_len=seq_weight_cap_len,
+        background_model=args.background_model,
+        expected_quiet_len=args.expected_quiet_len,
+        expected_active_len=args.expected_active_len,
+        length_neutral_transitions=args.length_neutral_transitions,
+    )
+
+    t_decode = time.perf_counter()
+    with tqdm(
+        total=attr_batch.n_sequences, desc="Annotating", unit="seq", disable=not verbose
+    ) as pbar:
+        results = decoder.annotate_batch(
+            attr_batch,
+            sigma2=sigma2,
+            sigma2_bg=sigma2_bg,
+            bg_freqs=bg_freqs,
+            filter_negative_alpha=not args.keep_negative_alpha,
+            min_alpha=args.min_alpha,
+            seq_weight=args.seq_weight,
+            pwm_pseudocount=args.pwm_pseudocount,
+            seq_weight_cap_len=seq_weight_cap_len,
+            emission_model=args.emission_model,
+            attr_mode=args.attr_mode,
+            alpha_mu=alpha_mu,
+            alpha_sigma=alpha_sigma,
+            student_t_df=args.student_t_df,
+            hybrid_proj_weight=args.hybrid_proj_weight,
+            sigma2_bg_proj=sigma2_bg_proj,
+            sigma2_bg_quiet=sigma2_bg_quiet,
+            sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
+            n_workers=args.workers,
+            chunk_size=args.chunk_size,
+            progress_cb=pbar.update,
+        )
+
+    if verbose:
+        total_anns = sum(len(a) for _, a in results)
+        dt_decode = time.perf_counter() - t_decode
+        rate = attr_batch.n_sequences / dt_decode if dt_decode > 0 else 0.0
+        _log_step(
+            verbose,
+            f"  {total_anns} annotations across {attr_batch.n_sequences} sequences "
+            f"({rate:.1f} seq/s).",
+            t_decode,
+        )
+
+    t_write = time.perf_counter()
+    _log_step(verbose, f"Writing {args.output} ...")
+    write_annotations(args.output, results)
+    if verbose:
+        print(
+            f"Done. [write {time.perf_counter() - t_write:.2f}s, "
+            f"total {time.perf_counter() - t_total:.2f}s, "
+            f"parent peak RSS {_peak_rss_mb():.1f} MiB]",
+            flush=True,
+        )

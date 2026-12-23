@@ -4,19 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numba
 import numpy as np
-
-try:
-    import numba as _numba
-
-    _njit_types = _numba.njit(cache=True, nogil=True)
-    _USE_NUMBA_TYPES = True
-except ImportError:
-
-    def _njit_types(fn):
-        return fn
-
-    _USE_NUMBA_TYPES = False
 
 # Nucleotide index convention used throughout the package.
 BASE_INDEX: dict[str, int] = {"A": 0, "C": 1, "G": 2, "T": 3}
@@ -33,7 +22,8 @@ for _bv in range(256):
         _PACKED_BYTE_COUNTS[_bv, (_bv >> _shift) & 3] += 1
 
 
-def _unpack_bases_2bit_1d_scalar(
+@numba.njit(cache=True, nogil=True)
+def unpack_bases_2bit_1d(
     packed_row: np.ndarray,
     seq_len: int,
     out: np.ndarray,
@@ -53,9 +43,6 @@ def _unpack_bases_2bit_1d_scalar(
         pos = full_bytes << 2
         for r in range(rem):
             out[pos + r] = (byte_val >> (r << 1)) & 3
-
-
-unpack_bases_2bit_1d = _njit_types(_unpack_bases_2bit_1d_scalar)
 
 
 def pack_bases_2bit(base_indices: np.ndarray) -> np.ndarray:
@@ -200,11 +187,6 @@ class Motif:
             n_seqlets=self.n_seqlets,
             contrib_scores=rc_contrib,
         )
-
-
-def reverse_complement_motif(motif: Motif) -> Motif:
-    """Return the reverse-complement copy of *motif*."""
-    return motif.reverse_complement()
 
 
 def expand_revcomp_motifs(motifs: list[Motif]) -> list[Motif]:

@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from hmmmph.io import _read_npy_header
+from hmmmph.io.npz import _compute_max_rows, _load_npz_array, _resolve_crop_bounds
 from hmmmph.types import Annotation
 
 
@@ -69,51 +68,15 @@ def load_signal_npz(
     - ``(n, N)`` or ``(n, 1, N)``: unstranded signal -> returns ``((n, N), False)``
     - ``(n, 2, N)``: stranded signal (ch 0 = ``+``, ch 1 = ``-``) -> returns ``((n, 2, N), True)``
     """
-    p = Path(path)
-    max_rows: int | None = None
-    if indices is None and max_examples is not None:
-        max_rows = int(max_examples)
-    elif indices is not None:
-        idx_arr = np.asarray(indices, dtype=np.int64)
-        if idx_arr.size > 0 and int(np.min(idx_arr)) >= 0:
-            max_rows = int(np.max(idx_arr)) + 1
-
-    arr: np.ndarray | None = None
-    if max_rows is not None and max_rows >= 0 and zipfile.is_zipfile(p):
-        with zipfile.ZipFile(p) as zf:
-            npy_names = [n for n in zf.namelist() if n.endswith(".npy")]
-            if not npy_names:
-                raise ValueError(f"Signal file '{path}' contains no arrays")
-            if key is not None:
-                target = f"{key}.npy"
-                if target not in npy_names:
-                    raise ValueError(
-                        f"Key '{key}' not found in '{path}'; "
-                        f"available: {[n[:-4] for n in npy_names]}"
-                    )
-                member = target
-            else:
-                member = "arr_0.npy" if "arr_0.npy" in npy_names else npy_names[0]
-            with zf.open(member) as fh:
-                shape, fortran, dtype = _read_npy_header(fh)
-                if not fortran and len(shape) >= 2 and max_rows < shape[0]:
-                    row_elems = int(np.prod(shape[1:], dtype=np.int64))
-                    raw = fh.read(int(max_rows) * row_elems * dtype.itemsize)
-                    arr = np.frombuffer(raw, dtype=dtype).reshape((max_rows, *shape[1:])).copy()
-
-    if arr is None:
-        with np.load(p) as data:
-            keys = list(data.keys())
-            if not keys:
-                raise ValueError(f"Signal file '{path}' contains no arrays")
-            if key is not None:
-                if key not in data:
-                    raise ValueError(f"Key '{key}' not found in '{path}'; available: {keys}")
-                arr = np.asarray(data[key])
-            elif "arr_0" in data:
-                arr = np.asarray(data["arr_0"])
-            else:
-                arr = np.asarray(data[keys[0]])
+    max_rows = _compute_max_rows(indices, max_examples)
+    arr = _load_npz_array(
+        path,
+        "Signal",
+        key=key,
+        max_rows=max_rows,
+        min_ndim=2,
+        warn_fallback=False,
+    )
 
     if indices is not None:
         arr = arr[indices]
@@ -133,11 +96,8 @@ def load_signal_npz(
         )
 
     if crop_width is not None:
-        seq_len = arr.shape[-1]
-        if crop_width <= 0 or crop_width > seq_len:
-            raise ValueError(f"crop_width must be in [1, {seq_len}]; got {crop_width}")
-        offset = (seq_len - crop_width) // 2
-        arr = arr[..., offset : offset + crop_width]
+        offset, out_len = _resolve_crop_bounds(arr.shape[-1], crop_width)
+        arr = arr[..., offset : offset + out_len]
 
     return arr, stranded
 

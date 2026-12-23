@@ -35,7 +35,7 @@ uv run python scripts/benchmark_decode_throughput.py --help
 
 HMMMPH is a semi-Markov HMM over joint `(sequence, attribution)` observations. Key modules:
 
-- `src/hmmmph/types.py`: `Motif`, `AttributionMap`, `AttributionBatch` (2-bit DNA byte-packing: `pack_bases_2bit`, `unpack_bases_2bit`, `count_bases_2bit`), `Annotation`, `SeqletInterval`, and reverse-complement helpers (`reverse_complement_motif`, `expand_revcomp_motifs`).
+- `src/hmmmph/types.py`: `Motif`, `AttributionMap`, `AttributionBatch` (2-bit DNA byte-packing: `pack_bases_2bit`, `unpack_bases_2bit`, `count_bases_2bit`), `Annotation`, `SeqletInterval`, and reverse-complement support (`Motif.reverse_complement()`, `expand_revcomp_motifs`).
 - `src/hmmmph/emission.py`: emission score precomputation (`score_matrix`), `EmissionParams`, DP length-bucket packing (`_pack_length_buckets`) for batched `float32` `SGEMM`, Dirichlet PWM smoothing (`smooth_pwm`), and `gaussian_bayes` / `student_t` / `gaussian` kernels across `hybrid`, `projected`, and `hypothetical` attribution modes.
 - `src/hmmmph/viterbi.py`: semi-Markov Viterbi decoder (`ViterbiDecoder`, `annotate`, `annotate_batch`, `make_decoder_params`), supporting single-state and sticky two-state (`bg_quiet` + `bg_active`) background models with `nogil` Numba + bucketed OpenBLAS `SGEMM` + exact branch-and-bound lazy PWM scoring.
 - `src/hmmmph/params.py`: `HMMParams`, empirical base frequencies (`estimate_bg_freqs`), shared/active background scale fitting (`fit_student_t_scale`, `fit_active_bg_scale`), empirical seqlet alpha priors (`fit_alpha_priors`), seqlet-count or uniform transition priors (`make_trans_motif`), and legacy Gaussian calibration (`fit_sigma2`, `fit_sigma2_bg`, `apply_sigma2_floor`).
