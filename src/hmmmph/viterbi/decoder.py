@@ -124,9 +124,10 @@ class ViterbiDecoder:
                 log_init_q,
                 log_init_a,
             ) = self._two_state_trans
-            group_lse = _precompute_group_lse(
+            group_lse, has_lse_start, has_lse_end = _precompute_group_lse(
                 scores_arr,
                 log_trans_active,
+                self.params.lengths,
                 self.params.group_idx_by_motif,
                 self.params.unique_lengths.shape[0],
             )
@@ -142,6 +143,8 @@ class ViterbiDecoder:
                 scores_arr[K + 1],
                 self.params.unique_lengths,
                 group_lse,
+                has_lse_start,
+                has_lse_end,
                 log_qq,
                 log_qa,
                 log_aq,
@@ -167,9 +170,10 @@ class ViterbiDecoder:
                 any_motif_posterior=any_motif_post,
             )
 
-        group_lse = _precompute_group_lse(
+        group_lse, has_lse_start, has_lse_end = _precompute_group_lse(
             scores_arr,
             self.params.log_trans,
+            self.params.lengths,
             self.params.group_idx_by_motif,
             self.params.unique_lengths.shape[0],
         )
@@ -181,6 +185,8 @@ class ViterbiDecoder:
             scores_arr[K],
             self.params.unique_lengths,
             group_lse,
+            has_lse_start,
+            has_lse_end,
             self.params.log_stay,
             alpha_a,
             beta_a,

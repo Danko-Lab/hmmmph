@@ -38,7 +38,8 @@ from hmmmph.viterbi.forward_backward import (
 )
 from hmmmph.viterbi.params import ViterbiDecoderParams, _run_chunked
 
-_FB_PRUNE_MARGIN = 25.0  # nats: exp(-25) ~ 1.4e-11 relative path mass
+_FB_PRUNE_MARGIN = 20.0  # nats: exp(-20) ~ 2.1e-9 relative path mass
+_FB_HALO_PAD = 40  # extra bp beyond max_L around each Viterbi hit for Pass-2 FB halo
 
 
 @contextlib.contextmanager
@@ -118,6 +119,7 @@ class _MinibatchBuffers:
     gb_raw: np.ndarray
     gb_alpha: np.ndarray
     gb_mot: np.ndarray
+    has_motif_end: np.ndarray
     cs_bg_a: np.ndarray
     best_q: np.ndarray
     best_a: np.ndarray
@@ -129,6 +131,9 @@ class _MinibatchBuffers:
     tb_al: np.ndarray
     tb_sc: np.ndarray
     gb_lse: np.ndarray
+    active_pos: np.ndarray
+    has_lse_start: np.ndarray
+    has_lse_end: np.ndarray
     fb_alpha_q: np.ndarray
     fb_alpha_a: np.ndarray
     fb_beta_q: np.ndarray
@@ -183,6 +188,7 @@ class _MinibatchBuffers:
             gb_raw=np.empty((G, N), dtype=np.float64),
             gb_alpha=np.empty((G, N), dtype=np.float64),
             gb_mot=np.empty((G, N), dtype=np.int64),
+            has_motif_end=np.empty(N + 1, dtype=np.uint8),
             cs_bg_a=np.empty(N + 1, dtype=np.float64),
             best_q=np.empty(N + 1, dtype=np.float64),
             best_a=np.empty(N + 1, dtype=np.float64),
@@ -198,6 +204,9 @@ class _MinibatchBuffers:
                 if compute_posteriors
                 else np.empty((1, 1), dtype=np.float64)
             ),
+            active_pos=np.empty(N if compute_posteriors else 1, dtype=np.uint8),
+            has_lse_start=np.empty(N if compute_posteriors else 1, dtype=np.uint8),
+            has_lse_end=np.empty(N + 1 if compute_posteriors else 1, dtype=np.uint8),
             fb_alpha_q=np.empty(N + 1 if compute_posteriors else 1, dtype=np.float64),
             fb_alpha_a=np.empty(N + 1 if compute_posteriors else 1, dtype=np.float64),
             fb_beta_q=np.empty(N + 1 if compute_posteriors else 1, dtype=np.float64),
@@ -378,6 +387,301 @@ def _prep_minibatch_gb_scalar(
 
 
 @numba.njit(cache=True, nogil=True)
+def _score_viterbi_proj_fast(
+    ip_all: np.ndarray,
+    col_off: int,
+    base_buf: np.ndarray,
+    cs_proj: np.ndarray,
+    lengths: np.ndarray,
+    group_idx_by_motif: np.ndarray,
+    sgemm_motif_order: np.ndarray,
+    log_pwms_t: np.ndarray,
+    m_valid: np.ndarray,
+    m_v_post: np.ndarray,
+    m_inv_v_post: np.ndarray,
+    m_inv_sqrt_v_post: np.ndarray,
+    m_prior_const: np.ndarray,
+    m_bg_norm_win: np.ndarray,
+    m_mu_inv_tau2: np.ndarray,
+    m_s_prec_min: np.ndarray,
+    m_ip_min_f32: np.ndarray,
+    w_proj_inv_s2: float,
+    seq_weight: float,
+    use_seq: bool,
+    min_alpha: float,
+    log_trans_eff: np.ndarray,
+    group_best_val: np.ndarray,
+    group_best_raw: np.ndarray,
+    group_best_alpha: np.ndarray,
+    group_best_motif: np.ndarray,
+    has_motif_end: np.ndarray,
+) -> None:
+    """Specialized fast projected-only Viterbi scoring with float32 Stage-0 prune & PWM-first."""
+    K = lengths.shape[0]
+    N = base_buf.shape[0]
+    for row_idx in range(K):
+        m = sgemm_motif_order[row_idx]
+        if m_valid[m] == 0:
+            continue
+        L = lengths[m]
+        n_valid = N - L + 1
+        g = group_idx_by_motif[m]
+        vp = m_v_post[m]
+        inv_vp = m_inv_v_post[m]
+        inv_svp = m_inv_sqrt_v_post[m]
+        p_const = m_prior_const[m]
+        bg_nw = m_bg_norm_win[m]
+        mu_it2 = m_mu_inv_tau2[m]
+        s_min_m = m_s_prec_min[m]
+        ip_min_m = m_ip_min_f32[m]
+        lt_m = log_trans_eff[m]
+        ip_row = ip_all[row_idx]
+        gb_v_row = group_best_val[g]
+        gb_r_row = group_best_raw[g]
+        gb_a_row = group_best_alpha[g]
+        gb_m_row = group_best_motif[g]
+        pwm_m = log_pwms_t[m]
+
+        for start in range(n_valid):
+            ip_f32 = ip_row[col_off + start]
+            if ip_f32 <= ip_min_m:
+                continue
+            s_prec = w_proj_inv_s2 * float(ip_f32)
+            if s_prec <= s_min_m:
+                continue
+            alpha_map = vp * (s_prec + mu_it2)
+            if alpha_map <= 0.0:
+                continue
+            if min_alpha > 0.0 and alpha_map < min_alpha:
+                continue
+
+            sq_proj_win = cs_proj[start + L] - cs_proj[start]
+            attr_ub = (
+                bg_nw
+                - 0.5 * w_proj_inv_s2 * sq_proj_win
+                + p_const
+                + (0.5 * alpha_map * alpha_map * inv_vp)
+            )
+            cur_best = gb_v_row[start]
+            if attr_ub + lt_m <= cur_best:
+                continue
+
+            # Exact upper bound with PWM before transcendental _log_norm_cdf (log Phi <= 0)
+            if use_seq:
+                ls = 0.0
+                for pos in range(L):
+                    ls += pwm_m[pos, base_buf[start + pos]]
+                seq_term = seq_weight * ls
+                if attr_ub + seq_term + lt_m <= cur_best:
+                    continue
+            else:
+                seq_term = 0.0
+
+            raw_score = attr_ub + _log_norm_cdf(alpha_map * inv_svp) + seq_term
+            cand = raw_score + lt_m
+            if cand > cur_best:
+                gb_v_row[start] = cand
+                gb_r_row[start] = raw_score
+                gb_a_row[start] = alpha_map
+                gb_m_row[start] = m
+                has_motif_end[start + L] = 1
+
+
+@numba.njit(cache=True, nogil=True)
+def _fill_halo_group_lse(
+    ih_all: np.ndarray,
+    ip_all: np.ndarray,
+    col_off: int,
+    base_buf: np.ndarray,
+    cs_hyp: np.ndarray,
+    cs_proj: np.ndarray,
+    cs_bg_a: np.ndarray,
+    lengths: np.ndarray,
+    unique_lengths: np.ndarray,
+    group_idx_by_motif: np.ndarray,
+    sgemm_motif_order: np.ndarray,
+    log_pwms_t: np.ndarray,
+    m_valid: np.ndarray,
+    m_v_post: np.ndarray,
+    m_inv_v_post: np.ndarray,
+    m_inv_sqrt_v_post: np.ndarray,
+    m_prior_const: np.ndarray,
+    m_bg_norm_win: np.ndarray,
+    m_mu_inv_tau2: np.ndarray,
+    m_s_prec_min_fb: np.ndarray,
+    m_ip_min_fb_f32: np.ndarray,
+    w_hyp_inv_s2: float,
+    w_proj_inv_s2: float,
+    seq_weight: float,
+    use_hyp: bool,
+    use_proj: bool,
+    use_seq: bool,
+    allow_negative_alpha: bool,
+    min_alpha: float,
+    log_trans_eff: np.ndarray,
+    log_bg_stay: float,
+    fb_margin: float,
+    halo_starts: np.ndarray,
+    halo_ends: np.ndarray,
+    n_halos: int,
+    active_pos: np.ndarray,
+    group_best_val: np.ndarray,
+    group_best_motif: np.ndarray,
+    group_lse: np.ndarray,
+    has_lse_start: np.ndarray,
+    has_lse_end: np.ndarray,
+) -> None:
+    """Populate ``group_lse`` inside active hit halos (preserving non-halo Viterbi cells)."""
+    K = lengths.shape[0]
+    G = unique_lengths.shape[0]
+    N = base_buf.shape[0]
+    neg_inf = -np.inf
+
+    for i in range(N):
+        has_lse_start[i] = 0
+        has_lse_end[i] = 0
+    has_lse_end[N] = 0
+
+    for g in range(G):
+        L_g = unique_lengths[g]
+        gb_v_row = group_best_val[g]
+        gb_m_row = group_best_motif[g]
+        gl_row = group_lse[g]
+        for i in range(N):
+            if active_pos[i] == 0 and gb_m_row[i] >= 0:
+                gl_row[i] = gb_v_row[i]
+                has_lse_start[i] = 1
+                has_lse_end[i + L_g] = 1
+            else:
+                gl_row[i] = neg_inf
+
+    fast_proj = use_proj and not use_hyp and not allow_negative_alpha
+    for row_idx in range(K):
+        m = sgemm_motif_order[row_idx]
+        if m_valid[m] == 0:
+            continue
+        L = lengths[m]
+        n_valid = N - L + 1
+        g = group_idx_by_motif[m]
+        vp = m_v_post[m]
+        inv_vp = m_inv_v_post[m]
+        inv_svp = m_inv_sqrt_v_post[m]
+        p_const = m_prior_const[m]
+        bg_nw = m_bg_norm_win[m]
+        mu_it2 = m_mu_inv_tau2[m]
+        s_min_m = m_s_prec_min_fb[m]
+        ip_min_m = m_ip_min_fb_f32[m]
+        lt_m = log_trans_eff[m]
+        stay_m = float(L) * log_bg_stay
+        gl_row = group_lse[g]
+        pwm_m = log_pwms_t[m]
+
+        for h_i in range(n_halos):
+            r_s = halo_starts[h_i]
+            r_e = halo_ends[h_i]
+            if r_e > n_valid:
+                r_e = n_valid
+            if r_s >= r_e:
+                continue
+
+            if fast_proj:
+                ip_row = ip_all[row_idx]
+                for start in range(r_s, r_e):
+                    ip_f32 = ip_row[col_off + start]
+                    if ip_f32 <= ip_min_m:
+                        continue
+                    s_prec = w_proj_inv_s2 * float(ip_f32)
+                    if s_prec <= s_min_m:
+                        continue
+                    alpha_map = vp * (s_prec + mu_it2)
+                    if alpha_map <= 0.0:
+                        continue
+                    if min_alpha > 0.0 and alpha_map < min_alpha:
+                        continue
+
+                    ref_fb = (cs_bg_a[start + L] - cs_bg_a[start]) + stay_m
+                    gl_cur = gl_row[start]
+                    if gl_cur > ref_fb:
+                        ref_fb = gl_cur
+                    thresh = ref_fb - fb_margin
+
+                    sq_proj_win = cs_proj[start + L] - cs_proj[start]
+                    attr_ub = (
+                        bg_nw
+                        - 0.5 * w_proj_inv_s2 * sq_proj_win
+                        + p_const
+                        + (0.5 * alpha_map * alpha_map * inv_vp)
+                    )
+                    if attr_ub + lt_m <= thresh:
+                        continue
+
+                    if use_seq:
+                        ls = 0.0
+                        for pos in range(L):
+                            ls += pwm_m[pos, base_buf[start + pos]]
+                        seq_term = seq_weight * ls
+                        if attr_ub + seq_term + lt_m <= thresh:
+                            continue
+                    else:
+                        seq_term = 0.0
+
+                    cand = attr_ub + _log_norm_cdf(alpha_map * inv_svp) + seq_term + lt_m
+                    if cand > thresh:
+                        gl_row[start] = _logaddexp(gl_cur, cand)
+                        has_lse_start[start] = 1
+                        has_lse_end[start + L] = 1
+            else:
+                for start in range(r_s, r_e):
+                    c_pos = col_off + start
+                    ih = float(ih_all[row_idx, c_pos]) if use_hyp else 0.0
+                    ip = float(ip_all[row_idx, c_pos]) if use_proj else 0.0
+                    if not allow_negative_alpha:
+                        if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0):
+                            continue
+                    s_prec = w_hyp_inv_s2 * ih + w_proj_inv_s2 * ip
+                    if s_prec <= s_min_m:
+                        continue
+                    alpha_map = vp * (s_prec + mu_it2)
+                    if not allow_negative_alpha and alpha_map <= 0.0:
+                        continue
+                    if min_alpha > 0.0 and alpha_map < min_alpha:
+                        continue
+
+                    ref_fb = (cs_bg_a[start + L] - cs_bg_a[start]) + stay_m
+                    gl_cur = gl_row[start]
+                    if gl_cur > ref_fb:
+                        ref_fb = gl_cur
+                    thresh = ref_fb - fb_margin
+
+                    sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if use_hyp else 0.0
+                    sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if use_proj else 0.0
+                    attr_ub = (
+                        bg_nw
+                        - 0.5 * (w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win)
+                        + p_const
+                        + 0.5 * alpha_map * alpha_map * inv_vp
+                    )
+                    if attr_ub + lt_m <= thresh:
+                        continue
+
+                    if use_seq:
+                        ls = 0.0
+                        for pos in range(L):
+                            ls += pwm_m[pos, base_buf[start + pos]]
+                        seq_term = seq_weight * ls
+                        if attr_ub + seq_term + lt_m <= thresh:
+                            continue
+                    else:
+                        seq_term = 0.0
+
+                    cand = attr_ub + _log_norm_cdf(alpha_map * inv_svp) + seq_term + lt_m
+                    if cand > thresh:
+                        gl_row[start] = _logaddexp(gl_cur, cand)
+                        has_lse_start[start] = 1
+                        has_lse_end[start + L] = 1
+
+
+@numba.njit(cache=True, nogil=True)
 def _viterbi_minibatch_gb(
     ih_all: np.ndarray,
     ip_all: np.ndarray,
@@ -388,6 +692,7 @@ def _viterbi_minibatch_gb(
     bg_active_mb: np.ndarray,
     start_idx: int,
     n_batch: int,
+    max_L: int,
     lengths: np.ndarray,
     unique_lengths: np.ndarray,
     group_idx_by_motif: np.ndarray,
@@ -401,6 +706,9 @@ def _viterbi_minibatch_gb(
     m_bg_norm_win: np.ndarray,
     m_mu_inv_tau2: np.ndarray,
     m_s_prec_min: np.ndarray,
+    m_ip_min_f32: np.ndarray,
+    m_s_prec_min_fb: np.ndarray,
+    m_ip_min_fb_f32: np.ndarray,
     w_hyp_inv_s2: float,
     w_proj_inv_s2: float,
     seq_weight: float,
@@ -423,6 +731,7 @@ def _viterbi_minibatch_gb(
     group_best_raw: np.ndarray,
     group_best_alpha: np.ndarray,
     group_best_motif: np.ndarray,
+    has_motif_end: np.ndarray,
     cs_bg_a: np.ndarray,
     best_q: np.ndarray,
     best_a: np.ndarray,
@@ -436,6 +745,9 @@ def _viterbi_minibatch_gb(
     compute_posteriors: bool,
     fb_margin: float,
     group_lse: np.ndarray,
+    active_pos: np.ndarray,
+    has_lse_start: np.ndarray,
+    has_lse_end: np.ndarray,
     fb_alpha_q: np.ndarray,
     fb_alpha_a: np.ndarray,
     fb_beta_q: np.ndarray,
@@ -471,9 +783,13 @@ def _viterbi_minibatch_gb(
     out_score = np.empty(cap, dtype=np.float64)
     out_post = np.empty(cap if compute_posteriors else 1, dtype=np.float64)
     out_occ = np.empty(cap if compute_posteriors else 1, dtype=np.float64)
+    halo_starts = np.empty(N if compute_posteriors else 1, dtype=np.int64)
+    halo_ends = np.empty(N if compute_posteriors else 1, dtype=np.int64)
     n_total_hits = 0
 
     log_bg_stay = log_aa if two_state_bg else log_stay
+    fast_proj = use_proj and not use_hyp and not allow_negative_alpha
+    halo_radius = max_L + _FB_HALO_PAD
 
     for bi in range(n_batch):
         seq_i = start_idx + bi
@@ -486,96 +802,122 @@ def _viterbi_minibatch_gb(
         # Exact background-stay window floor: no motif with raw + lt_m <= bg_a_win + L*log_bg_stay
         # can ever improve best_a[start + L] in either single- or two-state Viterbi DP.
         cs_bg_a[0] = 0.0
+        has_motif_end[0] = 0
         for i in range(N):
             cs_bg_a[i + 1] = cs_bg_a[i] + bg_a_row[i]
+            has_motif_end[i + 1] = 0
 
         for g in range(G):
             L_g = unique_lengths[g]
             nv_g = N - L_g + 1
             stay_g = float(L_g) * log_bg_stay - 1e-11
+            gb_v_row = group_best_val[g]
+            gb_m_row = group_best_motif[g]
             for i in range(nv_g):
-                group_best_val[g, i] = (cs_bg_a[i + L_g] - cs_bg_a[i]) + stay_g
-                group_best_motif[g, i] = -1
+                gb_v_row[i] = (cs_bg_a[i + L_g] - cs_bg_a[i]) + stay_g
+                gb_m_row[i] = -1
             for i in range(nv_g, N):
-                group_best_val[g, i] = neg_inf
-                group_best_motif[g, i] = -1
-            if compute_posteriors:
-                for i in range(N):
-                    group_lse[g, i] = neg_inf
+                gb_v_row[i] = neg_inf
+                gb_m_row[i] = -1
 
-        for row_idx in range(K):
-            m = sgemm_motif_order[row_idx]
-            if m_valid[m] == 0:
-                continue
-            L = lengths[m]
-            n_valid = N - L + 1
-            g = group_idx_by_motif[m]
-            vp = m_v_post[m]
-            inv_vp = m_inv_v_post[m]
-            inv_svp = m_inv_sqrt_v_post[m]
-            p_const = m_prior_const[m]
-            bg_nw = m_bg_norm_win[m]
-            mu_it2 = m_mu_inv_tau2[m]
-            s_min_m = m_s_prec_min[m]
-            lt_m = log_trans_eff[m]
-            stay_m = float(L) * log_bg_stay
+        if fast_proj:
+            _score_viterbi_proj_fast(
+                ip_all,
+                col_off,
+                base_buf,
+                cs_proj,
+                lengths,
+                group_idx_by_motif,
+                sgemm_motif_order,
+                log_pwms_t,
+                m_valid,
+                m_v_post,
+                m_inv_v_post,
+                m_inv_sqrt_v_post,
+                m_prior_const,
+                m_bg_norm_win,
+                m_mu_inv_tau2,
+                m_s_prec_min,
+                m_ip_min_f32,
+                w_proj_inv_s2,
+                seq_weight,
+                use_seq,
+                min_alpha,
+                log_trans_eff,
+                group_best_val,
+                group_best_raw,
+                group_best_alpha,
+                group_best_motif,
+                has_motif_end,
+            )
+        else:
+            for row_idx in range(K):
+                m = sgemm_motif_order[row_idx]
+                if m_valid[m] == 0:
+                    continue
+                L = lengths[m]
+                n_valid = N - L + 1
+                g = group_idx_by_motif[m]
+                vp = m_v_post[m]
+                inv_vp = m_inv_v_post[m]
+                inv_svp = m_inv_sqrt_v_post[m]
+                p_const = m_prior_const[m]
+                bg_nw = m_bg_norm_win[m]
+                mu_it2 = m_mu_inv_tau2[m]
+                s_min_m = m_s_prec_min[m]
+                lt_m = log_trans_eff[m]
+                gb_v_row = group_best_val[g]
+                gb_r_row = group_best_raw[g]
+                gb_a_row = group_best_alpha[g]
+                gb_m_row = group_best_motif[g]
+                pwm_m = log_pwms_t[m]
 
-            for start in range(n_valid):
-                c_pos = col_off + start
-                ih = float(ih_all[row_idx, c_pos]) if use_hyp else 0.0
-                ip = float(ip_all[row_idx, c_pos]) if use_proj else 0.0
-                if not allow_negative_alpha:
-                    if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0):
+                for start in range(n_valid):
+                    c_pos = col_off + start
+                    ih = float(ih_all[row_idx, c_pos]) if use_hyp else 0.0
+                    ip = float(ip_all[row_idx, c_pos]) if use_proj else 0.0
+                    if not allow_negative_alpha:
+                        if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0):
+                            continue
+                    s_prec = w_hyp_inv_s2 * ih + w_proj_inv_s2 * ip
+                    if s_prec <= s_min_m:
                         continue
-                s_prec = w_hyp_inv_s2 * ih + w_proj_inv_s2 * ip
-                # Stage 0 exact scalar prune before alpha_map, norm lookups, erfc, or PWM
-                if s_prec <= s_min_m:
-                    continue
-                alpha_map = vp * (s_prec + mu_it2)
-                if not allow_negative_alpha and alpha_map <= 0.0:
-                    continue
-                if min_alpha > 0.0 and alpha_map < min_alpha:
-                    continue
+                    alpha_map = vp * (s_prec + mu_it2)
+                    if not allow_negative_alpha and alpha_map <= 0.0:
+                        continue
+                    if min_alpha > 0.0 and alpha_map < min_alpha:
+                        continue
 
-                sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if use_hyp else 0.0
-                sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if use_proj else 0.0
-                bg_attr_win = bg_nw - 0.5 * (
-                    w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win
-                )
-                # Stage 1 exact upper bound: log Phi(z) <= 0 and log_pwms <= 0
-                attr_ub = bg_attr_win + p_const + 0.5 * alpha_map * alpha_map * inv_vp
-                if compute_posteriors:
-                    ref_fb = (cs_bg_a[start + L] - cs_bg_a[start]) + stay_m
-                    gl_cur = group_lse[g, start]
-                    if gl_cur > ref_fb:
-                        ref_fb = gl_cur
-                    thresh = ref_fb - fb_margin
-                else:
-                    thresh = group_best_val[g, start]
-                if attr_ub + lt_m <= thresh:
-                    continue
+                    sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if use_hyp else 0.0
+                    sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if use_proj else 0.0
+                    attr_ub = (
+                        bg_nw
+                        - 0.5 * (w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win)
+                        + p_const
+                        + 0.5 * alpha_map * alpha_map * inv_vp
+                    )
+                    cur_best = gb_v_row[start]
+                    if attr_ub + lt_m <= cur_best:
+                        continue
 
-                # Stage 2 exact truncated-normal CDF, then lazy PWM
-                attr_score = attr_ub + _log_norm_cdf(alpha_map * inv_svp)
-                if attr_score + lt_m <= thresh:
-                    continue
+                    if use_seq:
+                        ls = 0.0
+                        for pos in range(L):
+                            ls += pwm_m[pos, base_buf[start + pos]]
+                        seq_term = seq_weight * ls
+                        if attr_ub + seq_term + lt_m <= cur_best:
+                            continue
+                    else:
+                        seq_term = 0.0
 
-                if use_seq:
-                    ls = 0.0
-                    for pos in range(L):
-                        ls += log_pwms_t[m, pos, base_buf[start + pos]]
-                    raw_score = attr_score + seq_weight * ls
-                else:
-                    raw_score = attr_score
-
-                cand = raw_score + lt_m
-                if compute_posteriors and cand > thresh:
-                    group_lse[g, start] = _logaddexp(group_lse[g, start], cand)
-                if cand > group_best_val[g, start]:
-                    group_best_val[g, start] = cand
-                    group_best_raw[g, start] = raw_score
-                    group_best_alpha[g, start] = alpha_map
-                    group_best_motif[g, start] = m
+                    raw_score = attr_ub + _log_norm_cdf(alpha_map * inv_svp) + seq_term
+                    cand = raw_score + lt_m
+                    if cand > cur_best:
+                        gb_v_row[start] = cand
+                        gb_r_row[start] = raw_score
+                        gb_a_row[start] = alpha_map
+                        gb_m_row[start] = m
+                        has_motif_end[start + L] = 1
 
         if two_state_bg:
             _dp_two_state_grouped(
@@ -584,6 +926,7 @@ def _viterbi_minibatch_gb(
                 unique_lengths,
                 group_best_val,
                 group_best_motif,
+                has_motif_end,
                 log_qq,
                 log_qa,
                 log_aq,
@@ -601,6 +944,7 @@ def _viterbi_minibatch_gb(
                 unique_lengths,
                 group_best_val,
                 group_best_motif,
+                has_motif_end,
                 log_stay,
                 best_a,
                 back_a,
@@ -627,12 +971,80 @@ def _viterbi_minibatch_gb(
         )
 
         if compute_posteriors and n_found > 0:
+            for i in range(N):
+                active_pos[i] = 0
+            # Build merged sorted halo intervals from ascending traceback hits
+            n_halos = 0
+            for k in range(n_found - 1, -1, -1):
+                hs = tb_starts[k] - halo_radius
+                if hs < 0:
+                    hs = 0
+                he = tb_ends[k] + halo_radius
+                if he > N:
+                    he = N
+                if n_halos > 0 and hs <= halo_ends[n_halos - 1]:
+                    if he > halo_ends[n_halos - 1]:
+                        halo_ends[n_halos - 1] = he
+                else:
+                    halo_starts[n_halos] = hs
+                    halo_ends[n_halos] = he
+                    n_halos += 1
+            for h_i in range(n_halos):
+                for i in range(halo_starts[h_i], halo_ends[h_i]):
+                    active_pos[i] = 1
+
+            _fill_halo_group_lse(
+                ih_all,
+                ip_all,
+                col_off,
+                base_buf,
+                cs_hyp,
+                cs_proj,
+                cs_bg_a,
+                lengths,
+                unique_lengths,
+                group_idx_by_motif,
+                sgemm_motif_order,
+                log_pwms_t,
+                m_valid,
+                m_v_post,
+                m_inv_v_post,
+                m_inv_sqrt_v_post,
+                m_prior_const,
+                m_bg_norm_win,
+                m_mu_inv_tau2,
+                m_s_prec_min_fb,
+                m_ip_min_fb_f32,
+                w_hyp_inv_s2,
+                w_proj_inv_s2,
+                seq_weight,
+                use_hyp,
+                use_proj,
+                use_seq,
+                allow_negative_alpha,
+                min_alpha,
+                log_trans_eff,
+                log_bg_stay,
+                fb_margin,
+                halo_starts,
+                halo_ends,
+                n_halos,
+                active_pos,
+                group_best_val,
+                group_best_motif,
+                group_lse,
+                has_lse_start,
+                has_lse_end,
+            )
+
             if two_state_bg:
                 log_z = _fb_two_state_grouped(
                     bg_quiet_mb[bi],
                     bg_active_mb[bi],
                     unique_lengths,
                     group_lse,
+                    has_lse_start,
+                    has_lse_end,
                     log_qq,
                     log_qa,
                     log_aq,
@@ -652,6 +1064,8 @@ def _viterbi_minibatch_gb(
                     bg_active_mb[bi],
                     unique_lengths,
                     group_lse,
+                    has_lse_start,
+                    has_lse_end,
                     log_stay,
                     fb_alpha_a,
                     fb_beta_a,
@@ -814,32 +1228,49 @@ def annotate_batch_gaussian_bayes(
     m_valid[params.lengths > N] = 0
     m_bg_norm_win = params.lengths.astype(np.float64) * bg_const_active
 
-    # Precompute exact per-motif lower bound on s_prec so windows that cannot beat the
-    # background stay score (minus fb_margin when posteriors are requested) are skipped.
+    # Precompute exact per-motif lower bounds on s_prec (and float32 ip thresholds for
+    # projected-only fast scanning): tight Viterbi bounds for Pass 1, relaxed by fb_margin
+    # for Pass 2 active-halo Forward–Backward.
     log_bg_stay = log_aa if two_state_bg else params.log_stay
     min_bg_log = float(np.min(bg_log_freqs)) if use_seq else 0.0
     fb_margin = _FB_PRUNE_MARGIN if compute_posteriors else 0.0
     m_s_prec_min = np.full(K, -np.inf, dtype=np.float64)
+    m_s_prec_min_fb = np.full(K, -np.inf, dtype=np.float64)
+    m_ip_min_f32 = np.zeros(K, dtype=np.float32)
+    m_ip_min_fb_f32 = np.zeros(K, dtype=np.float32)
     if not allow_neg:
         for m in range(K):
             if m_valid[m] == 0:
                 continue
             L_m = float(params.lengths[m])
-            s_min = -float(m_mu_inv_tau2[m])
+            s_base = -float(m_mu_inv_tau2[m])
             if min_alpha > 0.0:
-                s_min = max(
-                    s_min, float(min_alpha) * float(m_inv_v_post[m]) - float(m_mu_inv_tau2[m])
+                s_base = max(
+                    s_base, float(min_alpha) * float(m_inv_v_post[m]) - float(m_mu_inv_tau2[m])
                 )
             r_m = (
                 L_m * (log_bg_stay + float(seq_weight) * min_bg_log)
                 - float(m_prior_const[m])
                 - float(log_trans_eff[m])
-                - fb_margin
             )
+            s_min = s_base
             if r_m > 0.0:
                 s_bg = math.sqrt(2.0 * r_m * float(m_inv_v_post[m])) - float(m_mu_inv_tau2[m])
                 s_min = max(s_min, s_bg - 1e-7)
             m_s_prec_min[m] = s_min
+
+            s_min_fb = s_base
+            r_m_fb = r_m - fb_margin
+            if r_m_fb > 0.0:
+                s_bg_fb = math.sqrt(2.0 * r_m_fb * float(m_inv_v_post[m])) - float(m_mu_inv_tau2[m])
+                s_min_fb = max(s_min_fb, s_bg_fb - 1e-7)
+            m_s_prec_min_fb[m] = s_min_fb
+
+            if use_proj and not use_hyp and w_proj_inv_s2 > 0.0:
+                if s_min > 0.0:
+                    m_ip_min_f32[m] = np.float32((s_min / w_proj_inv_s2) * (1.0 - 1e-6))
+                if s_min_fb > 0.0:
+                    m_ip_min_fb_f32[m] = np.float32((s_min_fb / w_proj_inv_s2) * (1.0 - 1e-6))
 
     bucket_specs: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
     for b_idx in range(n_buckets):
@@ -957,6 +1388,7 @@ def annotate_batch_gaussian_bayes(
                 bufs.bg_active_mb,
                 pos,
                 B,
+                max_L,
                 params.lengths,
                 params.unique_lengths,
                 params.group_idx_by_motif,
@@ -970,6 +1402,9 @@ def annotate_batch_gaussian_bayes(
                 m_bg_norm_win,
                 m_mu_inv_tau2,
                 m_s_prec_min,
+                m_ip_min_f32,
+                m_s_prec_min_fb,
+                m_ip_min_fb_f32,
                 w_hyp_inv_s2,
                 w_proj_inv_s2,
                 float(seq_weight),
@@ -992,6 +1427,7 @@ def annotate_batch_gaussian_bayes(
                 bufs.gb_raw,
                 bufs.gb_alpha,
                 bufs.gb_mot,
+                bufs.has_motif_end,
                 bufs.cs_bg_a,
                 bufs.best_q,
                 bufs.best_a,
@@ -1005,6 +1441,9 @@ def annotate_batch_gaussian_bayes(
                 compute_posteriors,
                 fb_margin,
                 bufs.gb_lse,
+                bufs.active_pos,
+                bufs.has_lse_start,
+                bufs.has_lse_end,
                 bufs.fb_alpha_q,
                 bufs.fb_alpha_a,
                 bufs.fb_beta_q,

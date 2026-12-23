@@ -56,8 +56,14 @@ def _logaddexp(a: float, b: float) -> float:
     if b == -np.inf:
         return a
     if a >= b:
-        return a + math.log1p(math.exp(b - a))
-    return b + math.log1p(math.exp(a - b))
+        d = b - a
+        if d < -37.0:
+            return a
+        return a + math.log1p(math.exp(d))
+    d = a - b
+    if d < -37.0:
+        return b
+    return b + math.log1p(math.exp(d))
 
 
 @numba.njit(cache=True, nogil=True, inline="always")
@@ -79,24 +85,31 @@ def _exp_prob(log_p: float) -> float:
 def _precompute_group_lse(
     scores: np.ndarray,
     log_trans: np.ndarray,
+    lengths: np.ndarray,
     group_idx_by_motif: np.ndarray,
     n_groups: int,
-) -> np.ndarray:
-    """Compute ``logsumexp_{m in group g} (log_trans[m] + scores[m, start])``."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute ``group_lse`` plus ``(has_lse_start, has_lse_end)`` sparsity masks."""
     K = group_idx_by_motif.shape[0]
     N = scores.shape[1]
     group_lse = np.full((n_groups, N), -np.inf, dtype=np.float64)
+    has_lse_start = np.zeros(N, dtype=np.uint8)
+    has_lse_end = np.zeros(N + 1, dtype=np.uint8)
 
     for m in range(K):
         g = group_idx_by_motif[m]
+        L = lengths[m]
         lt_m = log_trans[m]
-        for start in range(N):
+        n_valid = N - L + 1
+        for start in range(n_valid):
             s = scores[m, start]
             if s > -np.inf:
                 cand = s + lt_m
                 group_lse[g, start] = _logaddexp(group_lse[g, start], cand)
+                has_lse_start[start] = 1
+                has_lse_end[start + L] = 1
 
-    return group_lse
+    return group_lse, has_lse_start, has_lse_end
 
 
 @numba.njit(cache=True, nogil=True)
@@ -104,6 +117,8 @@ def _fb_single_grouped(
     bg_active: np.ndarray,
     unique_lengths: np.ndarray,
     group_lse: np.ndarray,
+    has_lse_start: np.ndarray,
+    has_lse_end: np.ndarray,
     log_stay: float,
     alpha_a: np.ndarray,
     beta_a: np.ndarray,
@@ -118,12 +133,13 @@ def _fb_single_grouped(
     for end in range(1, N + 1):
         i = end - 1
         acc = alpha_a[i] + log_stay + bg_active[i]
-        for g in range(G):
-            start_g = end - unique_lengths[g]
-            if start_g >= 0:
-                gl = group_lse[g, start_g]
-                if gl > -np.inf:
-                    acc = _logaddexp(acc, alpha_a[start_g] + gl)
+        if has_lse_end[end] != 0:
+            for g in range(G):
+                start_g = end - unique_lengths[g]
+                if start_g >= 0:
+                    gl = group_lse[g, start_g]
+                    if gl > -np.inf:
+                        acc = _logaddexp(acc, alpha_a[start_g] + gl)
         alpha_a[end] = acc
 
     log_z = alpha_a[N]
@@ -131,12 +147,13 @@ def _fb_single_grouped(
     beta_a[N] = 0.0
     for t in range(N - 1, -1, -1):
         acc = log_stay + bg_active[t] + beta_a[t + 1]
-        for g in range(G):
-            end_g = t + unique_lengths[g]
-            if end_g <= N:
-                gl = group_lse[g, t]
-                if gl > -np.inf:
-                    acc = _logaddexp(acc, gl + beta_a[end_g])
+        if has_lse_start[t] != 0:
+            for g in range(G):
+                end_g = t + unique_lengths[g]
+                if end_g <= N:
+                    gl = group_lse[g, t]
+                    if gl > -np.inf:
+                        acc = _logaddexp(acc, gl + beta_a[end_g])
         beta_a[t] = acc
 
     for t in range(N):
@@ -154,6 +171,8 @@ def _fb_two_state_grouped(
     bg_active: np.ndarray,
     unique_lengths: np.ndarray,
     group_lse: np.ndarray,
+    has_lse_start: np.ndarray,
+    has_lse_end: np.ndarray,
     log_qq: float,
     log_qa: float,
     log_aq: float,
@@ -178,12 +197,13 @@ def _fb_two_state_grouped(
         i = end - 1
         alpha_q[end] = _logaddexp(alpha_q[i] + log_qq, alpha_a[i] + log_aq) + bg_quiet[i]
         acc = _logaddexp(alpha_q[i] + log_qa, alpha_a[i] + log_aa) + bg_active[i]
-        for g in range(G):
-            start_g = end - unique_lengths[g]
-            if start_g >= 0:
-                gl = group_lse[g, start_g]
-                if gl > -np.inf:
-                    acc = _logaddexp(acc, alpha_a[start_g] + gl)
+        if has_lse_end[end] != 0:
+            for g in range(G):
+                start_g = end - unique_lengths[g]
+                if start_g >= 0:
+                    gl = group_lse[g, start_g]
+                    if gl > -np.inf:
+                        acc = _logaddexp(acc, alpha_a[start_g] + gl)
         alpha_a[end] = acc
 
     log_z = _logaddexp(alpha_q[N], alpha_a[N])
@@ -195,12 +215,13 @@ def _fb_two_state_grouped(
         a_step = bg_active[t] + beta_a[t + 1]
         beta_q[t] = _logaddexp(log_qq + q_step, log_qa + a_step)
         acc = _logaddexp(log_aq + q_step, log_aa + a_step)
-        for g in range(G):
-            end_g = t + unique_lengths[g]
-            if end_g <= N:
-                gl = group_lse[g, t]
-                if gl > -np.inf:
-                    acc = _logaddexp(acc, gl + beta_a[end_g])
+        if has_lse_start[t] != 0:
+            for g in range(G):
+                end_g = t + unique_lengths[g]
+                if end_g <= N:
+                    gl = group_lse[g, t]
+                    if gl > -np.inf:
+                        acc = _logaddexp(acc, gl + beta_a[end_g])
         beta_a[t] = acc
 
     for t in range(N):

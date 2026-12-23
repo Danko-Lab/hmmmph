@@ -40,6 +40,7 @@ def _dp_single_grouped(
     unique_lengths: np.ndarray,
     group_best_val: np.ndarray,
     group_best_motif: np.ndarray,
+    has_motif_end: np.ndarray,
     log_stay: float,
     best_a: np.ndarray,
     back_a: np.ndarray,
@@ -55,15 +56,16 @@ def _dp_single_grouped(
         best_val = best_a[i] + log_stay + bg_active[i]
         best_prev = -1
 
-        for g in range(G):
-            start_g = end - unique_lengths[g]
-            if start_g >= 0:
-                m = group_best_motif[g, start_g]
-                if m >= 0:
-                    c = best_a[start_g] + group_best_val[g, start_g]
-                    if c > best_val or (best_prev >= 0 and c == best_val and m < best_prev):
-                        best_val = c
-                        best_prev = m
+        if has_motif_end[end] != 0:
+            for g in range(G):
+                start_g = end - unique_lengths[g]
+                if start_g >= 0:
+                    m = group_best_motif[g, start_g]
+                    if m >= 0:
+                        c = best_a[start_g] + group_best_val[g, start_g]
+                        if c > best_val or (best_prev >= 0 and c == best_val and m < best_prev):
+                            best_val = c
+                            best_prev = m
 
         best_a[end] = best_val
         back_a[end] = best_prev
@@ -76,6 +78,7 @@ def _dp_two_state_grouped(
     unique_lengths: np.ndarray,
     group_best_val: np.ndarray,
     group_best_motif: np.ndarray,
+    has_motif_end: np.ndarray,
     log_qq: float,
     log_qa: float,
     log_aq: float,
@@ -115,15 +118,16 @@ def _dp_two_state_grouped(
             best_val = a_from_q
             best_prev = -2
 
-        for g in range(G):
-            start_g = end - unique_lengths[g]
-            if start_g >= 0:
-                m = group_best_motif[g, start_g]
-                if m >= 0:
-                    c = best_a[start_g] + group_best_val[g, start_g]
-                    if c > best_val or (best_prev >= 0 and c == best_val and m < best_prev):
-                        best_val = c
-                        best_prev = m
+        if has_motif_end[end] != 0:
+            for g in range(G):
+                start_g = end - unique_lengths[g]
+                if start_g >= 0:
+                    m = group_best_motif[g, start_g]
+                    if m >= 0:
+                        c = best_a[start_g] + group_best_val[g, start_g]
+                        if c > best_val or (best_prev >= 0 and c == best_val and m < best_prev):
+                            best_val = c
+                            best_prev = m
 
         best_a[end] = best_val
         back_a[end] = best_prev
@@ -286,8 +290,9 @@ def _viterbi_dp_grouped(
     K = alphas.shape[0]
     best = np.empty(N + 1, dtype=np.float64)
     back = np.empty(N + 1, dtype=np.int64)
+    has_end = np.ones(N + 1, dtype=np.uint8)
     _dp_single_grouped(
-        scores[K], unique_lengths, group_best_val, group_best_motif, log_stay, best, back
+        scores[K], unique_lengths, group_best_val, group_best_motif, has_end, log_stay, best, back
     )
     empty_f = np.empty(1, dtype=np.float64)
     empty_i = np.empty(1, dtype=np.int64)
@@ -374,12 +379,14 @@ def _viterbi_dp_two_state_grouped(
     best_a = np.empty(N + 1, dtype=np.float64)
     back_q = np.empty(N + 1, dtype=np.int64)
     back_a = np.empty(N + 1, dtype=np.int64)
+    has_end = np.ones(N + 1, dtype=np.uint8)
     _dp_two_state_grouped(
         scores[K],
         scores[K + 1],
         unique_lengths,
         group_best_val,
         group_best_motif,
+        has_end,
         log_qq,
         log_qa,
         log_aq,
