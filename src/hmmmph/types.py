@@ -396,6 +396,15 @@ class Annotation:
         the window.
     strand:
         Matched motif orientation, ``"+"`` or ``"-"``.
+    posterior_prob:
+        Optional exact semi-Markov posterior probability
+        ``P(motif m at [start, end) | X, S)`` in ``[0, 1]`` computed via
+        forward–backward inference. ``None`` when posteriors were not requested.
+    motif_occupancy:
+        Optional mean per-position any-motif posterior occupancy across
+        ``[start, end)`` in ``[posterior_prob, 1]`` (``1 - P(bg_quiet) - P(bg_active)``).
+        Distinguishes motif-family/shift ambiguity (high occupancy, moderate
+        ``posterior_prob``) from noise-vs-background ambiguity (both moderate).
     """
 
     motif_name: str
@@ -404,12 +413,18 @@ class Annotation:
     alpha: float
     log_score: float
     strand: str = "+"
+    posterior_prob: float | None = None
+    motif_occupancy: float | None = None
 
     def __post_init__(self) -> None:
         if self.end <= self.start:
             raise ValueError(f"end ({self.end}) must be greater than start ({self.start})")
         if self.strand not in ("+", "-"):
             raise ValueError(f"strand must be '+' or '-', got {self.strand!r}")
+        if self.posterior_prob is not None and not (0.0 <= self.posterior_prob <= 1.0):
+            raise ValueError(f"posterior_prob must be in [0, 1], got {self.posterior_prob}")
+        if self.motif_occupancy is not None and not (0.0 <= self.motif_occupancy <= 1.0):
+            raise ValueError(f"motif_occupancy must be in [0, 1], got {self.motif_occupancy}")
 
 
 @dataclass(frozen=True)
@@ -458,6 +473,8 @@ class GenomicHit:
     rel_start: int
     rel_end: int
     peak_name: str = ""
+    posterior_prob: float | None = None
+    motif_occupancy: float | None = None
 
     def __post_init__(self) -> None:
         if self.end <= self.start:
@@ -468,3 +485,7 @@ class GenomicHit:
             )
         if self.strand not in ("+", "-"):
             raise ValueError(f"strand must be '+' or '-', got {self.strand!r}")
+        if self.posterior_prob is not None and not (0.0 <= self.posterior_prob <= 1.0):
+            raise ValueError(f"posterior_prob must be in [0, 1], got {self.posterior_prob}")
+        if self.motif_occupancy is not None and not (0.0 <= self.motif_occupancy <= 1.0):
+            raise ValueError(f"motif_occupancy must be in [0, 1], got {self.motif_occupancy}")

@@ -16,6 +16,7 @@ src/hmmmph/
 ├── metaplot.py       # Stranded & unstranded 5'->3' hit-centered metaplots (figwig BigWig & .npz)
 ├── io/
 │   ├── npz.py        # Concurrent chunked .npz streaming into 2-bit AttributionBatch + projected detection
+│   ├── bigwig.py     # Indexed FASTA + figwig contribution BigWig streaming into compact projected batches
 │   ├── modisco.py    # TF-MoDISco HDF5 motif, CWM, seqlet window, and seqlet interval loaders
 │   └── annotations.py# Annotation TSV, Fi-NeMo hits (with overlapping-peak projection), regions.npz/BED
 ├── emission/
@@ -26,8 +27,9 @@ src/hmmmph/
 ├── viterbi/
 │   ├── params.py     # ViterbiDecoderParams, two-state log transitions, shared-memory _run_chunked
 │   ├── dp.py         # Unified single- & two-state length-grouped Numba DP and traceback kernels
-│   ├── fused_gb.py   # Zero-GIL minibatch SGEMM + exact branch-and-bound lazy PWM gaussian_bayes decoder
-│   └── decoder.py    # ViterbiDecoder, viterbi(), annotate()
+│   ├── forward_backward.py # Compiled length-grouped semi-Markov Forward–Backward posterior kernels
+│   ├── fused_gb.py   # Zero-GIL minibatch SGEMM + branch-and-bound lazy PWM + optional FB gaussian_bayes decoder
+│   └── decoder.py    # ViterbiDecoder (decode, forward_backward, segment_posteriors), viterbi(), annotate()
 ├── eval/
 │   ├── types.py      # EvalReport & per-motif/bucket/recall/recon/CWM/fragmentation dataclasses
 │   ├── metrics.py    # Seqlet/strand/any recall, hit fragmentation/overlap, zero/shuffled null generators

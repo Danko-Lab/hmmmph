@@ -12,6 +12,11 @@
 - **Inference:** exact length-grouped semi-Markov Viterbi decoding finds the maximum-a-posteriori non-overlapping segmentation:
   - Every motif call pays an explicit entry transition cost ($\log \pi_m$, analogous to an $L_0$ penalty), preventing self-fragmentation and overlapping duplicate hits (`0%` overlap by construction).
   - Reverse-complement motifs share the parent motif's transition mass equally (`pi_m / 2` per strand).
+- **Forward–Backward Posterior Inference (`--posteriors` / `ViterbiDecoder.forward_backward`):**
+  - Computes the exact length-grouped log partition function $\log Z$ and per-hit posterior probabilities under the same semi-Markov scoring distribution whose MAP segmentation is the Viterbi path, reporting two complementary `[0, 1]` confidence metrics per hit:
+    - **`posterior_prob`**: exact segment posterior $P(\text{motif } m \text{ at } [s, e) \mid X, S)$ summed over all valid segmentations containing that exact call.
+    - **`motif_occupancy`**: mean per-position any-motif posterior occupancy across $[s, e)$, i.e., $1 - P(\text{bg\_quiet at } t) - P(\text{bg\_active at } t) \ge \text{posterior\_prob}$.
+  - Together, the pair distinguishes **motif-family / shift ambiguity** (moderate `posterior_prob`, high `motif_occupancy`, e.g., competing paralogs) from **borderline background noise** (both moderate). Optional `--min-posterior PROB` filters calls directly on `posterior_prob`.
 
 ---
 

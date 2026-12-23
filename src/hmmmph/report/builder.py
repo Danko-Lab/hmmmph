@@ -75,6 +75,8 @@ def _write_companion_tsvs(
     motif_names: list[str],
     hits_per_seq_by_motif: dict[str, dict[str, int]],
     all_seq_ids: list[str],
+    *,
+    has_posteriors: bool = False,
 ) -> None:
     tsv_dir.mkdir(parents=True, exist_ok=True)
 
@@ -101,36 +103,43 @@ def _write_companion_tsvs(
         "cwm_similarity_hyp",
         "metaplot_hits_used",
     ]
+    if has_posteriors:
+        fieldnames.extend(["mean_posterior", "median_posterior", "mean_occupancy"])
     with report_path.open("w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames, delimiter="\t")
         writer.writeheader()
         for r in summary_rows:
-            writer.writerow(
-                {
-                    "motif_name": r["name"],
-                    "length": r["motif_length"],
-                    "num_hits": r["hit_count"],
-                    "num_seqlets": r["seqlet_count"],
-                    "hits_per_seqlet": f"{r['hs_ratio']:.4f}" if r["seqlet_count"] > 0 else "nan",
-                    "hits_per_seq": f"{r['hits_per_seq']:.4f}",
-                    "num_seqs_with_hit": r["seq_count"],
-                    "strand_pos_frac": f"{r['strand_pos_frac']:.4f}",
-                    "mean_alpha": f"{r['mean_alpha']:.4f}",
-                    "median_alpha": f"{r['median_alpha']:.4f}",
-                    "alpha_p25": f"{r['alpha_p25']:.4f}",
-                    "alpha_p75": f"{r['alpha_p75']:.4f}",
-                    "frac_low_alpha": f"{r['frac_low_alpha']:.4f}",
-                    "seqlet_recall": _fmt_opt(r["seqlet_recall"], "{:.4f}", missing="nan"),
-                    "strand_recall": _fmt_opt(r["strand_recall"], "{:.4f}", missing="nan"),
-                    "any_motif_recall": _fmt_opt(r["any_motif_recall"], "{:.4f}", missing="nan"),
-                    "median_center_offset_bp": _fmt_opt(
-                        r["median_center_offset"], "{:.2f}", missing="nan"
-                    ),
-                    "cwm_similarity_proj": _fmt_opt(r["cwm_cos_proj"], "{:.4f}", missing="nan"),
-                    "cwm_similarity_hyp": _fmt_opt(r["cwm_cos_hyp"], "{:.4f}", missing="nan"),
-                    "metaplot_hits_used": r.get("metaplot_hits_used", 0),
-                }
-            )
+            row_dict: dict[str, Any] = {
+                "motif_name": r["name"],
+                "length": r["motif_length"],
+                "num_hits": r["hit_count"],
+                "num_seqlets": r["seqlet_count"],
+                "hits_per_seqlet": f"{r['hs_ratio']:.4f}" if r["seqlet_count"] > 0 else "nan",
+                "hits_per_seq": f"{r['hits_per_seq']:.4f}",
+                "num_seqs_with_hit": r["seq_count"],
+                "strand_pos_frac": f"{r['strand_pos_frac']:.4f}",
+                "mean_alpha": f"{r['mean_alpha']:.4f}",
+                "median_alpha": f"{r['median_alpha']:.4f}",
+                "alpha_p25": f"{r['alpha_p25']:.4f}",
+                "alpha_p75": f"{r['alpha_p75']:.4f}",
+                "frac_low_alpha": f"{r['frac_low_alpha']:.4f}",
+                "seqlet_recall": _fmt_opt(r["seqlet_recall"], "{:.4f}", missing="nan"),
+                "strand_recall": _fmt_opt(r["strand_recall"], "{:.4f}", missing="nan"),
+                "any_motif_recall": _fmt_opt(r["any_motif_recall"], "{:.4f}", missing="nan"),
+                "median_center_offset_bp": _fmt_opt(
+                    r["median_center_offset"], "{:.2f}", missing="nan"
+                ),
+                "cwm_similarity_proj": _fmt_opt(r["cwm_cos_proj"], "{:.4f}", missing="nan"),
+                "cwm_similarity_hyp": _fmt_opt(r["cwm_cos_hyp"], "{:.4f}", missing="nan"),
+                "metaplot_hits_used": r.get("metaplot_hits_used", 0),
+            }
+            if has_posteriors:
+                row_dict["mean_posterior"] = _fmt_opt(r["mean_posterior"], "{:.4f}", missing="nan")
+                row_dict["median_posterior"] = _fmt_opt(
+                    r["median_posterior"], "{:.4f}", missing="nan"
+                )
+                row_dict["mean_occupancy"] = _fmt_opt(r["mean_occupancy"], "{:.4f}", missing="nan")
+            writer.writerow(row_dict)
 
     occ_path = tsv_dir / "motif_occurrences.tsv"
     with occ_path.open("w", newline="") as fh:
@@ -145,6 +154,8 @@ def _collect_annotation_stats(
     hits_by_seq: dict[str, list[Annotation]],
 ) -> tuple[
     dict[str, list[float]],
+    dict[str, list[float]],
+    dict[str, list[float]],
     dict[str, int],
     dict[str, set[str]],
     dict[str, dict[str, int]],
@@ -153,6 +164,8 @@ def _collect_annotation_stats(
     set[str],
 ]:
     alphas_by_motif: dict[str, list[float]] = defaultdict(list)
+    posteriors_by_motif: dict[str, list[float]] = defaultdict(list)
+    occupancies_by_motif: dict[str, list[float]] = defaultdict(list)
     strands_pos_by_motif: dict[str, int] = defaultdict(int)
     seqs_by_motif: dict[str, set[str]] = defaultdict(set)
     hits_per_seq_by_motif: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -167,6 +180,10 @@ def _collect_annotation_stats(
         total_hits_per_seq_map[seq_id] += len(anns)
         for ann in anns:
             alphas_by_motif[ann.motif_name].append(ann.alpha)
+            if ann.posterior_prob is not None:
+                posteriors_by_motif[ann.motif_name].append(ann.posterior_prob)
+            if ann.motif_occupancy is not None:
+                occupancies_by_motif[ann.motif_name].append(ann.motif_occupancy)
             if ann.strand == "+":
                 strands_pos_by_motif[ann.motif_name] += 1
             seqs_by_motif[ann.motif_name].add(seq_id)
@@ -176,6 +193,8 @@ def _collect_annotation_stats(
 
     return (
         alphas_by_motif,
+        posteriors_by_motif,
+        occupancies_by_motif,
         strands_pos_by_motif,
         seqs_by_motif,
         hits_per_seq_by_motif,
@@ -190,6 +209,8 @@ def _build_summary_rows(
     trimmed_motifs: list[Motif],
     contrib_scores: dict[str, np.ndarray],
     alphas_by_motif: dict[str, list[float]],
+    posteriors_by_motif: dict[str, list[float]],
+    occupancies_by_motif: dict[str, list[float]],
     strands_pos_by_motif: dict[str, int],
     seqs_by_motif: dict[str, set[str]],
     hits_per_seq_by_motif: dict[str, dict[str, int]],
@@ -227,6 +248,11 @@ def _build_summary_rows(
         alpha_p25 = float(np.percentile(alphas, 25)) if hit_count else 0.0
         alpha_p75 = float(np.percentile(alphas, 75)) if hit_count else 0.0
         frac_low_alpha = float((alphas < 0.5).mean()) if hit_count else 0.0
+        posts = np.array(posteriors_by_motif.get(m.name, []), dtype=np.float64)
+        occs = np.array(occupancies_by_motif.get(m.name, []), dtype=np.float64)
+        mean_post = float(posts.mean()) if posts.size else None
+        median_post = float(np.median(posts)) if posts.size else None
+        mean_occ = float(occs.mean()) if occs.size else None
 
         if eval_report is not None and m.name in trimmed_by_name:
             modisco_cwm = trimmed_by_name[m.name].cwm_contrib
@@ -299,6 +325,13 @@ def _build_summary_rows(
                 cwm_cos_hyp_str=_fmt_opt(cwm_h, "{:.3f}"),
                 cwm_low_flag=(cwm_p is not None and not np.isnan(cwm_p) and cwm_p < 0.85),
                 cwm_high_flag=(cwm_p is not None and not np.isnan(cwm_p) and cwm_p >= 0.95),
+                mean_posterior=mean_post,
+                median_posterior=median_post,
+                mean_occupancy=mean_occ,
+                mean_posterior_str=_fmt_opt(mean_post, "{:.3f}"),
+                mean_occupancy_str=_fmt_opt(mean_occ, "{:.3f}"),
+                post_low_flag=(mean_post is not None and mean_post < 0.5),
+                post_high_flag=(mean_post is not None and mean_post >= 0.8),
             )
         )
 
@@ -366,6 +399,8 @@ def write_report(
     hits_by_seq = load_annotations(annotations_path)
     (
         alphas_by_motif,
+        posteriors_by_motif,
+        occupancies_by_motif,
         strands_pos_by_motif,
         seqs_by_motif,
         hits_per_seq_by_motif,
@@ -373,6 +408,7 @@ def write_report(
         decoded_len_by_motif,
         all_seq_ids,
     ) = _collect_annotation_stats(hits_by_seq)
+    has_posteriors = bool(posteriors_by_motif)
     n_parsed_hits = sum(len(v) for v in alphas_by_motif.values())
     _log_report(verbose, f"parsed {n_parsed_hits} hits across {len(all_seq_ids)} seqs", t0)
 
@@ -554,6 +590,8 @@ def write_report(
         trimmed_motifs,
         contrib_scores,
         alphas_by_motif,
+        posteriors_by_motif,
+        occupancies_by_motif,
         strands_pos_by_motif,
         seqs_by_motif,
         hits_per_seq_by_motif,
@@ -595,6 +633,7 @@ def write_report(
             motif_names,
             hits_per_seq_by_motif,
             ordered_seq_ids,
+            has_posteriors=has_posteriors,
         )
         _log_report(verbose, f"wrote companion TSVs to {tsv_dir}", t0)
 
@@ -634,6 +673,7 @@ def write_report(
         overall_hits_per_seqlet=overall_hits_per_seqlet,
         has_eval=(eval_report is not None),
         eval_summary=eval_summary,
+        has_posteriors=has_posteriors,
         has_metaplots=has_metaplots,
         metaplot_mode_label=metaplot_mode_label,
         metaplot_flank=metaplot_flank,

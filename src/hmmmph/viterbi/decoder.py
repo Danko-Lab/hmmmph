@@ -28,6 +28,14 @@ from hmmmph.viterbi.dp import (
     _viterbi_dp_two_state,
     _viterbi_dp_two_state_grouped,
 )
+from hmmmph.viterbi.forward_backward import (
+    ForwardBackwardResult,
+    _fb_single_grouped,
+    _fb_two_state_grouped,
+    _precompute_group_lse,
+    _score_hits_posteriors,
+    _segment_posteriors_matrix,
+)
 from hmmmph.viterbi.fused_gb import annotate_batch_gaussian_bayes
 from hmmmph.viterbi.params import (
     VALID_BACKGROUND_MODELS,
@@ -94,7 +102,131 @@ class ViterbiDecoder:
             seq_weight_cap_len=self.seq_weight_cap_len,
         )
 
-    def decode(self, scores: np.ndarray, alphas: np.ndarray) -> list[Annotation]:
+    def forward_backward(self, scores: np.ndarray) -> ForwardBackwardResult:
+        """Run exact semi-Markov Forward–Backward inference on a precomputed score matrix."""
+        K = len(self.motifs)
+        scores_arr = np.asarray(scores, dtype=np.float64)
+        N = scores_arr.shape[1]
+        use_two_state = self.background_model == "two_state" or scores_arr.shape[0] == K + 2
+
+        if use_two_state:
+            if scores_arr.shape[0] != K + 2:
+                raise ValueError(
+                    f"Two-state background forward_backward expects scores shape ({K + 2}, N); "
+                    f"got {scores_arr.shape}"
+                )
+            (
+                log_trans_active,
+                log_qq,
+                log_qa,
+                log_aq,
+                log_aa,
+                log_init_q,
+                log_init_a,
+            ) = self._two_state_trans
+            group_lse = _precompute_group_lse(
+                scores_arr,
+                log_trans_active,
+                self.params.group_idx_by_motif,
+                self.params.unique_lengths.shape[0],
+            )
+            alpha_q = np.empty(N + 1, dtype=np.float64)
+            alpha_a = np.empty(N + 1, dtype=np.float64)
+            beta_q = np.empty(N + 1, dtype=np.float64)
+            beta_a = np.empty(N + 1, dtype=np.float64)
+            bg_quiet_post = np.empty(N, dtype=np.float64)
+            bg_active_post = np.empty(N, dtype=np.float64)
+            any_motif_post = np.empty(N, dtype=np.float64)
+            log_z = _fb_two_state_grouped(
+                scores_arr[K],
+                scores_arr[K + 1],
+                self.params.unique_lengths,
+                group_lse,
+                log_qq,
+                log_qa,
+                log_aq,
+                log_aa,
+                log_init_q,
+                log_init_a,
+                alpha_q,
+                alpha_a,
+                beta_q,
+                beta_a,
+                bg_quiet_post,
+                bg_active_post,
+                any_motif_post,
+            )
+            return ForwardBackwardResult(
+                log_z=float(log_z),
+                alpha_a=alpha_a,
+                beta_a=beta_a,
+                alpha_q=alpha_q,
+                beta_q=beta_q,
+                bg_quiet_posterior=bg_quiet_post,
+                bg_active_posterior=bg_active_post,
+                any_motif_posterior=any_motif_post,
+            )
+
+        group_lse = _precompute_group_lse(
+            scores_arr,
+            self.params.log_trans,
+            self.params.group_idx_by_motif,
+            self.params.unique_lengths.shape[0],
+        )
+        alpha_a = np.empty(N + 1, dtype=np.float64)
+        beta_a = np.empty(N + 1, dtype=np.float64)
+        bg_active_post = np.empty(N, dtype=np.float64)
+        any_motif_post = np.empty(N, dtype=np.float64)
+        log_z = _fb_single_grouped(
+            scores_arr[K],
+            self.params.unique_lengths,
+            group_lse,
+            self.params.log_stay,
+            alpha_a,
+            beta_a,
+            bg_active_post,
+            any_motif_post,
+        )
+        return ForwardBackwardResult(
+            log_z=float(log_z),
+            alpha_a=alpha_a,
+            beta_a=beta_a,
+            alpha_q=None,
+            beta_q=None,
+            bg_quiet_posterior=None,
+            bg_active_posterior=bg_active_post,
+            any_motif_posterior=any_motif_post,
+        )
+
+    def segment_posteriors(
+        self,
+        scores: np.ndarray,
+        fb: ForwardBackwardResult | None = None,
+    ) -> np.ndarray:
+        """Return exact ``(K, N)`` matrix of segment posteriors ``P(m at [s, s+L_m) | X, S)``."""
+        K = len(self.motifs)
+        scores_arr = np.asarray(scores, dtype=np.float64)
+        if K == 0:
+            return np.zeros((0, scores_arr.shape[1]), dtype=np.float64)
+        fb_res = self.forward_backward(scores_arr) if fb is None else fb
+        use_two_state = self.background_model == "two_state" or scores_arr.shape[0] == K + 2
+        log_trans_eff = self._two_state_trans[0] if use_two_state else self.params.log_trans
+        return _segment_posteriors_matrix(
+            scores_arr,
+            self.params.lengths,
+            log_trans_eff,
+            fb_res.alpha_a,
+            fb_res.beta_a,
+            fb_res.log_z,
+        )
+
+    def decode(
+        self,
+        scores: np.ndarray,
+        alphas: np.ndarray,
+        *,
+        compute_posteriors: bool = False,
+    ) -> list[Annotation]:
         """Decode one precomputed score matrix into motif annotations."""
         K = len(self.motifs)
         if K == 0:
@@ -179,6 +311,28 @@ class ViterbiDecoder:
                 self.params.log_stay,
             )
 
+        ann_post: np.ndarray | None = None
+        ann_occ: np.ndarray | None = None
+        if compute_posteriors and n > 0:
+            fb_res = self.forward_backward(scores_arr)
+            log_trans_eff = self._two_state_trans[0] if use_two_state else self.params.log_trans
+            ann_post = np.empty(n, dtype=np.float64)
+            ann_occ = np.empty(n, dtype=np.float64)
+            _score_hits_posteriors(
+                starts,
+                ends,
+                mot_idx,
+                ann_scores,
+                n,
+                log_trans_eff,
+                fb_res.alpha_a,
+                fb_res.beta_a,
+                fb_res.log_z,
+                fb_res.any_motif_posterior,
+                ann_post,
+                ann_occ,
+            )
+
         names = self._motif_names
         strands = self._motif_strands
         return [
@@ -189,6 +343,8 @@ class ViterbiDecoder:
                 alpha=float(ann_alphas[k]),
                 log_score=float(ann_scores[k]),
                 strand=strands[int(mot_idx[k])],
+                posterior_prob=float(ann_post[k]) if ann_post is not None else None,
+                motif_occupancy=float(ann_occ[k]) if ann_occ is not None else None,
             )
             for k in range(n - 1, -1, -1)
         ]
@@ -217,6 +373,7 @@ class ViterbiDecoder:
         n_workers: int = 1,
         chunk_size: int = 250,
         progress_cb: Callable[[int], None] | None = None,
+        compute_posteriors: bool = False,
     ) -> list[tuple[str, list[Annotation]]]:
         """Score and decode a contiguous :class:`AttributionBatch` using reusable buffers."""
         cap_len = (
@@ -270,6 +427,7 @@ class ViterbiDecoder:
                 n_workers=n_workers,
                 chunk_size=chunk_size,
                 progress_cb=progress_cb,
+                compute_posteriors=compute_posteriors,
             )
 
         N = batch.seq_len
@@ -322,7 +480,7 @@ class ViterbiDecoder:
                     out_alphas=alphas_buf,
                     scratch=scratch,
                 )
-                anns = self.decode(scores_buf, alphas_buf)
+                anns = self.decode(scores_buf, alphas_buf, compute_posteriors=compute_posteriors)
                 if filter_negative_alpha:
                     anns = [a for a in anns if a.alpha > 0]
                 if min_alpha > 0.0:
@@ -353,6 +511,7 @@ class ViterbiDecoder:
         sigma2_bg_proj: float | None = None,
         sigma2_bg_quiet: float | None = None,
         sigma2_bg_quiet_proj: float | None = None,
+        compute_posteriors: bool = False,
     ) -> list[Annotation]:
         """Score and decode one attribution map using the cached decoder params."""
         cap_len = (
@@ -384,7 +543,7 @@ class ViterbiDecoder:
             sigma2_bg_quiet=sigma2_bg_quiet,
             sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
         )
-        anns = self.decode(scores, alphas)
+        anns = self.decode(scores, alphas, compute_posteriors=compute_posteriors)
         if filter_negative_alpha:
             anns = [a for a in anns if a.alpha > 0]
         if min_alpha > 0.0:
@@ -397,11 +556,15 @@ def viterbi(
     alphas: np.ndarray,
     motifs: list[Motif],
     trans_motif: float | np.ndarray,
+    *,
+    compute_posteriors: bool = False,
 ) -> list[Annotation]:
     """Decode an attribution map via semi-Markov Viterbi."""
     if not motifs:
         return []
-    return ViterbiDecoder(motifs, trans_motif).decode(scores, alphas)
+    return ViterbiDecoder(motifs, trans_motif).decode(
+        scores, alphas, compute_posteriors=compute_posteriors
+    )
 
 
 def annotate(
@@ -431,6 +594,7 @@ def annotate(
     expected_active_len: float = 150.0,
     length_neutral_transitions: bool = False,
     transition_ref_len: float = 8.0,
+    compute_posteriors: bool = False,
 ) -> list[Annotation]:
     """Score and decode an attribution map in one call."""
     decoder = ViterbiDecoder(
@@ -464,4 +628,5 @@ def annotate(
         sigma2_bg_proj=sigma2_bg_proj,
         sigma2_bg_quiet=sigma2_bg_quiet,
         sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
+        compute_posteriors=compute_posteriors,
     )

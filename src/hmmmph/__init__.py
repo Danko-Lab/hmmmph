@@ -72,13 +72,20 @@ from hmmmph.types import (
     pack_bases_2bit,
     unpack_bases_2bit,
 )
-from hmmmph.viterbi import ViterbiDecoder, annotate, make_decoder_params, viterbi
+from hmmmph.viterbi import (
+    ForwardBackwardResult,
+    ViterbiDecoder,
+    annotate,
+    make_decoder_params,
+    viterbi,
+)
 
 __all__ = [
     "Annotation",
     "AttributionBatch",
     "AttributionMap",
     "EvalReport",
+    "ForwardBackwardResult",
     "GenomicHit",
     "HMMParams",
     "Motif",
