@@ -352,7 +352,8 @@ class TestParser:
         assert args.attr_mode == "projected"
         assert args.background_model == "two_state"
         assert args.prior_mode == "seqlet"
-        assert args.active_bg_quantile == 80.0
+        assert args.active_bg_quantile == 85.0
+        assert args.active_bg_floor_frac == 0.25
         assert args.seq_weight == 0.25
         assert args.seq_weight_cap_len == 10.0
         assert args.length_neutral_transitions is True
@@ -1135,7 +1136,7 @@ class TestRunAnnotate:
         import gzip
 
         rng = np.random.default_rng(7)
-        L, N_full, crop_w = 6, 60, 40  # crop_offset = 10
+        L, N_full, crop_w = 6, 120, 100  # crop_offset = 10
         pwm = np.full((4, L), 0.01)
         for j, b in enumerate([0, 2, 1, 3, 0, 2]):
             pwm[b, j] = 0.97
