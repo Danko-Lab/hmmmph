@@ -6,7 +6,7 @@
 
 ## Overview & Global QC Cards
 
-When `--attr` and `--ohe` are supplied, the top summary strip displays seven QC cards:
+When `--attr` + `--ohe` (or `--attr-bw` + `--fasta` + `--regions-bed`/`--regions-npz`) are supplied, the top summary strip displays seven QC cards:
 
 ### 1. Hit Counts & Sequence Coverage
 - **Total motif hits** & **hits / seq:** total annotations parsed from `--annotations` divided by total evaluated sequences.
@@ -47,6 +47,11 @@ Computed by `evaluate_cwm_similarity`:
 - **Overlapping hits:** fraction of called hits overlapping another hit on the same sequence (`0.0%` by construction for semi-Markov Viterbi; useful when comparing against Fi-NeMo or external hit sets).
 - **Median offset:** median absolute distance (bp) between matched hit centers and TF-MoDISco seqlet centers (`0.0 bp` indicates exact centering).
 
+### 6. Posterior Confidence (`Mean P(hit)`, `Mean P(any)`) *(when `--posteriors` was enabled)*
+When the input `--annotations` TSV includes `posterior_prob` and `motif_occupancy` columns, the motif summary table and per-motif headers automatically display:
+- **`Mean P(hit)`:** average exact segment posterior $P(\text{motif } m \text{ at } [start, end) \mid X, S)$ across all calls of motif $m$ (highlighted green at `>= 0.80`, amber at `< 0.50`).
+- **`Mean P(any)`:** average per-position any-motif posterior occupancy across $[start, end)$. A motif with moderate `Mean P(hit)` but high `Mean P(any)` (e.g. `0.55` vs `0.97`) indicates strong genuine binding with paralog or shift ambiguity; low values on both indicate borderline background calls.
+
 ---
 
 ## Global Plots & Per-Motif Cards
@@ -63,5 +68,5 @@ Computed by `evaluate_cwm_similarity`:
 
 ## Companion TSVs (`--tsv-dir`)
 
-- **`motif_report.tsv`:** one row per motif with `length`, `num_hits`, `num_seqlets`, `hits_per_seqlet`, `hits_per_seq`, `num_seqs_with_hit`, `strand_pos_frac`, `mean_alpha`, `median_alpha`, `alpha_p25`, `alpha_p75`, `frac_low_alpha`, `seqlet_recall`, `strand_recall`, `any_motif_recall`, `median_center_offset_bp`, `cwm_similarity_proj`, `cwm_similarity_hyp`, and `metaplot_hits_used`.
+- **`motif_report.tsv`:** one row per motif with `length`, `num_hits`, `num_seqlets`, `hits_per_seqlet`, `hits_per_seq`, `num_seqs_with_hit`, `strand_pos_frac`, `mean_alpha`, `median_alpha`, `alpha_p25`, `alpha_p75`, `frac_low_alpha`, `seqlet_recall`, `strand_recall`, `any_motif_recall`, `median_center_offset_bp`, `cwm_similarity_proj`, `cwm_similarity_hyp`, and `metaplot_hits_used` (plus `mean_posterior`, `median_posterior`, and `mean_occupancy` when posterior columns are present).
 - **`motif_occurrences.tsv`:** sequence × motif matrix of per-sequence hit counts for downstream co-occurrence and regulatory-grammar analyses.

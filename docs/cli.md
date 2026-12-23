@@ -45,7 +45,17 @@
      --workers 8 --chunk-size 250 --verbose
    ```
 
-3. **Excluding low-SNR repeat elements:** raise `--min-snr` (e.g., `--min-snr 0.25`) to filter out weak, flanking repeat patterns (such as Alu copies) while retaining active core TFs and transcribed elements.
+3. **Posterior confidence scoring & filtering (`--posteriors`, `--min-posterior`, `--min-occupancy`):** compute exact semi-Markov Forward–Backward posteriors (`posterior_prob` and `motif_occupancy`) for every hit, optionally filtering calls while preserving paralog/shift-ambiguous strong sites (`--min-occupancy`) or maximizing single-motif identity purity (`--min-posterior`):
+   ```bash
+   hmmmph annotate \
+     --motifs motifs.h5 \
+     --attr-bw contrib.bigWig --fasta hg38.fa --regions-bed regions.bed.gz \
+     --posteriors --min-occupancy 0.8 \
+     --output hits_post.tsv \
+     --workers 8 --verbose
+   ```
+
+4. **Excluding low-SNR repeat elements:** raise `--min-snr` (e.g., `--min-snr 0.25`) to filter out weak, flanking repeat patterns (such as Alu copies) while retaining active core TFs and transcribed elements.
 
 ### Required Arguments
 
@@ -69,7 +79,7 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--max-sequences N` | `None` | Cap leading sequences loaded from `--attr`/`--ohe`. |
 | `--crop-width W` | `None` | Central crop width (e.g., `1000` for 2,114 bp BPNet windows matching TF-MoDISco seqlets). |
 | `--workers N` | `1` | Shared-memory worker threads (GIL-free Numba + single-threaded OpenBLAS per worker). |
-| `--chunk-size N` | `None` | Sequences per worker task when `--workers > 1` (e.g., `250`). |
+| `--chunk-size N` | `None` (auto) | Sequences per worker task (auto-sized `32–256` when `--workers > 1` for minibatch SGEMM and load balancing). |
 | `--verbose` | `False` | Print progress bar, stage timings, and peak RSS. |
 
 ### Emission, Background & Transition Model
@@ -120,7 +130,7 @@ Pass `--regions-npz` or `--regions-bed` alongside `--output-genomic` and/or `--o
 | `--regions-bed REGIONS_BED` | `None` | BED or `narrowPeak(.gz)` providing `(chr, start)` anchors (and col 4 `peak_name`). |
 | `--region-width W` | `None` | Optional width (e.g., `2114`) to center summit-based `--regions-bed` intervals around peak summits. |
 | `--crop-offset BP` | auto-inferred | Offset from region start to annotation window start (inferred from `--attr` + `--crop-width` when omitted). |
-| `--output-genomic PATH` | `None` | Write genomic TSV (plain or `.tsv.gz`): `chr, start, end, motif_name, strand, alpha, log_score, sequence_id, rel_start, rel_end, peak_name`. |
+| `--output-genomic PATH` | `None` | Write genomic TSV (plain or `.tsv.gz`): `chr, start, end, motif_name, strand, alpha, log_score, sequence_id, rel_start, rel_end, peak_name` (plus `posterior_prob, motif_occupancy` when posteriors are enabled). |
 | `--output-bed PATH` | `None` | Write UCSC BED6 (plain or `.bed.gz`): `chr, start, end, motif_name, score (0..1000), strand`. |
 | `--deduplicate MODE` | `exact` | Deduplication across overlapping peaks: `exact` (unique `(chr, start, end, motif, strand)`, Fi-NeMo `hits_unique` semantics), `same_motif`, `any_overlap` (0% genome-wide overlap), or `none`. |
 
@@ -132,12 +142,20 @@ Tab-separated file (plain or `.gz`) with one row per called motif instance (sequ
 sequence_id	motif_name	strand	start	end	alpha	log_score
 ```
 
+When `--posteriors`, `--min-posterior > 0`, or `--min-occupancy > 0` is enabled, two additional columns are appended:
+
+```text
+sequence_id	motif_name	strand	start	end	alpha	log_score	posterior_prob	motif_occupancy
+```
+
 - `sequence_id`: 0-based index of the sequence in `--attr`/`--ohe` (matching original indices if `--indices` was passed).
 - `motif_name`: canonical TF-MoDISco pattern name (e.g., `pos_pattern_0`, `neg_pattern_1`).
 - `strand`: `+` (forward) or `-` (reverse complement).
 - `start`, `end`: 0-based half-open `[start, end)` coordinates within the decoded (possibly cropped) window.
 - `alpha`: estimated motif amplitude ($\alpha > 0$).
 - `log_score`: motif emission log-likelihood at `[start, end)`.
+- `posterior_prob` *(optional)*: exact semi-Markov segment posterior $P(\text{motif } m \text{ at } [start, end) \mid X, S) \in [0, 1]$.
+- `motif_occupancy` *(optional)*: mean per-position any-motif posterior occupancy across $[start, end)$ in $[\text{posterior\_prob}, 1]$.
 
 ---
 

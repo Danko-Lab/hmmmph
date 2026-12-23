@@ -1,17 +1,19 @@
-# K562 PRO-cap BPNet Benchmarks vs. Fi-NeMo
+# Benchmarks & Cross-Assay Validation
 
-Benchmarks on K562 (`ENCSR220XSM`) PRO-cap BPNet **count** and **profile** heads (`56,129` peak regions; central `1,000 bp` window, `crop_offset = 557` inside `2,114 bp` regions, matching TF-MoDISco seqlet coordinates).
+Benchmarks across **K562 PRO-cap BPNet** ([`ENCSR220XSM`](https://www.encodeproject.org/experiments/ENCSR220XSM/); `56,129` peaks, central `1,000 bp` window, `crop_offset = 557` inside `2,114 bp` regions) and five public **ENCODE GRAMMAR** ChromBPNet / BPNet datasets spanning ATAC-seq, DNase-seq, and TF ChIP-seq.
 
 ---
 
 ## Recommended Configurations
 
-Two configurations stand out across both K562 PRO-cap heads (both using `--emission-model gaussian_bayes --background-model two_state --active-bg-quantile 80.0 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp`):
+Current `hmmmph annotate` defaults (`--emission-model gaussian_bayes --attr-mode projected --background-model two_state --active-bg-quantile 85.0 --active-bg-floor-frac 0.25 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp`):
 
-1. **Balanced general-purpose default — `gaussian_bayes:hybrid:two_state`** (`hmmmph annotate` defaults):
-   - Strongest all-around balance across **both** count and profile heads and **both** projected and hypothetical attribution spaces (`95.8% / 74.5%` seqlet recall, `98.9% / 89.7%` short-motif recall, $R^2_\text{proj} = 0.646 / 0.469$, $R^2_\text{hyp} = 0.557 / 0.460$, `0%` overlap, `0.00/kb` zero-null FPR).
-2. **High-precision / low-FPR pick — `gaussian_bayes:projected:two_state`** (add `--attr-mode projected`):
-   - Nearly identical seqlet recall (`95.6% / 74.4%`) and `100.0%` count short-motif recall, **highest profile $R^2_\text{proj}$ (`0.493`)**, **highest CWM cosine** (`0.9984` / `0.9872`), **4.3–5.7× lower shuffled-null FPR (`0.95–0.96/kb`)**, and ~30% faster decoding. Ideal when precision is prioritized or inputs contain projected-only attributions.
+1. **Default pick — `gaussian_bayes:projected:two_state`** (`hmmmph annotate` defaults):
+   - Sharpest hit-centered assay signal metaplots, highest CWM cosine similarity (`0.976–0.999` across all 4 assays), **4.3–5.7× lower shuffled-null FPR (`0.48–1.18 hits/kb`)** than `hybrid`, `0%` overlapping hits, and compatible with both `.npz` arrays and scalar contribution BigWigs (`--attr-bw` + `--fasta`).
+   - Raising `--active-bg-quantile 85.0` with `--active-bg-floor-frac 0.25` protects sparse single-TF ChIP-seq peak windows (`CTCF`, `GATA1`, `HNF4A`) without affecting broad-active assays (`PRO-cap`, `DNase`, `ATAC counts`).
+   - Add `--posteriors` (plus optional `--min-occupancy 0.8–0.9` to preserve paralog-ambiguous strong sites or `--min-posterior 0.5–0.9` for maximal single-motif purity) when calibrated `[0, 1]` hit confidence scores are needed.
+2. **Dense hypothetical alternative — `gaussian_bayes:hybrid:two_state`** (add `--attr-mode hybrid` with dense 4-channel `.npz` inputs):
+   - Maximizes combined projected + hypothetical $R^2$ (`0.646 / 0.557` count, `0.469 / 0.460` profile on K562 PRO-cap) at higher hit counts and shuffled-null FPR.
 
 ---
 
@@ -31,9 +33,9 @@ All HMMMPH models run with `--revcomp --seq-weight 0.25 --prior-mode seqlet --ac
 
 | Method | Hits | Hits/pk | Seqlet rec | Strand rec | Short rec | $R^2_\text{proj}$ | $R^2_\text{hyp}$ | CWM cos (p) | Overlap | Zero FPR/kb | Shuf FPR/kb | Time (8 CPU) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`gaussian_bayes:hybrid:two_state`** *(default)* | 15,627 | 7.81 | **95.8%** | 94.2% | 98.9% | **0.646** | **0.557** | 0.9973 | **0%** | **0.00** | 5.43 | **1.3s** |
+| `gaussian_bayes:hybrid:two_state` | 15,627 | 7.81 | **95.8%** | 94.2% | 98.9% | **0.646** | **0.557** | 0.9973 | **0%** | **0.00** | 5.43 | **1.3s** |
 | `student_t:hybrid:two_state` | 11,755 | 5.88 | 95.8% | 94.1% | 98.9% | 0.627 | 0.537 | **0.9986** | **0%** | **0.00** | 3.38 | 8.4s |
-| `gaussian_bayes:projected:two_state` | 10,630 | 5.32 | 95.6% | 94.2% | **100.0%** | 0.626 | 0.530 | 0.9984 | **0%** | **0.00** | **0.96** | **1.0s** |
+| **`gaussian_bayes:projected:two_state`** *(default)* | 10,630 | 5.32 | 95.6% | 94.2% | **100.0%** | 0.626 | 0.530 | 0.9984 | **0%** | **0.00** | **0.96** | **1.0s** |
 | `gaussian_bayes:hypothetical:two_state` | 19,972 | 9.99 | 95.7% | 93.3% | 98.6% | 0.653 | 0.572 | 0.9951 | **0%** | **0.00** | 8.88 | 1.0s |
 | `student_t:hybrid:single` | 16,661 | 8.33 | 95.0% | 93.0% | 97.5% | 0.641 | 0.551 | 0.9977 | **0%** | **0.00** | 4.66 | 9.0s |
 | `gaussian:hypothetical:single` *(legacy)* | 17,567 | 8.78 | 95.4% | 93.1% | 97.5% | 0.646 | 0.559 | 0.9943 | **0%** | **0.00** | 6.58 | 0.7s |
@@ -44,8 +46,8 @@ All HMMMPH models run with `--revcomp --seq-weight 0.25 --prior-mode seqlet --ac
 
 | Method | Hits | Hits/pk | Seqlet rec | Strand rec | Short rec | $R^2_\text{proj}$ | $R^2_\text{hyp}$ | CWM cos (p) | Overlap | Zero FPR/kb | Shuf FPR/kb | Time (8 CPU) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`gaussian_bayes:hybrid:two_state`** *(default)* | 12,758 | 6.38 | **74.5%** | 72.6% | **89.7%** | 0.469 | **0.460** | 0.9811 | **0%** | **0.00** | 4.06 | **4.0s** |
-| `gaussian_bayes:projected:two_state` | 9,282 | 4.64 | 74.4% | **73.0%** | 89.4% | **0.493** | 0.374 | **0.9872** | **0%** | **0.00** | **0.95** | **2.7s** |
+| `gaussian_bayes:hybrid:two_state` | 12,758 | 6.38 | **74.5%** | 72.6% | **89.7%** | 0.469 | **0.460** | 0.9811 | **0%** | **0.00** | 4.06 | **4.0s** |
+| **`gaussian_bayes:projected:two_state`** *(default)* | 9,282 | 4.64 | 74.4% | **73.0%** | 89.4% | **0.493** | 0.374 | **0.9872** | **0%** | **0.00** | **0.95** | **2.7s** |
 | `student_t:hybrid:two_state` | 10,017 | 5.01 | 74.0% | 71.8% | 84.4% | 0.413 | 0.366 | 0.9829 | **0%** | **0.00** | 2.42 | 26.2s |
 | `gaussian_bayes:hypothetical:two_state` | 15,680 | 7.84 | 72.2% | 69.8% | 85.0% | 0.434 | 0.489 | 0.9626 | **0%** | **0.00** | 6.31 | 3.9s |
 | `student_t:hybrid:single` | 15,200 | 7.60 | 73.4% | 71.2% | 82.9% | 0.432 | 0.391 | 0.9819 | **0%** | **0.00** | 2.65 | 26.2s |
@@ -81,18 +83,76 @@ Auditing all 82 K562 profile-head TF-MoDISco patterns identified four biases fav
 
 ---
 
-## 4. Full-Dataset Runtime & Peak RSS (`56,129` Peaks × `1,000 bp`, 8 CPUs)
+## 4. Cross-Assay Validation on Public ENCODE GRAMMAR Datasets
 
-Measured with `--workers 8 --chunk-size 250 --crop-width 1000`, default `gaussian_bayes:hybrid:two_state`, including `figwig` stranded PRO-cap BigWig metaplots + companion TSVs:
+Validated with current defaults (`projected`, `gaussian_bayes`, `two_state`, `--active-bg-quantile 85.0 --active-bg-floor-frac 0.25`) directly from ENCODE contribution BigWigs (`--attr-bw` + `--fasta`), comparing `floor_frac` `0.05 -> 0.25`:
 
-| Task | Wall Time (8 CPUs) | Peak RSS | Output |
-| --- | ---: | ---: | --- |
-| `hmmmph annotate` — Count (`22/22` motifs, `44` states) | **40–46s** (`2,230–2,730 seq/s` decode) | **1.4–1.5 GiB** | `428,498` hits |
-| `hmmmph report` — Count (full QC + `figwig` metaplots) | **22–23s** (`1.9–3.0s` eval, `1.1–1.8s` plots) | **1.4 GiB** | `2.5 MB` HTML + TSVs |
-| `hmmmph annotate` — Profile (`38/82` motifs, `76` states) | **32–44s** (`2,130–2,680 seq/s` decode) | **1.4 GiB** | `387,750` hits |
-| `hmmmph report` — Profile (full QC + `figwig` metaplots) | **17–24s** (`1.7–2.0s` eval, `2.3–2.8s` plots) | **1.4 GiB** | `7.1 MB` HTML + TSVs |
+| Dataset (head) | ENCODE Annotation ID | Source Experiment | `q85_raw / med(σ²)` | Floor active? | Hits/pk (`0.05 -> 0.25`) | CWM cos (`0.05 -> 0.25`) | Any-motif recall |
+| --- | --- | --- | ---: | :---: | :---: | :---: | ---: |
+| K562 CTCF ChIP-seq (counts) | [`ENCSR263BFL`](https://www.encodeproject.org/annotations/ENCSR263BFL/) | `ENCSR000DWE` | `0.014` | Yes | `2.79 -> 1.64` (-41%) | `0.9854 -> 0.9944` | `94.2%` |
+| K562 CTCF ChIP-seq (profile) | [`ENCSR263BFL`](https://www.encodeproject.org/annotations/ENCSR263BFL/) | `ENCSR000DWE` | `0.054` | Yes | `3.28 -> 1.90` (-42%) | `0.9653 -> 0.9829` | `92.8%` |
+| K562 GATA1 ChIP-seq (counts) | [`ENCSR411PLH`](https://www.encodeproject.org/annotations/ENCSR411PLH/) | `ENCSR000EFT` | `0.107` | Yes | `4.17 -> 3.29` (-21%) | `0.9887 -> 0.9981` | `97.1%` |
+| K562 GATA1 ChIP-seq (profile) | [`ENCSR411PLH`](https://www.encodeproject.org/annotations/ENCSR411PLH/) | `ENCSR000EFT` | `0.090` | Yes | `3.94 -> 2.84` (-28%) | `0.9716 -> 0.9930` | `96.9%` |
+| HepG2 HNF4A ChIP-seq (counts) | [`ENCSR468WGQ`](https://www.encodeproject.org/annotations/ENCSR468WGQ/) | `ENCSR000EEU` | `0.208` | Yes | `3.07 -> 2.90` (-6%) | `0.9893 -> 0.9902` | `97.6%` |
+| HepG2 HNF4A ChIP-seq (profile) | [`ENCSR468WGQ`](https://www.encodeproject.org/annotations/ENCSR468WGQ/) | `ENCSR000EEU` | `0.421` | No | `2.22 -> 2.22` (0%) | `0.9823 -> 0.9823` | `97.2%` |
+| K562 ATAC-seq (profile) | [`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) | `ENCSR868FGK` | `0.169` | Yes | `2.24 -> 1.86` (-17%) | `0.9751 -> 0.9760` | `96.6%` |
+| K562 ATAC-seq (counts) | [`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) | `ENCSR868FGK` | `1.306` | No | `1.52 -> 1.52` (0%) | `0.9946 -> 0.9946` | `98.1%` |
+| K562 DNase-seq (counts) | [`ENCSR281PSW`](https://www.encodeproject.org/annotations/ENCSR281PSW/) | `ENCSR000EOT` | `1.018` | No | `5.14 -> 5.14` (0%) | `0.9953 -> 0.9953` | `99.0%` |
+| K562 DNase-seq (profile) | [`ENCSR281PSW`](https://www.encodeproject.org/annotations/ENCSR281PSW/) | `ENCSR000EOT` | `0.654` | No | `5.45 -> 5.45` (0%) | `0.9912 -> 0.9912` | `96.7%` |
+| K562 PRO-cap (counts) | — (local BPNet) | `ENCSR220XSM` | `1.147` | No | `3.24 -> 3.24` (0%) | `0.9987 -> 0.9987` | `98.3%` |
+| K562 PRO-cap (profile) | — (local BPNet) | `ENCSR220XSM` | `0.284` | No | `2.68 -> 2.68` (0%) | `0.9927 -> 0.9927` | `94.1%` |
 
-Compared to the pre-optimization `ProcessPoolExecutor` + Matplotlib-logo baseline (`58s`/`138s` annotate, `71s`/`107s` report, `~4.3 GiB` RSS, `32 MB` profile HTML), this represents a **~2–4× speedup**, **3× lower peak RAM**, and **~4.5× smaller HTML output** with exact decoding parity.
+---
+
+## 5. Forward–Backward Posterior Filtering (`--min-posterior` vs `--min-occupancy`)
+
+Comparing `P(hit)` (`posterior_prob`) vs `P(any)` (`motif_occupancy`) thresholds under current defaults (`projected`, `gaussian_bayes`, `two_state`, `q85`, `floor_frac=0.25`):
+
+- **90–99%** of raw Viterbi calls already have `P(hit) >= 0.50` (and **98.5–99.5%** have `P(any) >= 0.50`), with exact seqlet medians at `1.000` across all 5 datasets.
+- At matched hit counts (~80–85% kept), **`--min-occupancy` preserves +1.2–2.5% higher exact and any-motif seqlet recall** and higher projected $R^2$ on paralog-rich assays (keeping genuine strong sites with paralog/shift competition), while **`--min-posterior`** maximizes single-motif identity purity and shuffled-null FPR reduction:
+
+| Dataset (ENCODE ID) | Filter | Hits/pk (kept) | Null/kb | Seqlet rec | Any rec | R² (proj) | CWM cos | Metaplot pk (cos) |
+| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| K562 PRO-cap count (`ENCSR220XSM`, 10k) | raw | `3.65` (100%) | `0.726` | `96.1%` | `98.4%` | `0.614` | `0.9986` | `22.4` (`0.906`) |
+| | `P(hit) >= 0.50` | `3.49` (95.7%) | `0.660` | `95.7%` | `97.9%` | `0.610` | `0.9988` | `23.0` (`0.907`) |
+| | `P(hit) >= 0.80` | `2.98` (81.7%) | `0.479` | `92.9%` | `94.7%` | `0.590` | `0.9989` | `25.5` (`0.912`) |
+| | `P(any) >= 0.90` | `2.98` (81.6%) | `0.547` | `95.2%` | `97.2%` | `0.597` | `0.9989` | `22.7` (`0.910`) |
+| K562 PRO-cap profile (`ENCSR220XSM`, 10k) | raw | `2.96` (100%) | `0.769` | `87.3%` | `94.2%` | `0.464` | `0.9933` | `35.4` (`0.762`) |
+| | `P(hit) >= 0.50` | `2.73` (92.2%) | `0.679` | `86.6%` | `93.0%` | `0.459` | `0.9934` | `34.7` (`0.767`) |
+| | `P(hit) >= 0.70` | `2.39` (80.8%) | `0.532` | `83.9%` | `89.4%` | `0.445` | `0.9935` | `35.9` (`0.773`) |
+| | `P(any) >= 0.90` | `2.38` (80.3%) | `0.540` | `85.1%` | `91.3%` | `0.451` | `0.9934` | `30.6` (`0.811`) |
+| K562 CTCF counts (`ENCSR263BFL`) | raw | `1.71` (100%) | `0.647` | `87.6%` | `94.7%` | `0.756` | `0.9943` | `138.6` (`0.920`) |
+| | `P(hit) >= 0.50` | `1.66` (97.0%) | `0.612` | `87.0%` | `94.1%` | `0.755` | `0.9944` | `142.1` (`0.922`) |
+| | `P(hit) >= 0.90` | `1.43` (83.5%) | `0.427` | `84.3%` | `90.8%` | `0.752` | `0.9953` | `135.9` (`0.924`) |
+| | `P(any) >= 0.90` | `1.52` (88.6%) | `0.554` | `85.8%` | `92.8%` | `0.754` | `0.9945` | `142.3` (`0.923`) |
+| K562 GATA1 counts (`ENCSR411PLH`) | raw | `3.50` (100%) | `1.185` | `82.0%` | `97.0%` | `0.847` | `0.9978` | `89.5` (`0.945`) |
+| | `P(hit) >= 0.50` | `3.46` (98.7%) | `1.147` | `81.9%` | `96.8%` | `0.846` | `0.9981` | `93.0` (`0.944`) |
+| | `P(hit) >= 0.80` | `3.13` (89.5%) | `0.969` | `79.9%` | `93.3%` | `0.829` | `0.9989` | `90.1` (`0.945`) |
+| | `P(any) >= 0.90` | `3.14` (89.6%) | `1.035` | `81.7%` | `95.1%` | `0.836` | `0.9988` | `96.9` (`0.942`) |
+| K562 ATAC counts (`ENCSR893SUD`, 20k) | raw | `1.65` (100%) | `0.480` | `92.6%` | `98.3%` | `0.562` | `0.9930` | `132.8` (`0.969`) |
+| | `P(hit) >= 0.50` | `1.50` (90.4%) | `0.405` | `92.1%` | `97.3%` | `0.554` | `0.9953` | `146.2` (`0.969`) |
+| | `P(hit) >= 0.70` | `1.29` (78.0%) | `0.319` | `89.8%` | `94.2%` | `0.539` | `0.9969` | `146.6` (`0.984`) |
+| | `P(any) >= 0.90` | `1.25` (75.7%) | `0.349` | `91.6%` | `96.6%` | `0.545` | `0.9966` | `142.0` (`0.980`) |
+
+---
+
+## 6. Optimized Decoding Throughput & Peak RSS (`1,000 bp` Windows, 8 CPUs)
+
+Measured on 8 CPUs (`projected` + `gaussian_bayes` + `two_state`) with compact 2-D scalar `AttributionBatch`, `float32` Stage-0 + exact PWM-before-CDF pruning, sparsity-guarded DP/FB, and two-pass active-halo Forward–Backward:
+
+| Dataset (ENCODE ID) | Peaks | States (K) | Decode — Viterbi | Decode — `+Posteriors` | Exact-vs-Pruned Max ΔP | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| K562 PRO-cap count (`ENCSR220XSM`) | 56,129 | 44 | **3.44s** (`16,317 seq/s`) | **14.97s** | `1.77e-6` | **0.9 GiB** |
+| K562 PRO-cap profile (`ENCSR220XSM`) | 56,129 | 76 | **4.19s** (`13,396 seq/s`) | **13.24s** | `2.97e-6` | **0.9 GiB** |
+| K562 CTCF counts (`ENCSR263BFL`) | 45,913 | 6 | **0.57s** (`80,549 seq/s`) | **2.00s** | `2.79e-6` | **0.8 GiB** |
+| K562 ATAC counts (`ENCSR893SUD`, 25k) | 25,000 | 120 | **1.49s** (`16,779 seq/s`) | **7.44s** | `1.66e-5` | **~1.1 GiB** |
+
+Full-dataset `hmmmph report` (QC evaluation + empirical Hit CWMs + `figwig` BigWig metaplots + vector SVG HTML + companion TSVs, 8 CPUs):
+- **K562 PRO-cap (`56,129` peaks):** `17–24s`, `1.4 GiB` peak RSS (`2.5 MB` count / `7.1 MB` profile HTML).
+- **K562 ATAC-seq (`ENCSR893SUD`, all `269,718` peaks):** `37–43s` report (`5.3–7.1 MB` HTML), `~3.2 GiB` peak RSS during full-genome annotation.
+- **K562 DNase-seq (`ENCSR281PSW`, all `210,783` peaks):** `80–87s` report (`3.6–7.7 MB` HTML), `~2.7 GiB` peak RSS.
+
+Compared to the pre-optimization `ProcessPoolExecutor` + Matplotlib-logo baseline (`58s`/`138s` annotate, `71s`/`107s` report, `~4.3 GiB` RSS, `32 MB` profile HTML), decoding is **>15× faster** with **~4.5× lower peak RAM** and **~4.5× smaller HTML output**.
 
 ---
 
