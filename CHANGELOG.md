@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to **hmmmph** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Redesigned semi-Markov HMM emission & calibration engine** ([#2](https://github.com/Danko-Lab/hmmmph/pull/2)):
+  - Forward and reverse-complement motif states (`--revcomp` / `--no-revcomp`, enabled by default).
+  - Shared-variance Bayesian Gaussian emission (`--emission-model gaussian_bayes`, default) with exact analytical marginalization of positive motif amplitude $\alpha > 0$ under an empirical truncated-normal prior fitted from TF-MoDISco seqlet windows (`fit_alpha_priors`), plus heavy-tailed `--emission-model student_t` and legacy plug-in MLE `--emission-model gaussian`.
+  - Three attribution modes: `--attr-mode hybrid` (default: projected `contrib_scores` + 4-channel `hypothetical_contribs`), `projected`, and `hypothetical`.
+  - Sticky two-state background model (`--background-model two_state`, default: `bg_quiet` + `bg_active` calibrated via `fit_student_t_scale` and `fit_active_bg_scale` at `--active-bg-quantile 80.0`) alongside `single`.
+  - Dirichlet-smoothed PWMs (`smooth_pwm`, `--pwm-pseudocount 1.0`), empirical background nucleotide frequencies (`estimate_bg_freqs`), `--seq-weight 0.25`, in-DP positive/minimum-amplitude constraints (`--min-alpha`), and smoothed TF-MoDISco seqlet-count transition priors (`--prior-mode seqlet`).
+  - CWM-core motif trimming (`trim_motifs_by_contrib_scores`, `--decode-cwm-trim-threshold 0.3`) applied prior to quality filtering.
+- **Fi-NeMo-style HTML QC report & signal metaplots** (`hmmmph report`, [#2](https://github.com/Danko-Lab/hmmmph/pull/2)):
+  - Self-contained HTML report with vector SVG CWM logos (TF-MoDISco vs. empirical called-hit CWMs, forward & RC), seqlet/strand/any-motif recall, projected & hypothetical reconstruction $R^2$, Hit–Seqlet CWM cosine similarity, hit-density and $\alpha$ histograms, motif co-occurrence heatmap, and optional companion TSVs (`motif_report.tsv`, `motif_occurrences.tsv`).
+  - Multi-threaded hit-centered signal metaplots oriented 5'→3' via `figwig` BigWig I/O (stranded `--signal-plus`/`--signal-minus` and unstranded `--signal`) or `.npz` signal tracks (`--signal-npz`).
+- **Diffuse long-pattern mitigation & quality filters** ([#3](https://github.com/Danko-Lab/hmmmph/pull/3)):
+  - Length-neutral transition scoring (`--length-neutral-transitions`, enabled by default) compensating geometric background stay cost across motif lengths.
+  - Sequence LLR length cap (`--seq-weight-cap-len 10.0`) preventing 40–50 bp repeats/composites from dominating crisp TF motifs on sequence length alone.
+  - Robust IQR/MAD amplitude prior estimation in `fit_alpha_priors`.
+  - Default motif quality filters: `--min-mean-ic 0.4` and per-seqlet coherence `--min-seqlet-cosine 0.4` (`fit_seqlet_coherence`), alongside `--min-snr 0.05` (with guidance on raising `--min-snr 0.25` to exclude weak repeat copies).
+- **Evaluation & benchmarking suite** ([#2](https://github.com/Danko-Lab/hmmmph/pull/2)):
+  - `evaluate_annotations` (seqlet recall, reconstruction $R^2$, Hit–Seqlet CWM similarity, fragmentation/overlap, zero/shuffled null FPR generators) and `scripts/benchmark_vs_finemo.py`.
+- **High-throughput CPU & memory optimizations** ([#1](https://github.com/Danko-Lab/hmmmph/pull/1), [#2](https://github.com/Danko-Lab/hmmmph/pull/2)):
+  - Streaming chunked `.npz` loader with 2-bit DNA byte-packing (`AttributionBatch`, 4 bases/byte, ~3× peak RSS reduction) and `--crop-width` / `--max-sequences` slicing.
+  - Length-bucketed OpenBLAS `float32` `SGEMM` + `nogil` Numba fused Viterbi DP + exact branch-and-bound lazy PWM scoring with shared-memory multi-threading (`--workers`, `--chunk-size`).
+  - Single-pass compiled Numba QC evaluation and pure-Python vector SVG rendering (~2–4× faster full-dataset annotation and reporting).
+- **Packaging, CI, and documentation**:
+  - Release-ready `pyproject.toml` with PEP 735 `[dependency-groups]` (`dev`), PEP 639 MIT license metadata, required `numba` and `figwig` dependencies, and Python 3.11–3.14 support.
+  - GitHub Actions CI (`ruff check`, `ruff format --check`, `ty check src/`, `pytest` across Python 3.11–3.14, wheel/sdist build verification) and OIDC Trusted Publishing workflow for TestPyPI/PyPI.
+  - Added `CHANGELOG.md`, `ROADMAP.md`, and `CONTRIBUTING.md`.
+
+### Changed
+- **Modularized core codebase into subpackages** ([#4](https://github.com/Danko-Lab/hmmmph/pull/4)):
+  - Split `io.py`, `emission.py`, `viterbi.py`, `eval.py`, `report.py`, and `cli.py` into focused subpackages (`hmmmph.io`, `hmmmph.emission`, `hmmmph.viterbi`, `hmmmph.eval`, `hmmmph.report`, `hmmmph.cli`) and extracted the HTML report template to `src/hmmmph/report/template.html`.
+  - Unified length-grouped Viterbi DP/traceback across `ViterbiDecoder.decode` and the fused `gaussian_bayes` minibatch path, unified compiled `eval` reconstruction across `AttributionBatch` and `list[AttributionMap]`, and deduplicated shared `.npz`/HDF5/emission/calibration helpers (~1,330 net lines removed).
+
+### Removed
+- Removed unreachable pure-NumPy fallback paths and `try: import numba` shims now that `numba>=0.59` is a required dependency ([#2](https://github.com/Danko-Lab/hmmmph/pull/2), [#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
+- Removed unused pre-release helpers `template_from_pwm` and `reverse_complement_motif` (use `Motif.reverse_complement()`) ([#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
+
+[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/5cd6e13...HEAD
