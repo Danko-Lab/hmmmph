@@ -10,11 +10,9 @@ from hmmmph.cli import _build_parser, _run_annotate
 from hmmmph.emission import (
     _background_track_gaussian_bayes,
     _background_track_student_t,
-    _log_norm_cdf_scalar,
-    _score_matrix_gaussian_bayes_numba,
-    _score_matrix_gaussian_bayes_scalar,
-    _score_matrix_student_t_numba,
-    _score_matrix_student_t_scalar,
+    _log_norm_cdf,
+    _score_matrix_gaussian_bayes,
+    _score_matrix_student_t,
     make_emission_params,
     score_matrix,
 )
@@ -31,7 +29,6 @@ from hmmmph.viterbi import (
     ViterbiDecoder,
     _two_state_log_transitions,
     _viterbi_dp_two_state,
-    _viterbi_dp_two_state_scalar,
     annotate,
     make_decoder_params,
 )
@@ -124,8 +121,8 @@ class TestPhase2KernelExactness:
             False,
             0.0,
         )
-        _score_matrix_gaussian_bayes_scalar(*args_common, s_sc, a_sc)
-        _score_matrix_gaussian_bayes_numba(*args_common, s_nb, a_nb)
+        _score_matrix_gaussian_bayes.py_func(*args_common, s_sc, a_sc)
+        _score_matrix_gaussian_bayes(*args_common, s_nb, a_nb)
 
         np.testing.assert_allclose(s_nb, s_sc, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(a_nb, a_sc, rtol=1e-12, atol=1e-12)
@@ -180,8 +177,8 @@ class TestPhase2KernelExactness:
             False,
             0.0,
         )
-        _score_matrix_student_t_scalar(*args_common, s_sc, a_sc)
-        _score_matrix_student_t_numba(*args_common, s_nb, a_nb)
+        _score_matrix_student_t.py_func(*args_common, s_sc, a_sc)
+        _score_matrix_student_t(*args_common, s_nb, a_nb)
 
         np.testing.assert_allclose(s_nb, s_sc, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(a_nb, a_sc, rtol=1e-12, atol=1e-12)
@@ -199,7 +196,7 @@ class TestPhase2KernelExactness:
         params = make_decoder_params(motifs, trans_motif=0.05 / K)
         t_args = _two_state_log_transitions(params.log_trans, params.log_stay, 200.0, 150.0)
 
-        res_sc = _viterbi_dp_two_state_scalar(scores, alphas, params.lengths, *t_args)
+        res_sc = _viterbi_dp_two_state.py_func(scores, alphas, params.lengths, *t_args)
         res_nb = _viterbi_dp_two_state(scores, alphas, params.lengths, *t_args)
 
         assert res_sc[5] == res_nb[5]
@@ -208,10 +205,10 @@ class TestPhase2KernelExactness:
             np.testing.assert_array_equal(res_sc[k][:n], res_nb[k][:n])
 
     def test_log_norm_cdf_tail_stability(self):
-        assert np.isclose(_log_norm_cdf_scalar(0.0), np.log(0.5), atol=1e-10)
-        assert np.isclose(_log_norm_cdf_scalar(10.0), 0.0, atol=1e-10)
+        assert np.isclose(_log_norm_cdf(0.0), np.log(0.5), atol=1e-10)
+        assert np.isclose(_log_norm_cdf(10.0), 0.0, atol=1e-10)
         # Deep negative tail must stay finite and match asymptotic -z^2/2
-        val = _log_norm_cdf_scalar(-20.0)
+        val = _log_norm_cdf(-20.0)
         assert np.isfinite(val)
         assert -205.0 < val < -200.0
 

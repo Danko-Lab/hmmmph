@@ -6,14 +6,10 @@ from hmmmph.types import AttributionMap, Motif, expand_revcomp_motifs
 from hmmmph.viterbi import (
     ViterbiDecoder,
     _length_grouping_is_worthwhile,
+    _precompute_group_best,
     _precompute_group_best_motif,
-    _precompute_group_best_motif_numba,
-    _precompute_group_best_motif_scalar,
     _viterbi_dp,
     _viterbi_dp_grouped,
-    _viterbi_dp_grouped_scalar,
-    _viterbi_dp_np,
-    _viterbi_dp_scalar,
     annotate,
     make_decoder_params,
     viterbi,
@@ -300,7 +296,7 @@ class TestAnnotate:
 
 
 class TestKernelEquivalence:
-    """All three DP kernels must produce bit-identical outputs."""
+    """Compiled, pure-Python, and length-grouped DP kernels must produce bit-identical outputs."""
 
     def _make_kernel_inputs(self, N=60, K=4, L=5, seed=0):
         motifs = [make_motif(L=L, seed=s) for s in range(K)]
@@ -311,20 +307,9 @@ class TestKernelEquivalence:
         log_stay = float(np.log(0.5))
         return scores.astype(np.float64), alphas.astype(np.float64), lengths, log_trans, log_stay
 
-    def test_scalar_matches_numpy(self):
-        args = self._make_kernel_inputs()
-        s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp_scalar(*args)
-        n_starts, n_ends, n_idx, n_alphas, n_scores, n_n = _viterbi_dp_np(*args)
-        assert s_n == n_n
-        np.testing.assert_array_equal(s_starts[:s_n], n_starts[:n_n])
-        np.testing.assert_array_equal(s_ends[:s_n], n_ends[:n_n])
-        np.testing.assert_array_equal(s_idx[:s_n], n_idx[:n_n])
-        np.testing.assert_array_almost_equal(s_alphas[:s_n], n_alphas[:n_n])
-        np.testing.assert_array_almost_equal(s_scores[:s_n], n_scores[:n_n])
-
     def test_compiled_matches_scalar(self):
         args = self._make_kernel_inputs(seed=1)
-        s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp_scalar(*args)
+        s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp.py_func(*args)
         c_starts, c_ends, c_idx, c_alphas, c_scores, c_n = _viterbi_dp(*args)
         assert s_n == c_n
         np.testing.assert_array_equal(s_starts[:s_n], c_starts[:c_n])
@@ -334,19 +319,14 @@ class TestKernelEquivalence:
         np.testing.assert_array_almost_equal(s_scores[:s_n], c_scores[:c_n])
 
     def test_equivalence_no_annotations(self):
-        """All three agree when no motifs are found."""
+        """Compiled and pure-Python kernels agree when no motifs are found."""
         args = self._make_kernel_inputs(N=30, K=2, seed=2)
-        # Override scores to be very unfavourable for motifs
         scores, alphas, lengths, log_trans, log_stay = args
         scores[:-1] = -1000.0
         args = scores, alphas, lengths, log_trans, log_stay
-        for fn_a, fn_b in [
-            (_viterbi_dp_scalar, _viterbi_dp_np),
-            (_viterbi_dp_scalar, _viterbi_dp),
-        ]:
-            *_, n_a = fn_a(*args)
-            *_, n_b = fn_b(*args)
-            assert n_a == n_b
+        *_, n_a = _viterbi_dp.py_func(*args)
+        *_, n_b = _viterbi_dp(*args)
+        assert n_a == n_b == 0
 
     def test_grouped_matches_scalar_with_shared_lengths(self):
         lengths_by_motif = [4, 4, 6, 6, 9]
@@ -354,7 +334,9 @@ class TestKernelEquivalence:
         attr_map = make_planted_attr_map(motifs[2], planted=12, N=70, seed=3)
         scores, alphas = score_matrix(attr_map, motifs, sigma2=0.01, sigma2_bg=1.0)
         params = make_decoder_params(motifs, trans_motif=0.05 / len(motifs))
-        group_best_motif = _precompute_group_best_motif(scores, params)
+        gb_val, gb_mot = _precompute_group_best(
+            scores, params.log_trans, params.group_idx_by_motif, params.unique_lengths.shape[0]
+        )
 
         args_scalar = (
             scores.astype(np.float64),
@@ -368,12 +350,14 @@ class TestKernelEquivalence:
             alphas.astype(np.float64),
             params.lengths,
             params.unique_lengths,
-            group_best_motif,
-            params.log_trans,
+            gb_val,
+            gb_mot,
             params.log_stay,
         )
-        s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp_scalar(*args_scalar)
-        g_starts, g_ends, g_idx, g_alphas, g_scores, g_n = _viterbi_dp_grouped_scalar(*args_grouped)
+        s_starts, s_ends, s_idx, s_alphas, s_scores, s_n = _viterbi_dp(*args_scalar)
+        g_starts, g_ends, g_idx, g_alphas, g_scores, g_n = _viterbi_dp_grouped.py_func(
+            *args_grouped
+        )
         c_starts, c_ends, c_idx, c_alphas, c_scores, c_n = _viterbi_dp_grouped(*args_grouped)
 
         assert s_n == g_n == c_n
@@ -395,7 +379,9 @@ class TestKernelEquivalence:
         alphas = np.ones((3, N), dtype=np.float64)
         scores[-1] = -10.0
         params = make_decoder_params(motifs, trans_motif=0.05)
-        group_best_motif = _precompute_group_best_motif(scores, params)
+        gb_val, gb_mot = _precompute_group_best(
+            scores, params.log_trans, params.group_idx_by_motif, params.unique_lengths.shape[0]
+        )
 
         args_scalar = scores, alphas, params.lengths, params.log_trans, params.log_stay
         args_grouped = (
@@ -403,12 +389,12 @@ class TestKernelEquivalence:
             alphas,
             params.lengths,
             params.unique_lengths,
-            group_best_motif,
-            params.log_trans,
+            gb_val,
+            gb_mot,
             params.log_stay,
         )
-        s_starts, _, s_idx, _, _, s_n = _viterbi_dp_scalar(*args_scalar)
-        g_starts, _, g_idx, _, _, g_n = _viterbi_dp_grouped_scalar(*args_grouped)
+        s_starts, _, s_idx, _, _, s_n = _viterbi_dp(*args_scalar)
+        g_starts, _, g_idx, _, _, g_n = _viterbi_dp_grouped(*args_grouped)
 
         assert s_n == g_n
         np.testing.assert_array_equal(s_starts[:s_n], g_starts[:g_n])
@@ -424,13 +410,13 @@ class TestKernelEquivalence:
         scores[1, 3] = -np.inf
         scores[2:5, 8] = 2.0
 
-        expected = _precompute_group_best_motif_scalar(
+        exp_val, expected = _precompute_group_best.py_func(
             scores,
             params.log_trans,
             params.group_idx_by_motif,
             params.unique_lengths.shape[0],
         )
-        compiled = _precompute_group_best_motif_numba(
+        comp_val, compiled = _precompute_group_best(
             scores,
             params.log_trans,
             params.group_idx_by_motif,
@@ -440,6 +426,7 @@ class TestKernelEquivalence:
 
         np.testing.assert_array_equal(expected, compiled)
         np.testing.assert_array_equal(expected, dispatched)
+        np.testing.assert_allclose(exp_val, comp_val)
         assert expected[params.group_idx_by_motif[2], 8] == 2
 
     def test_length_grouping_dispatch_uses_conservative_threshold(self):

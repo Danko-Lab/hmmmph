@@ -48,14 +48,14 @@ See `notes/architecture_review_and_redesign.md` for the redesigned architecture,
 **Source layout:**
 
 - `src/hmmmph/types.py` — `Motif`, `AttributionMap`, `AttributionBatch` (2-bit DNA byte-packing), `Annotation`, `SeqletInterval`
-- `src/hmmmph/emission.py` — emission score precomputation, `EmissionParams`, DP length-bucket packing for `SGEMM`, `gaussian_bayes` / `student_t` / `gaussian` kernels
-- `src/hmmmph/viterbi.py` — semi-Markov Viterbi decoder (`ViterbiDecoder`, `annotate_batch`, single/two-state & length-grouped Numba kernels)
-- `src/hmmmph/params.py` — `HMMParams`, `fit_sigma2`, `fit_sigma2_bg`, `fit_student_t_scale`, `fit_active_bg_scale`, `fit_alpha_priors`, `apply_sigma2_floor`, `make_trans_motif`
-- `src/hmmmph/io.py` — TF-MoDISco HDF5 I/O, chunked streaming `.npz` `load_attribution_batch`, Fi-NeMo hit & `regions.npz`/BED loaders
-- `src/hmmmph/eval.py` — single-pass Numba QC evaluation (seqlet/strand recall, projected & hypothetical $R^2$, empirical Hit–Seqlet CWM similarity, fragmentation, null FPR generators)
+- `src/hmmmph/emission/` — emission score precomputation (`params.py`: `EmissionParams`, PWM smoothing, SGEMM bucket packing; `gaussian.py`: legacy plug-in MLE; `models.py`: `gaussian_bayes` & `student_t` Numba kernels; `scoring.py`: `score_matrix` / `score_matrix_arrays`)
+- `src/hmmmph/viterbi/` — semi-Markov Viterbi decoder (`params.py`: `ViterbiDecoderParams`, two-state transitions, chunked worker runner; `dp.py`: unified single/two-state & length-grouped Numba DP/traceback kernels; `fused_gb.py`: zero-GIL minibatch SGEMM + lazy PWM `gaussian_bayes` decoder; `decoder.py`: `ViterbiDecoder`, `viterbi`, `annotate`)
+- `src/hmmmph/params.py` — `HMMParams`, `fit_sigma2`, `fit_sigma2_bg`, `fit_student_t_scale`, `fit_active_bg_scale`, `fit_alpha_priors`, `fit_seqlet_coherence`, `apply_sigma2_floor`, `make_trans_motif`
+- `src/hmmmph/io/` — `modisco.py` (TF-MoDISco HDF5 motifs, CWMs, seqlets), `npz.py` (streaming 2-bit `.npz` `load_attribution_batch` / `load_attribution_maps`), `annotations.py` (TSV, `regions.npz`/BED, Fi-NeMo hit loaders)
+- `src/hmmmph/eval/` — QC evaluation (`types.py`: summary dataclasses; `metrics.py`: seqlet recall, fragmentation, null FPR generators; `reconstruction.py`: compiled single-pass Numba $R^2$ & Hit–Seqlet CWM similarity; `suite.py`: `evaluate_annotations`)
 - `src/hmmmph/metaplot.py` — stranded & unstranded hit-centered signal metaplots via `figwig` BigWig I/O or `.npz` tracks
-- `src/hmmmph/report.py` — self-contained Fi-NeMo-style HTML report (vector SVG CWM logos, metaplots, histograms, global QC scatters, co-occurrence heatmap, companion TSVs)
-- `src/hmmmph/cli.py` — `hmmmph annotate` and `hmmmph report` subcommands
+- `src/hmmmph/report/` — Fi-NeMo-style HTML report (`svg.py`: vector SVG logos, histograms, metaplots; `plots.py`: global QC scatters & co-occurrence heatmap; `builder.py`: `write_report` & companion TSVs; `template.html`: Jinja2 HTML/CSS template)
+- `src/hmmmph/cli/` — CLI subcommands (`common.py`, `annotate.py`, `report.py`, `__init__.py` entrypoint)
 - `src/hmmmph/calibration.py` — CWM-supported `sigma2` calibration spans
 - `scripts/` — Fi-NeMo benchmark harness (`benchmark_vs_finemo.py`), calibration sweeps, motif-filter audits, and throughput benchmarking
 - `tests/` — unit tests

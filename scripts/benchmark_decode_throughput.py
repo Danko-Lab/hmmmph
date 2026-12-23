@@ -19,10 +19,9 @@ from typing import Iterable, TypeVar
 import numpy as np
 
 from hmmmph.emission import (
-    _USE_NUMBA,
-    _score_motif_rows_numpy,
     background_score_track,
     make_emission_params,
+    motif_score_track,
     score_matrix,
 )
 from hmmmph.io import load_attribution_maps, load_motifs, trim_motifs_by_contrib_scores
@@ -74,14 +73,7 @@ def _score_matrix_numpy_correlate(
     sigma2: np.ndarray,
     sigma2_bg: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Score emissions with the grouped NumPy backend that uses np.correlate.
-
-    This bypasses the production auto-dispatch so the benchmark can compare
-    the serial Numba kernel against the grouped NumPy implementation directly.
-    The motif rows are filled by ``_score_motif_rows_numpy``, whose attribution
-    inner product uses ``np.correlate`` per channel while sharing sequence-only
-    length caches across motifs.
-    """
+    """Score emissions with NumPy np.correlate per motif for benchmark comparison."""
     K = len(motifs)
     N = attr_map.length
     attr = np.asarray(attr_map.attributions, dtype=np.float64)
@@ -93,7 +85,12 @@ def _score_matrix_numpy_correlate(
     sigma2_arr = np.broadcast_to(np.asarray(sigma2, dtype=float), (K,))
 
     scores[K] = background_score_track(attr, base_idx, bg_log_freqs, sigma2_bg)
-    _score_motif_rows_numpy(attr, base_idx, motifs, sigma2_arr, scores, alphas)
+    for m, motif in enumerate(motifs):
+        if motif.length <= N:
+            n_valid = N - motif.length + 1
+            s, a = motif_score_track(attr, base_idx, motif, float(sigma2_arr[m]))
+            scores[m, :n_valid] = s
+            alphas[m, :n_valid] = a
     return scores, alphas
 
 
@@ -285,7 +282,6 @@ def main() -> None:
     decoder, decoder_pack_ms = _time_once(lambda: ViterbiDecoder(decode_motifs, trans_motif))
     first_map = attr_maps[0]
 
-    print(f"numba available: {_USE_NUMBA}")
     print(f"loaded sequences={len(attr_maps)} total_bp={total_bp} load_seconds={load_seconds:.2f}")
     print(
         "motifs "
@@ -295,17 +291,16 @@ def main() -> None:
     print(f"emission_param_pack_ms={pack_ms:.3f}")
     print(f"decoder_init_pack_ms={decoder_pack_ms:.3f}")
 
-    if _USE_NUMBA:
-        _, jit_ms = _time_once(
-            lambda: score_matrix(
-                first_map,
-                decode_motifs,
-                sigma2,
-                sigma2_bg,
-                emission_params=emission_params,
-            )
+    _, jit_ms = _time_once(
+        lambda: score_matrix(
+            first_map,
+            decode_motifs,
+            sigma2,
+            sigma2_bg,
+            emission_params=emission_params,
         )
-        print(f"first_score_matrix_jit_compile_ms={jit_ms:.3f}")
+    )
+    print(f"first_score_matrix_jit_compile_ms={jit_ms:.3f}")
 
     scores, alphas = score_matrix(
         first_map,
