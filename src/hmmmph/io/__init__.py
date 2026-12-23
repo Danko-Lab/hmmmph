@@ -1,13 +1,19 @@
 """I/O helpers: TF-MoDISco HDF5, streaming attribution ``.npz``, annotations, and regions."""
 
 from hmmmph.io.annotations import (
+    VALID_DEDUP_MODES,
+    deduplicate_genomic_hits,
     load_annotations,
     load_finemo_hits,
     load_region_intervals,
     load_region_intervals_bed,
+    load_region_peak_names,
     load_region_starts,
     normalize_finemo_motif_name,
+    project_annotations_to_genome,
     write_annotations,
+    write_genomic_hits_bed,
+    write_genomic_hits_tsv,
 )
 from hmmmph.io.modisco import (
     contribution_support_span,
@@ -34,7 +40,9 @@ __all__ = [
     "_load_npz_array",
     "_read_npy_header",
     "_resolve_crop_bounds",
+    "VALID_DEDUP_MODES",
     "contribution_support_span",
+    "deduplicate_genomic_hits",
     "is_projected_attribution_array",
     "load_annotations",
     "load_attribution_batch",
@@ -44,12 +52,16 @@ __all__ = [
     "load_motifs",
     "load_region_intervals",
     "load_region_intervals_bed",
+    "load_region_peak_names",
     "load_region_starts",
     "load_seqlet_counts",
     "load_seqlet_intervals",
     "load_seqlet_windows",
     "normalize_finemo_motif_name",
     "peek_npz_seq_len",
+    "project_annotations_to_genome",
     "trim_motifs_by_contrib_scores",
     "write_annotations",
+    "write_genomic_hits_bed",
+    "write_genomic_hits_tsv",
 ]

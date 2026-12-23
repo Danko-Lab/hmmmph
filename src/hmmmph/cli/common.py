@@ -86,3 +86,39 @@ def _add_common_dataset_args(
         action="store_true",
         help="Print progress messages to stdout.",
     )
+
+
+def _add_region_args(parser: argparse.ArgumentParser, *, purpose: str) -> None:
+    """Register genomic region anchor flags shared by ``annotate`` and ``report``."""
+    parser.add_argument(
+        "--regions-npz",
+        default=None,
+        metavar="REGIONS_NPZ",
+        help=f"Fi-NeMo regions.npz providing (chr, start) genomic anchors for {purpose}.",
+    )
+    parser.add_argument(
+        "--regions-bed",
+        default=None,
+        metavar="REGIONS_BED",
+        help=f"BED or narrowPeak(.gz) file providing (chr, start) anchors for {purpose}.",
+    )
+    parser.add_argument(
+        "--region-width",
+        type=_positive_int,
+        default=None,
+        metavar="W",
+        help=(
+            "Optional region width (e.g. 2114) to center summit-based --regions-bed "
+            "intervals around their peak summit."
+        ),
+    )
+    parser.add_argument(
+        "--crop-offset",
+        type=int,
+        default=None,
+        metavar="BP",
+        help=(
+            "Explicit base-pair offset from region start to annotation window start "
+            "(auto-inferred from --attr and --crop-width when omitted)."
+        ),
+    )

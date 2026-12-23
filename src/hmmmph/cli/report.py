@@ -6,7 +6,7 @@ import argparse
 
 import numpy as np
 
-from hmmmph.cli.common import _add_common_dataset_args, _positive_int
+from hmmmph.cli.common import _add_common_dataset_args, _add_region_args, _positive_int
 
 
 def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
@@ -107,38 +107,7 @@ def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
         metavar="KEY",
         help="Array key inside --signal-npz (defaults to 'arr_0' or first key).",
     )
-    rep.add_argument(
-        "--regions-npz",
-        default=None,
-        metavar="REGIONS_NPZ",
-        help="Fi-NeMo regions.npz providing (chr, start) genomic anchors for BigWig metaplots.",
-    )
-    rep.add_argument(
-        "--regions-bed",
-        default=None,
-        metavar="REGIONS_BED",
-        help="BED or narrowPeak(.gz) file providing (chr, start) anchors for BigWig metaplots.",
-    )
-    rep.add_argument(
-        "--region-width",
-        type=_positive_int,
-        default=None,
-        metavar="W",
-        help=(
-            "Optional region width (e.g. 2114) to center summit-based --regions-bed "
-            "intervals around their peak summit."
-        ),
-    )
-    rep.add_argument(
-        "--crop-offset",
-        type=int,
-        default=None,
-        metavar="BP",
-        help=(
-            "Explicit base-pair offset from region start to annotation window start "
-            "(auto-inferred from --attr and --crop-width when omitted)."
-        ),
-    )
+    _add_region_args(rep, purpose="BigWig metaplots")
     rep.add_argument(
         "--metaplot-flank",
         type=_positive_int,

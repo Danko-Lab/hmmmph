@@ -9,9 +9,6 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 - **Initial PyPI release (`0.1.0`) & Python 3.15 support**
   - Cut the first tagged release via GitHub Releases / PyPI Trusted Publishing.
   - Add Python 3.15 to the CI test matrix and classifiers once upstream `h5py` ships `cp315` wheels.
-- **Genomic coordinate export & overlapping-peak deduplication**
-  - Accept `--regions-npz` / `--regions-bed` directly in `hmmmph annotate` to emit genomic-coordinate BED / narrowPeak / Fi-NeMo-compatible TSV outputs alongside relative peak coordinates.
-  - Add an optional peak-overlap deduplication mode (analogous to Fi-NeMo's `hits_unique.tsv`) for regulatory atlases with overlapping peak windows.
 - **Additional motif & attribution input formats**
   - Support loading curated motifs from MEME, JASPAR, PFM/CWM TSVs, and Fi-NeMo `motif_data.tsv` files in addition to TF-MoDISco HDF5.
   - Support a motif curation/mapping file to include, exclude, rename, or group motifs (e.g., attaching Tomtom database names to TF-MoDISco pattern IDs in both annotations and reports).

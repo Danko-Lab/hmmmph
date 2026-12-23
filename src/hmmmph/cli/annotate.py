@@ -10,14 +10,29 @@ import numpy as np
 from tqdm import tqdm
 
 from hmmmph.calibration import make_sigma2_calibration_inputs
-from hmmmph.cli.common import _add_common_dataset_args, _log_step, _peak_rss_mb, _positive_int
+from hmmmph.cli.common import (
+    _add_common_dataset_args,
+    _add_region_args,
+    _log_step,
+    _peak_rss_mb,
+    _positive_int,
+)
 from hmmmph.emission import VALID_ATTR_MODES, VALID_EMISSION_MODELS, information_content
 from hmmmph.io import (
+    VALID_DEDUP_MODES,
+    deduplicate_genomic_hits,
     load_attribution_batch,
     load_motifs,
+    load_region_intervals,
+    load_region_intervals_bed,
+    load_region_peak_names,
     load_seqlet_windows,
+    peek_npz_seq_len,
+    project_annotations_to_genome,
     trim_motifs_by_contrib_scores,
     write_annotations,
+    write_genomic_hits_bed,
+    write_genomic_hits_tsv,
 )
 from hmmmph.params import (
     HMMParams,
@@ -340,6 +355,34 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         metavar="BITS",
         help="Per-column IC threshold used by --min-informative-cols.",
     )
+    _add_region_args(ann, purpose="genomic coordinate export")
+    ann.add_argument(
+        "--output-genomic",
+        default=None,
+        metavar="GENOMIC_TSV",
+        help=(
+            "Optional genomic-coordinate TSV (plain or .tsv.gz) output; "
+            "requires --regions-npz or --regions-bed."
+        ),
+    )
+    ann.add_argument(
+        "--output-bed",
+        default=None,
+        metavar="HITS_BED",
+        help=(
+            "Optional UCSC BED6 (plain or .bed.gz) output; requires --regions-npz or --regions-bed."
+        ),
+    )
+    ann.add_argument(
+        "--deduplicate",
+        choices=VALID_DEDUP_MODES,
+        default="exact",
+        help=(
+            "Overlapping-peak deduplication mode for --output-genomic / --output-bed: "
+            "'exact' (default, Fi-NeMo hits_unique semantics), 'same_motif', "
+            "'any_overlap' (0%% genome-wide overlap), or 'none'."
+        ),
+    )
 
 
 def _filter_motifs(
@@ -470,6 +513,21 @@ def _run_annotate(args: argparse.Namespace) -> None:
     t_total = time.perf_counter()
     pattern_groups = tuple(args.pattern_groups)
     indices = np.array(args.indices) if args.indices is not None else None
+
+    regions_npz = getattr(args, "regions_npz", None)
+    regions_bed = getattr(args, "regions_bed", None)
+    region_width = getattr(args, "region_width", None)
+    crop_offset_arg = getattr(args, "crop_offset", None)
+    output_genomic = getattr(args, "output_genomic", None)
+    output_bed = getattr(args, "output_bed", None)
+    dedup_mode = getattr(args, "deduplicate", "exact")
+
+    if regions_npz is not None and regions_bed is not None:
+        raise ValueError("Provide either --regions-npz or --regions-bed, not both")
+    if (output_genomic is not None or output_bed is not None) and (
+        regions_npz is None and regions_bed is None
+    ):
+        raise ValueError("--output-genomic / --output-bed requires --regions-npz or --regions-bed")
 
     t0 = time.perf_counter()
     _log_step(verbose, f"Loading motifs from {args.motifs} ...")
@@ -681,6 +739,43 @@ def _run_annotate(args: argparse.Namespace) -> None:
     t_write = time.perf_counter()
     _log_step(verbose, f"Writing {args.output} ...")
     write_annotations(args.output, results)
+
+    if output_genomic is not None or output_bed is not None:
+        if regions_npz is not None:
+            region_intervals = load_region_intervals(regions_npz)
+            peak_names = load_region_peak_names(regions_npz)
+        else:
+            assert regions_bed is not None
+            region_intervals = load_region_intervals_bed(regions_bed, region_width=region_width)
+            peak_names = load_region_peak_names(regions_bed)
+
+        if crop_offset_arg is not None:
+            crop_offset = int(crop_offset_arg)
+        elif args.crop_width is not None:
+            raw_len = peek_npz_seq_len(args.attr)
+            crop_offset = (raw_len - args.crop_width) // 2
+        else:
+            crop_offset = 0
+
+        raw_genomic = project_annotations_to_genome(
+            results,
+            region_intervals,
+            crop_offset=crop_offset,
+            peak_names=peak_names,
+        )
+        genomic_hits = deduplicate_genomic_hits(raw_genomic, mode=dedup_mode)
+        _log_step(
+            verbose,
+            f"  projected {len(raw_genomic)} genomic hits -> {len(genomic_hits)} "
+            f"(deduplicate={dedup_mode}, crop_offset={crop_offset})",
+        )
+        if output_genomic is not None:
+            _log_step(verbose, f"Writing {output_genomic} ...")
+            write_genomic_hits_tsv(output_genomic, genomic_hits)
+        if output_bed is not None:
+            _log_step(verbose, f"Writing {output_bed} ...")
+            write_genomic_hits_bed(output_bed, genomic_hits)
+
     if verbose:
         print(
             f"Done. [write {time.perf_counter() - t_write:.2f}s, "

@@ -89,9 +89,23 @@
 | `--min-informative-cols N` | `0` | Require at least `N` columns above `--informative-ic-threshold`. |
 | `--informative-ic-threshold BITS` | `0.5` | Column IC threshold used with `--min-informative-cols`. |
 
+### Genomic Coordinate Export & Overlapping-Peak Deduplication
+
+Pass `--regions-npz` or `--regions-bed` alongside `--output-genomic` and/or `--output-bed` to emit 0-based half-open genomic coordinates (plain or `.gz`), with automatic overlapping-peak deduplication:
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--regions-npz REGIONS_NPZ` | `None` | Fi-NeMo `regions.npz` providing `(chr, start)` anchors (and optional `peak_name`). |
+| `--regions-bed REGIONS_BED` | `None` | BED or `narrowPeak(.gz)` providing `(chr, start)` anchors (and col 4 `peak_name`). |
+| `--region-width W` | `None` | Optional width (e.g., `2114`) to center summit-based `--regions-bed` intervals around peak summits. |
+| `--crop-offset BP` | auto-inferred | Offset from region start to annotation window start (inferred from `--attr` + `--crop-width` when omitted). |
+| `--output-genomic PATH` | `None` | Write genomic TSV (plain or `.tsv.gz`): `chr, start, end, motif_name, strand, alpha, log_score, sequence_id, rel_start, rel_end, peak_name`. |
+| `--output-bed PATH` | `None` | Write UCSC BED6 (plain or `.bed.gz`): `chr, start, end, motif_name, score (0..1000), strand`. |
+| `--deduplicate MODE` | `exact` | Deduplication across overlapping peaks: `exact` (unique `(chr, start, end, motif, strand)`, Fi-NeMo `hits_unique` semantics), `same_motif`, `any_overlap` (0% genome-wide overlap), or `none`. |
+
 ### Output Format (`annotations.tsv`)
 
-Tab-separated file with one row per called motif instance (sequences with zero hits are omitted):
+Tab-separated file (plain or `.gz`) with one row per called motif instance (sequences with zero hits are omitted):
 
 ```text
 sequence_id	motif_name	strand	start	end	alpha	log_score

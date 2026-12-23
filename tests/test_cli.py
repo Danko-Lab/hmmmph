@@ -1129,3 +1129,109 @@ class TestRunAnnotate:
         called = {r[1] for r in rows}
         assert "pos_pattern_0" in called
         assert "pos_pattern_1" not in called
+
+    def test_genomic_export_and_deduplication_regions_npz(self, tmp_path):
+        """Overlapping peaks containing the same planted locus deduplicate cleanly."""
+        import gzip
+
+        rng = np.random.default_rng(7)
+        L, N_full, crop_w = 6, 60, 40  # crop_offset = 10
+        pwm = np.full((4, L), 0.01)
+        for j, b in enumerate([0, 2, 1, 3, 0, 2]):
+            pwm[b, j] = 0.97
+        cwm = pwm * 2.5
+        motif = Motif(name="pos_pattern_0", pwm=pwm, mean_hyp_contrib=cwm, contrib_scores=cwm)
+
+        h5_path = tmp_path / "m.h5"
+        with h5py.File(h5_path, "w") as f:
+            pg = f.create_group("pos_patterns").create_group("pattern_0")
+            pg.create_dataset("sequence", data=motif.pwm.T)
+            pg.create_dataset("hypothetical_contribs", data=motif.mean_hyp_contrib.T)
+            pg.create_dataset("contrib_scores", data=cwm.T)
+            wins = np.stack([cwm.T + rng.normal(0, 0.05, (L, 4)) for _ in range(20)])
+            pg.create_group("seqlets").create_dataset("hypothetical_contribs", data=wins)
+
+        # Build two overlapping 60 bp windows shifted by 5 bp so the same genomic
+        # motif at chr1:1025-1031 falls at full pos 25 (crop pos 15) in peak 0
+        # and full pos 20 (crop pos 10) in peak 1.
+        m0 = _make_planted_attr_map(motif, planted=25, N=N_full, true_alpha=3.0, seed=1)
+        m1 = _make_planted_attr_map(motif, planted=20, N=N_full, true_alpha=3.0, seed=2)
+        attr_path = tmp_path / "attr.npz"
+        ohe_path = tmp_path / "ohe.npz"
+        _write_synthetic_npz(attr_path, ohe_path, [m0, m1])
+
+        regions_npz = tmp_path / "regions.npz"
+        np.savez(
+            regions_npz,
+            chr=np.array(["chr1", "chr1"]),
+            start=np.array([1000, 1005]),
+            peak_id=np.array([0, 1]),
+            peak_name=np.array(["pk0", "pk1"]),
+        )
+
+        out_tsv = tmp_path / "ann.tsv"
+        out_gen = tmp_path / "hits_unique.tsv.gz"
+        out_bed = tmp_path / "hits_unique.bed.gz"
+        out_raw = tmp_path / "hits_all.tsv"
+
+        parser = _build_parser()
+        common = [
+            "annotate",
+            "--motifs",
+            str(h5_path),
+            "--attr",
+            str(attr_path),
+            "--ohe",
+            str(ohe_path),
+            "--crop-width",
+            str(crop_w),
+            "--regions-npz",
+            str(regions_npz),
+            "--output",
+            str(out_tsv),
+        ]
+        _run_annotate(
+            parser.parse_args(
+                common + ["--output-genomic", str(out_gen), "--output-bed", str(out_bed)]
+            )
+        )
+        _run_annotate(
+            parser.parse_args(common + ["--output-genomic", str(out_raw), "--deduplicate", "none"])
+        )
+
+        with gzip.open(out_gen, "rt") as fh:
+            dedup_rows = [line.split("\t") for line in fh.read().splitlines()[1:]]
+        raw_rows = [line.split("\t") for line in out_raw.read_text().splitlines()[1:]]
+        with gzip.open(out_bed, "rt") as fh:
+            bed_rows = [line.split("\t") for line in fh.read().splitlines()]
+
+        assert len(raw_rows) == 2
+        assert len(dedup_rows) == 1
+        assert len(bed_rows) == 1
+        assert (dedup_rows[0][0], int(dedup_rows[0][1]), int(dedup_rows[0][2])) == (
+            "chr1",
+            1025,
+            1031,
+        )
+        assert bed_rows[0][:4] == ["chr1", "1025", "1031", "pos_pattern_0"]
+
+    def test_genomic_export_requires_regions(self, tmp_path):
+        h5, attr, ohe, out, _ = self._setup(tmp_path)
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out),
+                "--output-bed",
+                str(tmp_path / "hits.bed"),
+            ]
+        )
+        with pytest.raises(ValueError, match="--regions-npz or --regions-bed"):
+            _run_annotate(args)
