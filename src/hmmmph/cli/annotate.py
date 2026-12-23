@@ -131,11 +131,11 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--chunk-size",
         type=_positive_int,
-        default=1,
+        default=None,
         metavar="N",
         help=(
-            "Number of sequences per worker task when --workers > 1 (e.g. 250). "
-            "Larger chunks reduce scheduling overhead while preserving output order."
+            "Number of sequences per worker task (auto-sized for minibatch SGEMM "
+            "and load balancing when omitted, e.g. 64–256)."
         ),
     )
 
@@ -831,6 +831,14 @@ def _run_annotate(args: argparse.Namespace) -> None:
         length_neutral_transitions=args.length_neutral_transitions,
     )
 
+    if args.chunk_size is not None:
+        chunk_size = args.chunk_size
+    elif args.workers > 1:
+        n_tasks = 4 * args.workers
+        chunk_size = max(32, min(256, (attr_batch.n_sequences + n_tasks - 1) // n_tasks))
+    else:
+        chunk_size = 250
+
     t_decode = time.perf_counter()
     with tqdm(
         total=attr_batch.n_sequences, desc="Annotating", unit="seq", disable=not verbose
@@ -855,7 +863,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             sigma2_bg_quiet=sigma2_bg_quiet,
             sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
             n_workers=args.workers,
-            chunk_size=args.chunk_size,
+            chunk_size=chunk_size,
             progress_cb=pbar.update,
             compute_posteriors=compute_posteriors,
         )
