@@ -34,23 +34,70 @@ def _open_write_text(path: str | Path) -> TextIO:
     return p.open("w", newline="")
 
 
+def _fmt_optional_float(val: float | None) -> str:
+    return "nan" if val is None else f"{val:.6g}"
+
+
+def _parse_optional_prob(raw: str | None) -> float | None:
+    if raw is None or raw == "" or raw.lower() == "nan":
+        return None
+    val = float(raw)
+    return None if np.isnan(val) else val
+
+
 def write_annotations(
     path: str | Path,
     results: Iterable[tuple[str, list[Annotation]]],
+    *,
+    include_posteriors: bool | None = None,
 ) -> None:
     """Write annotations to a tab-separated file (plain or ``.gz``).
 
     Sequences with no annotations are silently omitted.
-    Output columns: ``sequence_id, motif_name, strand, start, end, alpha, log_score``.
+    Output columns: ``sequence_id, motif_name, strand, start, end, alpha, log_score``
+    (plus ``posterior_prob, motif_occupancy`` when posteriors are present or
+    ``include_posteriors=True``).
     """
-    with _open_write_text(path) as fh:
-        fh.write("sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n")
-        for seq_id, seq_anns in results:
-            for ann in seq_anns:
-                fh.write(
-                    f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
-                    f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}\n"
+    it = iter(results)
+    buffered: list[tuple[str, list[Annotation]]] = []
+    has_post = include_posteriors
+    if has_post is None:
+        has_post = False
+        for item in it:
+            buffered.append(item)
+            seq_anns = item[1]
+            if seq_anns:
+                has_post = any(
+                    a.posterior_prob is not None or a.motif_occupancy is not None for a in seq_anns
                 )
+                break
+
+    def _iter_all() -> Iterable[tuple[str, list[Annotation]]]:
+        yield from buffered
+        yield from it
+
+    with _open_write_text(path) as fh:
+        if has_post:
+            fh.write(
+                "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
+                "\tposterior_prob\tmotif_occupancy\n"
+            )
+            for seq_id, seq_anns in _iter_all():
+                for ann in seq_anns:
+                    fh.write(
+                        f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
+                        f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}"
+                        f"\t{_fmt_optional_float(ann.posterior_prob)}"
+                        f"\t{_fmt_optional_float(ann.motif_occupancy)}\n"
+                    )
+        else:
+            fh.write("sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n")
+            for seq_id, seq_anns in _iter_all():
+                for ann in seq_anns:
+                    fh.write(
+                        f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
+                        f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}\n"
+                    )
 
 
 def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
@@ -61,6 +108,8 @@ def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
         fields = set(reader.fieldnames or ())
         start_col = "rel_start" if "rel_start" in fields else "start"
         end_col = "rel_end" if "rel_end" in fields else "end"
+        has_post_col = "posterior_prob" in fields
+        has_occ_col = "motif_occupancy" in fields
         for row in reader:
             seq_id = row.get("sequence_id")
             motif_name = row.get("motif_name")
@@ -74,6 +123,12 @@ def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
                     alpha=float(row["alpha"]),
                     log_score=float(row.get("log_score", 0.0)),
                     strand=row.get("strand", "+") or "+",
+                    posterior_prob=(
+                        _parse_optional_prob(row.get("posterior_prob")) if has_post_col else None
+                    ),
+                    motif_occupancy=(
+                        _parse_optional_prob(row.get("motif_occupancy")) if has_occ_col else None
+                    ),
                 )
             )
     return dict(by_seq)
@@ -438,6 +493,8 @@ def project_annotations_to_genome(
                     rel_start=ann.start,
                     rel_end=ann.end,
                     peak_name=pname,
+                    posterior_prob=ann.posterior_prob,
+                    motif_occupancy=ann.motif_occupancy,
                 )
             )
     hits.sort(key=_hit_sort_key)
@@ -501,19 +558,42 @@ def deduplicate_genomic_hits(
 def write_genomic_hits_tsv(
     path: str | Path,
     hits: Iterable[GenomicHit],
+    *,
+    include_posteriors: bool | None = None,
 ) -> None:
     """Write genomic motif hits to a tab-separated file (plain or ``.gz``)."""
+    hit_list = list(hits)
+    has_post = (
+        include_posteriors
+        if include_posteriors is not None
+        else any(h.posterior_prob is not None or h.motif_occupancy is not None for h in hit_list)
+    )
     with _open_write_text(path) as fh:
-        fh.write(
-            "chr\tstart\tend\tmotif_name\tstrand\talpha\tlog_score"
-            "\tsequence_id\trel_start\trel_end\tpeak_name\n"
-        )
-        for h in hits:
+        if has_post:
             fh.write(
-                f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{h.strand}"
-                f"\t{h.alpha:.6g}\t{h.log_score:.6g}\t{h.sequence_id}"
-                f"\t{h.rel_start}\t{h.rel_end}\t{h.peak_name}\n"
+                "chr\tstart\tend\tmotif_name\tstrand\talpha\tlog_score"
+                "\tsequence_id\trel_start\trel_end\tpeak_name"
+                "\tposterior_prob\tmotif_occupancy\n"
             )
+            for h in hit_list:
+                fh.write(
+                    f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{h.strand}"
+                    f"\t{h.alpha:.6g}\t{h.log_score:.6g}\t{h.sequence_id}"
+                    f"\t{h.rel_start}\t{h.rel_end}\t{h.peak_name}"
+                    f"\t{_fmt_optional_float(h.posterior_prob)}"
+                    f"\t{_fmt_optional_float(h.motif_occupancy)}\n"
+                )
+        else:
+            fh.write(
+                "chr\tstart\tend\tmotif_name\tstrand\talpha\tlog_score"
+                "\tsequence_id\trel_start\trel_end\tpeak_name\n"
+            )
+            for h in hit_list:
+                fh.write(
+                    f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{h.strand}"
+                    f"\t{h.alpha:.6g}\t{h.log_score:.6g}\t{h.sequence_id}"
+                    f"\t{h.rel_start}\t{h.rel_end}\t{h.peak_name}\n"
+                )
 
 
 def write_genomic_hits_bed(

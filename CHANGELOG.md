@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Streaming chunked `.npz` loader with 2-bit DNA byte-packing (`AttributionBatch`, 4 bases/byte, ~3× peak RSS reduction) and `--crop-width` / `--max-sequences` slicing.
   - Length-bucketed OpenBLAS `float32` `SGEMM` + `nogil` Numba fused Viterbi DP + exact branch-and-bound lazy PWM scoring with shared-memory multi-threading (`--workers`, `--chunk-size`).
   - Single-pass compiled Numba QC evaluation and pure-Python vector SVG rendering (~2–4× faster full-dataset annotation and reporting).
+- **Semi-Markov Forward–Backward posterior probabilities (`--posteriors`, `--min-posterior`)**:
+  - Added compiled length-grouped semi-Markov Forward–Backward inference (`src/hmmmph/viterbi/forward_backward.py`, `ForwardBackwardResult`, `ViterbiDecoder.forward_backward`, `ViterbiDecoder.segment_posteriors`) supporting both `single` and `two_state` backgrounds and length-neutral transitions.
+  - Added per-hit `posterior_prob` ($P(\text{motif } m \text{ at } [s, e) \mid X, S)$) and `motif_occupancy` (mean per-position any-motif posterior occupancy across $[s, e)$) to `Annotation`, `GenomicHit`, TSV/genomic exports, and `hmmmph report` (summary table, motif cards, and `motif_report.tsv`).
+  - Integrated margin-pruned (`25` nats, $<1.4\times 10^{-11}$ relative path mass) Forward–Backward accumulation into the fused `gaussian_bayes` SGEMM minibatch kernel with bit-for-bit identical Viterbi calls.
 - **Exact background-floor branch-and-bound pruning & compact projected `AttributionBatch`** ([#8](https://github.com/Danko-Lab/hmmmph/pull/8)):
   - Added exact 3-stage background-stay upper-bound pruning (`m_s_prec_min` + `cs_bg_a` floor before `_log_norm_cdf` and lazy PWM scoring) in `fused_gb.py` (~3.5–4.8× faster `projected` decoding and ~2× faster `hybrid` decoding with bit-for-bit identical hits).
   - Added compact 2-D `(n, N)` scalar projected `AttributionBatch` support (`projected_only=True` in `load_attribution_batch` and `load_attribution_batch_from_bigwig`, fused `_pack_ohe_and_project_chunk` Numba streaming, and `_prep_minibatch_gb_scalar`), cutting full-K562 peak RSS from `~1.4 GiB` to `~0.9 GiB`.
@@ -45,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CHANGELOG.md`, `ROADMAP.md`, and `CONTRIBUTING.md`.
 
 ### Changed
-- **Cross-assay active-background calibration defaults**:
+- **Cross-assay active-background calibration defaults** ([#9](https://github.com/Danko-Lab/hmmmph/pull/9)):
   - Updated `--active-bg-quantile` default from `80.0` to `85.0` and exposed `--active-bg-floor-frac` with default `0.25` (also updated `fit_active_bg_scale` defaults), validated across PRO-cap BPNet, ENCODE GRAMMAR ChromBPNet (ATAC-seq & DNase-seq), and BPNet TF ChIP-seq (CTCF, GATA1, HNF4A).
 - **Modularized core codebase into subpackages** ([#4](https://github.com/Danko-Lab/hmmmph/pull/4)):
   - Split `io.py`, `emission.py`, `viterbi.py`, `eval.py`, `report.py`, and `cli.py` into focused subpackages (`hmmmph.io`, `hmmmph.emission`, `hmmmph.viterbi`, `hmmmph.eval`, `hmmmph.report`, `hmmmph.cli`) and extracted the HTML report template to `src/hmmmph/report/template.html`.

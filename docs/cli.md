@@ -94,6 +94,8 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--min-alpha A` | `0.0` | Minimum allowed amplitude enforced inside emission scoring. |
 | `--keep-negative-alpha` | `False` | Allow $\alpha \le 0$ placements during decoding (disallowed by default). |
 | `--sigma2-floor-frac FRAC` | `1.0` | Legacy `--emission-model gaussian` variance floor relative to `sigma2_bg`. |
+| `--posteriors` / `--no-posteriors` | `--no-posteriors` | Run exact semi-Markov forward–backward inference to append `posterior_prob` and `motif_occupancy` columns to output TSVs (and summarize them in `hmmmph report`). |
+| `--min-posterior PROB` | `0.0` | Retain only hits with exact `posterior_prob >= PROB` in `[0, 1]`. Values `> 0` automatically enable `--posteriors`. |
 
 ### Motif Trimming & Quality Filters
 

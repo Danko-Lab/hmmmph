@@ -30,7 +30,15 @@ from hmmmph.viterbi.dp import (
     _dp_two_state_grouped,
     _traceback_grouped_into,
 )
+from hmmmph.viterbi.forward_backward import (
+    _fb_single_grouped,
+    _fb_two_state_grouped,
+    _logaddexp,
+    _score_hits_posteriors,
+)
 from hmmmph.viterbi.params import ViterbiDecoderParams, _run_chunked
+
+_FB_PRUNE_MARGIN = 25.0  # nats: exp(-25) ~ 1.4e-11 relative path mass
 
 
 @contextlib.contextmanager
@@ -120,6 +128,16 @@ class _MinibatchBuffers:
     tb_mo: np.ndarray
     tb_al: np.ndarray
     tb_sc: np.ndarray
+    gb_lse: np.ndarray
+    fb_alpha_q: np.ndarray
+    fb_alpha_a: np.ndarray
+    fb_beta_q: np.ndarray
+    fb_beta_a: np.ndarray
+    fb_bg_q: np.ndarray
+    fb_bg_a: np.ndarray
+    fb_any_motif: np.ndarray
+    tb_po: np.ndarray
+    tb_oc: np.ndarray
 
     @classmethod
     def allocate(
@@ -131,6 +149,7 @@ class _MinibatchBuffers:
         max_L: int,
         use_hyp: bool,
         use_proj: bool,
+        compute_posteriors: bool = False,
     ) -> _MinibatchBuffers:
         return cls(
             base_mb=np.empty((mb_size, N), dtype=np.uint8),
@@ -174,6 +193,20 @@ class _MinibatchBuffers:
             tb_mo=np.empty(N, dtype=np.int64),
             tb_al=np.empty(N, dtype=np.float64),
             tb_sc=np.empty(N, dtype=np.float64),
+            gb_lse=(
+                np.empty((G, N), dtype=np.float64)
+                if compute_posteriors
+                else np.empty((1, 1), dtype=np.float64)
+            ),
+            fb_alpha_q=np.empty(N + 1 if compute_posteriors else 1, dtype=np.float64),
+            fb_alpha_a=np.empty(N + 1 if compute_posteriors else 1, dtype=np.float64),
+            fb_beta_q=np.empty(N + 1 if compute_posteriors else 1, dtype=np.float64),
+            fb_beta_a=np.empty(N + 1 if compute_posteriors else 1, dtype=np.float64),
+            fb_bg_q=np.empty(N if compute_posteriors else 1, dtype=np.float64),
+            fb_bg_a=np.empty(N if compute_posteriors else 1, dtype=np.float64),
+            fb_any_motif=np.empty(N if compute_posteriors else 1, dtype=np.float64),
+            tb_po=np.empty(N if compute_posteriors else 1, dtype=np.float64),
+            tb_oc=np.empty(N if compute_posteriors else 1, dtype=np.float64),
         )
 
 
@@ -400,7 +433,29 @@ def _viterbi_minibatch_gb(
     tb_mot: np.ndarray,
     tb_alpha: np.ndarray,
     tb_score: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    compute_posteriors: bool,
+    fb_margin: float,
+    group_lse: np.ndarray,
+    fb_alpha_q: np.ndarray,
+    fb_alpha_a: np.ndarray,
+    fb_beta_q: np.ndarray,
+    fb_beta_a: np.ndarray,
+    fb_bg_q: np.ndarray,
+    fb_bg_a: np.ndarray,
+    fb_any_motif: np.ndarray,
+    tb_post: np.ndarray,
+    tb_occ: np.ndarray,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    int,
+]:
     """Consume SGEMM inner products with lazy branch-and-bound log_seq + shared Viterbi DP."""
     K = lengths.shape[0]
     G = unique_lengths.shape[0]
@@ -414,6 +469,8 @@ def _viterbi_minibatch_gb(
     out_mot = np.empty(cap, dtype=np.int64)
     out_alpha = np.empty(cap, dtype=np.float64)
     out_score = np.empty(cap, dtype=np.float64)
+    out_post = np.empty(cap if compute_posteriors else 1, dtype=np.float64)
+    out_occ = np.empty(cap if compute_posteriors else 1, dtype=np.float64)
     n_total_hits = 0
 
     log_bg_stay = log_aa if two_state_bg else log_stay
@@ -442,6 +499,9 @@ def _viterbi_minibatch_gb(
             for i in range(nv_g, N):
                 group_best_val[g, i] = neg_inf
                 group_best_motif[g, i] = -1
+            if compute_posteriors:
+                for i in range(N):
+                    group_lse[g, i] = neg_inf
 
         for row_idx in range(K):
             m = sgemm_motif_order[row_idx]
@@ -458,6 +518,7 @@ def _viterbi_minibatch_gb(
             mu_it2 = m_mu_inv_tau2[m]
             s_min_m = m_s_prec_min[m]
             lt_m = log_trans_eff[m]
+            stay_m = float(L) * log_bg_stay
 
             for start in range(n_valid):
                 c_pos = col_off + start
@@ -483,12 +544,20 @@ def _viterbi_minibatch_gb(
                 )
                 # Stage 1 exact upper bound: log Phi(z) <= 0 and log_pwms <= 0
                 attr_ub = bg_attr_win + p_const + 0.5 * alpha_map * alpha_map * inv_vp
-                if attr_ub + lt_m <= group_best_val[g, start]:
+                if compute_posteriors:
+                    ref_fb = (cs_bg_a[start + L] - cs_bg_a[start]) + stay_m
+                    gl_cur = group_lse[g, start]
+                    if gl_cur > ref_fb:
+                        ref_fb = gl_cur
+                    thresh = ref_fb - fb_margin
+                else:
+                    thresh = group_best_val[g, start]
+                if attr_ub + lt_m <= thresh:
                     continue
 
                 # Stage 2 exact truncated-normal CDF, then lazy PWM
                 attr_score = attr_ub + _log_norm_cdf(alpha_map * inv_svp)
-                if attr_score + lt_m <= group_best_val[g, start]:
+                if attr_score + lt_m <= thresh:
                     continue
 
                 if use_seq:
@@ -500,6 +569,8 @@ def _viterbi_minibatch_gb(
                     raw_score = attr_score
 
                 cand = raw_score + lt_m
+                if compute_posteriors and cand > thresh:
+                    group_lse[g, start] = _logaddexp(group_lse[g, start], cand)
                 if cand > group_best_val[g, start]:
                     group_best_val[g, start] = cand
                     group_best_raw[g, start] = raw_score
@@ -555,6 +626,53 @@ def _viterbi_minibatch_gb(
             tb_score,
         )
 
+        if compute_posteriors and n_found > 0:
+            if two_state_bg:
+                log_z = _fb_two_state_grouped(
+                    bg_quiet_mb[bi],
+                    bg_active_mb[bi],
+                    unique_lengths,
+                    group_lse,
+                    log_qq,
+                    log_qa,
+                    log_aq,
+                    log_aa,
+                    log_init_q,
+                    log_init_a,
+                    fb_alpha_q,
+                    fb_alpha_a,
+                    fb_beta_q,
+                    fb_beta_a,
+                    fb_bg_q,
+                    fb_bg_a,
+                    fb_any_motif,
+                )
+            else:
+                log_z = _fb_single_grouped(
+                    bg_active_mb[bi],
+                    unique_lengths,
+                    group_lse,
+                    log_stay,
+                    fb_alpha_a,
+                    fb_beta_a,
+                    fb_bg_a,
+                    fb_any_motif,
+                )
+            _score_hits_posteriors(
+                tb_starts,
+                tb_ends,
+                tb_mot,
+                tb_score,
+                n_found,
+                log_trans_eff,
+                fb_alpha_a,
+                fb_beta_a,
+                log_z,
+                fb_any_motif,
+                tb_post,
+                tb_occ,
+            )
+
         # Append in ascending start order (reverse traceback)
         if n_total_hits + n_found > cap:
             new_cap = max(cap * 2, n_total_hits + n_found)
@@ -578,6 +696,12 @@ def _viterbi_minibatch_gb(
                 n_al,
                 n_sc,
             )
+            if compute_posteriors:
+                n_po = np.empty(new_cap, dtype=np.float64)
+                n_oc = np.empty(new_cap, dtype=np.float64)
+                n_po[:n_total_hits] = out_post[:n_total_hits]
+                n_oc[:n_total_hits] = out_occ[:n_total_hits]
+                out_post, out_occ = n_po, n_oc
             cap = new_cap
 
         for k in range(n_found - 1, -1, -1):
@@ -587,9 +711,22 @@ def _viterbi_minibatch_gb(
             out_mot[n_total_hits] = tb_mot[k]
             out_alpha[n_total_hits] = tb_alpha[k]
             out_score[n_total_hits] = tb_score[k]
+            if compute_posteriors:
+                out_post[n_total_hits] = tb_post[k]
+                out_occ[n_total_hits] = tb_occ[k]
             n_total_hits += 1
 
-    return out_seq, out_start, out_end, out_mot, out_alpha, out_score, n_total_hits
+    return (
+        out_seq,
+        out_start,
+        out_end,
+        out_mot,
+        out_alpha,
+        out_score,
+        out_post,
+        out_occ,
+        n_total_hits,
+    )
 
 
 def annotate_batch_gaussian_bayes(
@@ -620,6 +757,7 @@ def annotate_batch_gaussian_bayes(
     n_workers: int,
     chunk_size: int,
     progress_cb: Callable[[int], None] | None,
+    compute_posteriors: bool = False,
 ) -> list[tuple[str, list[Annotation]]]:
     """Run the fused zero-GIL ``gaussian_bayes`` minibatch SGEMM + Viterbi decoder."""
     K = len(motifs)
@@ -677,9 +815,10 @@ def annotate_batch_gaussian_bayes(
     m_bg_norm_win = params.lengths.astype(np.float64) * bg_const_active
 
     # Precompute exact per-motif lower bound on s_prec so windows that cannot beat the
-    # background stay score even under maximum sequence LLR are skipped in one compare.
+    # background stay score (minus fb_margin when posteriors are requested) are skipped.
     log_bg_stay = log_aa if two_state_bg else params.log_stay
     min_bg_log = float(np.min(bg_log_freqs)) if use_seq else 0.0
+    fb_margin = _FB_PRUNE_MARGIN if compute_posteriors else 0.0
     m_s_prec_min = np.full(K, -np.inf, dtype=np.float64)
     if not allow_neg:
         for m in range(K):
@@ -695,6 +834,7 @@ def annotate_batch_gaussian_bayes(
                 L_m * (log_bg_stay + float(seq_weight) * min_bg_log)
                 - float(m_prior_const[m])
                 - float(log_trans_eff[m])
+                - fb_margin
             )
             if r_m > 0.0:
                 s_bg = math.sqrt(2.0 * r_m * float(m_inv_v_post[m])) - float(m_mu_inv_tau2[m])
@@ -720,7 +860,16 @@ def annotate_batch_gaussian_bayes(
     def _decode_chunk_fused(start_i: int, end_i: int) -> list[tuple[str, list[Annotation]]]:
         bufs: _MinibatchBuffers | None = getattr(tls_mb, "bufs", None)
         if bufs is None:
-            bufs = _MinibatchBuffers.allocate(mb_size, N, K, G, max_L, use_hyp, use_proj)
+            bufs = _MinibatchBuffers.allocate(
+                mb_size,
+                N,
+                K,
+                G,
+                max_L,
+                use_hyp,
+                use_proj,
+                compute_posteriors=compute_posteriors,
+            )
             tls_mb.bufs = bufs
         chunk_lists: list[list[Annotation]] = [[] for _ in range(end_i - start_i)]
         pos = start_i
@@ -798,7 +947,7 @@ def annotate_batch_gaussian_bayes(
                 if use_proj:
                     np.matmul(W_p, X_p[:D_b], out=ip_v[k0:k1])
 
-            o_seq, o_st, o_en, o_mo, o_al, o_sc, n_h = _viterbi_minibatch_gb(
+            o_seq, o_st, o_en, o_mo, o_al, o_sc, o_po, o_oc, n_h = _viterbi_minibatch_gb(
                 ih_v,
                 ip_v,
                 bufs.base_mb,
@@ -853,6 +1002,18 @@ def annotate_batch_gaussian_bayes(
                 bufs.tb_mo,
                 bufs.tb_al,
                 bufs.tb_sc,
+                compute_posteriors,
+                fb_margin,
+                bufs.gb_lse,
+                bufs.fb_alpha_q,
+                bufs.fb_alpha_a,
+                bufs.fb_beta_q,
+                bufs.fb_beta_a,
+                bufs.fb_bg_q,
+                bufs.fb_bg_a,
+                bufs.fb_any_motif,
+                bufs.tb_po,
+                bufs.tb_oc,
             )
             for h_i in range(n_h):
                 rel = int(o_seq[h_i]) - start_i
@@ -865,6 +1026,8 @@ def annotate_batch_gaussian_bayes(
                         alpha=float(o_al[h_i]),
                         log_score=float(o_sc[h_i]),
                         strand=motif_strands[m_i],
+                        posterior_prob=float(o_po[h_i]) if compute_posteriors else None,
+                        motif_occupancy=float(o_oc[h_i]) if compute_posteriors else None,
                     )
                 )
             pos += B

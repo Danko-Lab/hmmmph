@@ -12,9 +12,8 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 - **Additional motif & attribution input formats**
   - Support loading curated motifs from MEME, JASPAR, PFM/CWM TSVs, and Fi-NeMo `motif_data.tsv` files in addition to TF-MoDISco HDF5.
   - Support a motif curation/mapping file to include, exclude, rename, or group motifs (e.g., attaching Tomtom database names to TF-MoDISco pattern IDs in both annotations and reports).
-- **Forward–backward posterior decoding**
-  - Implement semi-Markov forward–backward inference to compute per-hit posterior probabilities and top-2 motif ambiguity ratios (soft confidence scores complementing Viterbi `log_score` and `alpha`).
-  - Enable optional EM refinement of transition priors and background variance scales on unlabeled datasets without TF-MoDISco seqlet windows.
+- **Optional transition-prior EM for unlabeled motif libraries**
+  - Building on exact semi-Markov forward–backward inference (implemented via `--posteriors` and `ViterbiDecoder.forward_backward`), enable optional transition-prior-only EM refinement of motif entry probabilities and quiet/active background transitions when transferring curated MEME/JASPAR motif libraries onto datasets without TF-MoDISco seqlet windows.
 - **Cross-assay validation & calibration presets**
   - Benchmark and document recommended settings across additional sequence-to-function assays and models beyond PRO-cap BPNet — including ATAC-seq / ChromBPNet, ChIP-nexus / ChIP-seq BPNet, ProCapNet, ReporterNet, Cherimoya, DNase-seq, and RNA-binding / splicing models.
 

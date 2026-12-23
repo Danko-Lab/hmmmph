@@ -8,6 +8,7 @@ from hmmmph.viterbi.dp import (
     _viterbi_dp_two_state,
     _viterbi_dp_two_state_grouped,
 )
+from hmmmph.viterbi.forward_backward import ForwardBackwardResult
 from hmmmph.viterbi.params import (
     VALID_BACKGROUND_MODELS,
     ViterbiDecoderParams,
@@ -22,6 +23,7 @@ __all__ = [
     "_viterbi_dp_grouped",
     "_viterbi_dp_two_state",
     "_viterbi_dp_two_state_grouped",
+    "ForwardBackwardResult",
     "VALID_BACKGROUND_MODELS",
     "ViterbiDecoder",
     "ViterbiDecoderParams",

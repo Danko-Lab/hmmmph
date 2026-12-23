@@ -417,6 +417,26 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
             "'any_overlap' (0%% genome-wide overlap), or 'none'."
         ),
     )
+    ann.add_argument(
+        "--posteriors",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Compute exact semi-Markov forward–backward posterior probabilities "
+            "(posterior_prob and motif_occupancy) for every called hit and append "
+            "them to the output TSVs."
+        ),
+    )
+    ann.add_argument(
+        "--min-posterior",
+        type=float,
+        default=0.0,
+        metavar="PROB",
+        help=(
+            "Minimum exact hit posterior probability in [0, 1] required to retain a "
+            "called motif instance. Values > 0 automatically enable --posteriors."
+        ),
+    )
 
 
 def _filter_motifs(
@@ -558,6 +578,10 @@ def _run_annotate(args: argparse.Namespace) -> None:
     output_genomic = getattr(args, "output_genomic", None)
     output_bed = getattr(args, "output_bed", None)
     dedup_mode = getattr(args, "deduplicate", "exact")
+    min_posterior = float(getattr(args, "min_posterior", 0.0))
+    if not (0.0 <= min_posterior <= 1.0):
+        raise ValueError(f"--min-posterior must be in [0, 1]; got {min_posterior}")
+    compute_posteriors = bool(getattr(args, "posteriors", False)) or min_posterior > 0.0
 
     has_npz = args.attr is not None or args.ohe is not None
     has_bw = attr_bw is not None or fasta is not None
@@ -816,7 +840,21 @@ def _run_annotate(args: argparse.Namespace) -> None:
             n_workers=args.workers,
             chunk_size=args.chunk_size,
             progress_cb=pbar.update,
+            compute_posteriors=compute_posteriors,
         )
+
+    if min_posterior > 0.0:
+        results = [
+            (
+                sid,
+                [
+                    a
+                    for a in anns
+                    if a.posterior_prob is not None and a.posterior_prob >= min_posterior
+                ],
+            )
+            for sid, anns in results
+        ]
 
     if verbose:
         total_anns = sum(len(a) for _, a in results)
@@ -831,7 +869,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     t_write = time.perf_counter()
     _log_step(verbose, f"Writing {args.output} ...")
-    write_annotations(args.output, results)
+    write_annotations(args.output, results, include_posteriors=compute_posteriors)
 
     if output_genomic is not None or output_bed is not None:
         if regions_npz is not None:
@@ -875,7 +913,9 @@ def _run_annotate(args: argparse.Namespace) -> None:
         )
         if output_genomic is not None:
             _log_step(verbose, f"Writing {output_genomic} ...")
-            write_genomic_hits_tsv(output_genomic, genomic_hits)
+            write_genomic_hits_tsv(
+                output_genomic, genomic_hits, include_posteriors=compute_posteriors
+            )
         if output_bed is not None:
             _log_step(verbose, f"Writing {output_bed} ...")
             write_genomic_hits_bed(output_bed, genomic_hits)
