@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.0] - 2026-12-23
 
 ### Added
-- **Sub-window TF-MoDISco seqlet alignment in `hmmmph report`**:
+- **Sub-window TF-MoDISco seqlet alignment in `hmmmph report`** ([#13](https://github.com/Danko-Lab/hmmmph/pull/13)):
   - Added `--seqlet-offset` and `--seqlet-window` to `hmmmph report` / `write_report` (and `seqlet_offset` / `max_len` to `load_seqlet_intervals`) for native seqlet-recall alignment on ENCODE GRAMMAR ChromBPNet (500 bp seqlets) and BPNet TF ChIP-seq (400 bp seqlets) inside 1,000 bp peak windows.
 - **Redesigned semi-Markov HMM emission & calibration engine** ([#2](https://github.com/Danko-Lab/hmmmph/pull/2)):
   - Forward and reverse-complement motif states (`--revcomp` / `--no-revcomp`, enabled by default).
