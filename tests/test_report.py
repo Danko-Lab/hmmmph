@@ -722,3 +722,119 @@ class TestMetaplotAndFinemoReport:
                 attr_bw=bw_path,
                 fasta_path=fa_path,
             )
+
+    def test_report_seqlet_offset_and_seqlet_window(self, tmp_path):
+        import csv
+
+        from hmmmph.cli import _build_parser, _run_report
+        from hmmmph.io import load_seqlet_intervals
+
+        # Simulate ENCODE GRAMMAR layout: 100 bp evaluated peaks with seqlets from
+        # centered 40 bp MoDISco window -> expected offset = (100 - 40) // 2 = 30.
+        L = 4
+        N = 100
+        h5_path = tmp_path / "motifs.h5"
+        with h5py.File(h5_path, "w") as f:
+            p0 = f.create_group("pos_patterns").create_group("pattern_0")
+            pwm = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=float)
+            cwm = pwm * 1.0
+            p0.create_dataset("sequence", data=pwm)
+            p0.create_dataset("hypothetical_contribs", data=cwm)
+            p0.create_dataset("contrib_scores", data=cwm)
+            sq = p0.create_group("seqlets")
+            # Seqlet at [10, 14) in 40 bp window -> [40, 44) in 100 bp peak window
+            sq.create_dataset("example_idx", data=np.array([0, 1], dtype=np.int64))
+            sq.create_dataset("start", data=np.array([10, 10], dtype=np.int64))
+            sq.create_dataset("end", data=np.array([14, 14], dtype=np.int64))
+            sq.create_dataset("is_revcomp", data=np.array([False, False], dtype=bool))
+
+        shifted = load_seqlet_intervals(h5_path, seqlet_offset=30, max_len=N)
+        assert [(s.start, s.end) for s in shifted] == [(40, 44), (40, 44)]
+        clipped = load_seqlet_intervals(h5_path, seqlet_offset=95, max_len=N)
+        assert clipped == []
+
+        ohe = np.zeros((2, 4, N), dtype=np.float32)
+        ohe[:, 0, :] = 1.0
+        for s_i in range(2):
+            for j in range(L):
+                ohe[s_i, :, 40 + j] = 0.0
+                ohe[s_i, j, 40 + j] = 1.0
+        attr = np.zeros((2, 4, N), dtype=np.float32)
+        attr[:, :, 40:44] = cwm.T.astype(np.float32)
+        ohe_path = tmp_path / "ohe.npz"
+        attr_path = tmp_path / "attr.npz"
+        np.savez(ohe_path, arr_0=ohe)
+        np.savez(attr_path, arr_0=attr)
+
+        tsv_path = tmp_path / "hits.tsv"
+        tsv_path.write_text(
+            "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n"
+            "0\tpos_pattern_0\t+\t40\t44\t1.0\t5.0\n"
+            "1\tpos_pattern_0\t+\t40\t44\t1.0\t5.0\n"
+        )
+
+        # Without offset, seqlets at [10, 14) do not match hits at [40, 44) -> 0.0 recall
+        tsv_no = tmp_path / "tsvs_no"
+        write_report(
+            tsv_path,
+            h5_path,
+            tmp_path / "rep_no.html",
+            attr_path=attr_path,
+            ohe_path=ohe_path,
+            tsv_dir=tsv_no,
+        )
+        with (tsv_no / "motif_report.tsv").open() as fh:
+            assert float(next(csv.DictReader(fh, delimiter="\t"))["seqlet_recall"]) == 0.0
+
+        # With --seqlet-window 40 via CLI -> offset = (100 - 40)//2 = 30 -> 1.0 recall
+        tsv_win = tmp_path / "tsvs_win"
+        args = _build_parser().parse_args(
+            [
+                "report",
+                "--annotations",
+                str(tsv_path),
+                "--motifs",
+                str(h5_path),
+                "--attr",
+                str(attr_path),
+                "--ohe",
+                str(ohe_path),
+                "--seqlet-window",
+                "40",
+                "--tsv-dir",
+                str(tsv_win),
+                "--output",
+                str(tmp_path / "rep_win.html"),
+            ]
+        )
+        assert args.seqlet_window == 40
+        assert args.seqlet_offset is None
+        _run_report(args)
+        with (tsv_win / "motif_report.tsv").open() as fh:
+            assert float(next(csv.DictReader(fh, delimiter="\t"))["seqlet_recall"]) == 1.0
+
+        # Explicit seqlet_offset=30 matches identically
+        tsv_off = tmp_path / "tsvs_off"
+        write_report(
+            tsv_path,
+            h5_path,
+            tmp_path / "rep_off.html",
+            attr_path=attr_path,
+            ohe_path=ohe_path,
+            seqlet_offset=30,
+            tsv_dir=tsv_off,
+        )
+        with (tsv_off / "motif_report.tsv").open() as fh:
+            assert float(next(csv.DictReader(fh, delimiter="\t"))["seqlet_recall"]) == 1.0
+
+        # Passing both seqlet_offset and seqlet_window raises ValueError
+        with pytest.raises(ValueError, match="not both"):
+            write_report(
+                tsv_path,
+                h5_path,
+                tmp_path / "err2.html",
+                attr_path=attr_path,
+                ohe_path=ohe_path,
+                seqlet_offset=30,
+                seqlet_window=40,
+            )

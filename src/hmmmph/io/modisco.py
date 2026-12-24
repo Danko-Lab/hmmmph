@@ -246,12 +246,19 @@ def load_seqlet_intervals(
     pattern_groups: tuple[str, ...] = ("pos_patterns", "neg_patterns"),
     trim_spans: dict[str, tuple[int, int]] | None = None,
     allowed_seq_ids: set[str] | None = None,
+    *,
+    seqlet_offset: int = 0,
+    max_len: int | None = None,
 ) -> list[SeqletInterval]:
     """Load TFModisco seqlet genomic/sequence intervals from an H5 file.
 
     When *trim_spans* is provided (mapping ``motif_name -> (trim_start, trim_end)``
     within the untrimmed pattern), each seqlet's coordinates are cropped to the
     exact trimmed core span, accounting for ``is_revcomp`` orientation.
+    *seqlet_offset* shifts loaded coordinates into the decoded sequence window
+    (e.g., ``+250`` for 500 bp ChromBPNet seqlets inside 1,000 bp peaks, or
+    ``+300`` for 400 bp BPNet ChIP-seq seqlets), dropping any out-of-bounds
+    intervals when *max_len* is specified.
     """
     intervals: list[SeqletInterval] = []
     for _, _, name, p in _iter_h5_patterns(h5_path, pattern_groups):
@@ -284,7 +291,12 @@ def load_seqlet_intervals(
                     core_e = s_i + te
             else:
                 core_s, core_e = s_i, e_i
-            if core_e <= core_s:
+            if seqlet_offset != 0:
+                core_s += seqlet_offset
+                core_e += seqlet_offset
+            if core_s < 0 or core_e <= core_s:
+                continue
+            if max_len is not None and core_e > max_len:
                 continue
             intervals.append(
                 SeqletInterval(
