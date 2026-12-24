@@ -150,14 +150,14 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--stream-batch-size",
         type=_non_negative_int,
-        default=None,
+        default=0,
         metavar="N",
         help=(
             "Out-of-core I/O batch size (number of sequences held in RAM at once while "
             "streaming .npz or BigWig inputs and writing --output incrementally with exact "
-            "zero-drift calibration). Default: auto-sized to ~128 MiB/batch for BigWig "
-            "(32,768 seqs at 1 kb) and ~256 MiB/batch for .npz (65,536 in projected mode; "
-            "16,384 in hybrid/hypothetical). Pass 0 to load all sequences into memory."
+            "zero-drift calibration). Default: 0 (load all sequences into memory for minimum "
+            "single-pass runtime). Pass e.g. 65536 (~1.1 GiB RSS) or 16384 (~0.6 GiB RSS) "
+            "for genome-scale (>300k–3M regions) or memory-constrained runs."
         ),
     )
 
@@ -596,29 +596,6 @@ def _calibrate_emission_params(
     )
 
 
-_STREAM_TARGET_BYTES_NPZ = 256 * 1024 * 1024
-_STREAM_TARGET_BYTES_BW = 128 * 1024 * 1024
-
-
-def _resolve_stream_batch_size(
-    stream_batch_size: int | None,
-    seq_len: int,
-    use_compact_proj: bool,
-    *,
-    is_bigwig: bool = False,
-) -> int | None:
-    """Resolve effective out-of-core I/O batch size (``None`` disables streaming)."""
-    if stream_batch_size is not None:
-        return None if stream_batch_size == 0 else int(stream_batch_size)
-    target_bytes = _STREAM_TARGET_BYTES_BW if is_bigwig else _STREAM_TARGET_BYTES_NPZ
-    bytes_per_seq = max(1, int(seq_len)) * (4 if use_compact_proj else 16)
-    raw = target_bytes // bytes_per_seq
-    if raw < 1024:
-        return 1024
-    aligned = (raw // 1024) * 1024
-    return max(1024, min(65536, aligned))
-
-
 def _prepend_first_batch(
     first_batch: AttributionBatch,
     rest: Iterator[AttributionBatch],
@@ -700,11 +677,14 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     t0 = time.perf_counter()
     use_compact_proj = args.attr_mode == "projected" and args.emission_model != "gaussian"
-    stream_batch_size_arg = getattr(args, "stream_batch_size", None)
+    stream_batch_size_arg = int(getattr(args, "stream_batch_size", 0) or 0)
+    eff_batch_size = stream_batch_size_arg if stream_batch_size_arg > 0 else None
     bw_region_intervals: dict[str, tuple[str, int]] | None = None
     bw_window_len: int | None = None
     bw_crop_offset: int | None = None
     fasta_index: dict[str, tuple[int, int, int, int]] | None = None
+    n_total = 0
+    seq_len = 0
 
     if has_bw:
         assert attr_bw is not None and fasta is not None
@@ -715,40 +695,24 @@ def _run_annotate(args: argparse.Namespace) -> None:
             crop_width=args.crop_width,
             crop_offset=crop_offset_arg,
         )
-        n_total = len(
-            _select_bigwig_sids(
-                bw_region_intervals, indices=indices, max_examples=args.max_sequences
-            )
-        )
-        seq_len = bw_window_len
         fasta_index = load_fasta_index(fasta)
-    else:
+        if eff_batch_size is not None:
+            n_total = len(
+                _select_bigwig_sids(
+                    bw_region_intervals, indices=indices, max_examples=args.max_sequences
+                )
+            )
+            seq_len = bw_window_len
+    elif eff_batch_size is not None and indices is None:
         assert args.attr is not None and args.ohe is not None
         shape_a = peek_npz_shape(args.attr)
         if len(shape_a) == 3:
             n_raw, _, raw_len = shape_a
-            if indices is not None:
-                idx_arr = np.asarray(indices)
-                n_avail = (
-                    int(np.count_nonzero(idx_arr))
-                    if idx_arr.dtype == np.bool_
-                    else int(idx_arr.size)
-                )
-            else:
-                n_avail = n_raw
             n_total = (
-                n_avail
-                if args.max_sequences is None
-                else min(n_avail, max(0, int(args.max_sequences)))
+                n_raw if args.max_sequences is None else min(n_raw, max(0, int(args.max_sequences)))
             )
             _, seq_len = _resolve_crop_bounds(raw_len, args.crop_width)
-        else:
-            n_total = 0
-            seq_len = 0
 
-    eff_batch_size = _resolve_stream_batch_size(
-        stream_batch_size_arg, seq_len, use_compact_proj, is_bigwig=has_bw
-    )
     streaming = (
         eff_batch_size is not None
         and n_total > eff_batch_size

@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Out-of-core streaming annotation (`--stream-batch-size`)**:
   - Added streaming batch iterators `iter_attribution_batches` (`.npz`) and `iter_attribution_batches_from_bigwig` (reusing open FASTA index and `figwig.BigWigReader` handles), plus exact 0-ULP out-of-core calibration samplers `sample_calibration_from_npz` and `sample_calibration_from_bigwig`.
   - Added incremental TSV writer `AnnotationWriter`, streaming genomic projection/deduplication collector `GenomicHitCollector`, and `ViterbiDecoder.annotate_batches`.
-  - Wired automatic out-of-core streaming into `hmmmph annotate` via `--stream-batch-size` (default: auto-sized to ~128 MiB/batch for BigWig and ~256 MiB/batch for `.npz`; pass `0` to disable), keeping peak RSS under 1 GiB across 270k-peak ATAC-seq and 56k-peak `hybrid` `.npz` datasets with **byte-for-byte identical outputs** (zero drift).
+  - Wired opt-in out-of-core streaming into `hmmmph annotate` via `--stream-batch-size N` (default `0`: single-pass in-memory for minimum runtime), cutting peak RSS up to 5.2× on 270k-peak ATAC-seq (`3,175 MiB → 614 MiB` at `16,384`) and 1.5× on 56k-peak `hybrid` `.npz` with **byte-for-byte identical outputs** (zero drift).
 
 ## [0.1.0] - 2026-12-23
 

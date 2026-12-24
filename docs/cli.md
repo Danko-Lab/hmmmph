@@ -80,7 +80,7 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--crop-width W` | `None` | Central crop width (e.g., `1000` for 2,114 bp BPNet windows matching TF-MoDISco seqlets). |
 | `--workers N` | `1` | Shared-memory worker threads (GIL-free Numba + single-threaded OpenBLAS per worker). |
 | `--chunk-size N` | `None` (auto) | Sequences per worker task (auto-sized `32–256` when `--workers > 1` for minibatch SGEMM and load balancing). |
-| `--stream-batch-size N` | `None` (auto) | Out-of-core I/O batch size (sequences held in RAM at once while streaming `.npz` or BigWig inputs and writing `--output` incrementally with exact zero-drift calibration). Auto-sized to ~128 MiB/batch for BigWig (`32,768` seqs at 1 kb) and ~256 MiB/batch for `.npz` (`65,536` in `projected` mode; `16,384` in `hybrid`/`hypothetical`). Pass `0` to load all sequences into memory. |
+| `--stream-batch-size N` | `0` (disabled) | Opt-in out-of-core I/O batch size (sequences held in RAM at once while streaming `.npz` or BigWig inputs and writing `--output` incrementally with exact zero-drift calibration). Default `0` loads all sequences into memory for minimum single-pass runtime; pass e.g. `65536` (~1.1 GiB RSS) or `16384` (~0.6 GiB RSS) for genome-scale (>300k–3M regions) or memory-constrained runs. |
 | `--verbose` | `False` | Print progress bar, stage timings, and peak RSS. |
 
 ### Emission, Background & Transition Model

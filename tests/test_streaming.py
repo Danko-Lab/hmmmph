@@ -30,7 +30,6 @@ from hmmmph import (
     write_annotations,
 )
 from hmmmph.cli import _build_parser, _run_annotate
-from hmmmph.cli.annotate import _resolve_stream_batch_size
 from hmmmph.io import (
     GenomicHitCollector,
     peek_npz_shape,
@@ -408,19 +407,14 @@ class TestIncrementalWritersAndDecoder:
         assert streamed == expected
 
 
-class TestStreamingHelpers:
-    def test_resolve_stream_batch_size(self):
-        assert _resolve_stream_batch_size(0, 1000, True) is None
-        assert _resolve_stream_batch_size(4096, 1000, True) == 4096
-        assert _resolve_stream_batch_size(None, 1000, True, is_bigwig=False) == 65536
-        assert _resolve_stream_batch_size(None, 1000, True, is_bigwig=True) == 32768
-        assert _resolve_stream_batch_size(None, 1000, False, is_bigwig=False) == 16384
-        assert _resolve_stream_batch_size(None, 2114, True, is_bigwig=False) < 65536
-        assert _resolve_stream_batch_size(None, 2114, True, is_bigwig=True) < 32768
-        assert _resolve_stream_batch_size(None, 10000, True) < 10000
-
-
 class TestCliStreamingZeroDrift:
+    def test_default_stream_batch_size_is_zero(self):
+        parser = _build_parser()
+        args = parser.parse_args(
+            ["annotate", "--motifs", "m.h5", "--attr", "a.npz", "--ohe", "o.npz", "--output", "x"]
+        )
+        assert args.stream_batch_size == 0
+
     @pytest.mark.parametrize("compressed", [False, True])
     @pytest.mark.parametrize("attr_mode", ["projected", "hybrid"])
     def test_cli_annotate_streaming_npz_zero_drift(self, tmp_path, compressed, attr_mode):
