@@ -1,7 +1,8 @@
-"""Tests for out-of-core streaming I/O, incremental writers, and CLI streaming annotation."""
+"""Tests for out-of-core streaming I/O, exact calibration, writers, and CLI streaming."""
 
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 
 import h5py
@@ -16,6 +17,7 @@ from hmmmph import (
     Motif,
     ViterbiDecoder,
     deduplicate_genomic_hits,
+    estimate_bg_freqs,
     iter_attribution_batches,
     iter_attribution_batches_from_bigwig,
     load_annotations,
@@ -23,15 +25,17 @@ from hmmmph import (
     load_attribution_batch_from_bigwig,
     load_fasta_index,
     project_annotations_to_genome,
+    sample_bg_windows,
+    sample_projected_bg_windows,
     write_annotations,
 )
 from hmmmph.cli import _build_parser, _run_annotate
-from hmmmph.cli.annotate import _resolve_stream_batch_size, _stratified_block_ranges
+from hmmmph.cli.annotate import _resolve_stream_batch_size
 from hmmmph.io import (
     GenomicHitCollector,
-    is_npz_seekable,
     peek_npz_shape,
-    sample_attribution_batch_npz,
+    sample_calibration_from_bigwig,
+    sample_calibration_from_npz,
 )
 
 
@@ -122,7 +126,6 @@ class TestNpzStreaming:
         saver(p_ohe, ohe)
 
         assert peek_npz_shape(p_attr) == (n, 4, N)
-        assert is_npz_seekable(p_attr) is (not compressed)
 
         full = load_attribution_batch(
             p_attr,
@@ -173,37 +176,46 @@ class TestNpzStreaming:
         with pytest.raises(ValueError, match="batch_size"):
             list(iter_attribution_batches(p_attr, p_ohe, batch_size=0))
 
+    @pytest.mark.parametrize("compressed", [False, True])
     @pytest.mark.parametrize("projected_only", [True, False])
-    def test_sample_attribution_batch_npz_seekable(self, tmp_path, projected_only):
+    @pytest.mark.parametrize("compute_bg_freqs", [True, False])
+    def test_sample_calibration_from_npz_bit_exact(
+        self, tmp_path, compressed, projected_only, compute_bg_freqs
+    ):
         rng = np.random.default_rng(13)
         n, N = 40, 48
-        attr = rng.normal(size=(n, 4, N)).astype(np.float32)
+        # Use float16 source to confirm float32-cast parity with load_attribution_batch
+        attr = rng.normal(size=(n, 4, N)).astype(np.float16)
         ohe = np.zeros((n, 4, N), dtype=np.int8)
         ohe[np.arange(n)[:, None], rng.integers(0, 4, size=(n, N)), np.arange(N)[None, :]] = 1
         p_attr = tmp_path / "attr.npz"
         p_ohe = tmp_path / "ohe.npz"
-        np.savez(p_attr, attr)
-        np.savez(p_ohe, ohe)
+        saver = np.savez_compressed if compressed else np.savez
+        saver(p_attr, attr)
+        saver(p_ohe, ohe)
 
-        ranges = [(0, 4), (15, 20), (35, 40)]
-        expected_idx = np.array([0, 1, 2, 3, 15, 16, 17, 18, 19, 35, 36, 37, 38, 39])
-        expected = load_attribution_batch(
-            p_attr, p_ohe, indices=expected_idx, crop_width=32, projected_only=projected_only
+        full = load_attribution_batch(
+            p_attr, p_ohe, crop_width=32, warn_projected=False, projected_only=projected_only
         )
-        sampled = sample_attribution_batch_npz(
-            p_attr, p_ohe, ranges, crop_width=32, chunk_rows=3, projected_only=projected_only
+        exp_bg = sample_bg_windows(full, max_windows=200, seed=0)
+        exp_proj = sample_projected_bg_windows(full, max_windows=200, seed=0)
+        exp_freqs = (
+            estimate_bg_freqs(full) if compute_bg_freqs else np.full(4, 0.25, dtype=np.float64)
         )
-        assert sampled.sequence_ids == expected.sequence_ids
-        np.testing.assert_array_equal(sampled.packed_bases, expected.packed_bases)
-        np.testing.assert_array_equal(sampled.attributions, expected.attributions)
 
-        # Compressed archive is rejected by sample_attribution_batch_npz
-        p_attr_c = tmp_path / "attr_c.npz"
-        p_ohe_c = tmp_path / "ohe_c.npz"
-        np.savez_compressed(p_attr_c, attr)
-        np.savez_compressed(p_ohe_c, ohe)
-        with pytest.raises(ValueError, match="ZIP_STORED"):
-            sample_attribution_batch_npz(p_attr_c, p_ohe_c, ranges)
+        got_bg, got_proj, got_freqs = sample_calibration_from_npz(
+            p_attr,
+            p_ohe,
+            crop_width=32,
+            max_windows=200,
+            seed=0,
+            chunk_rows=7,
+            projected_only=projected_only,
+            compute_bg_freqs=compute_bg_freqs,
+        )
+        np.testing.assert_array_equal(got_bg[0], exp_bg[0])
+        np.testing.assert_array_equal(got_proj[0], exp_proj[0])
+        np.testing.assert_array_equal(got_freqs, exp_freqs)
 
 
 class TestBigWigStreaming:
@@ -255,6 +267,61 @@ class TestBigWigStreaming:
 
         with pytest.raises(ValueError, match="batch_size"):
             list(iter_attribution_batches_from_bigwig(bw, fa, regions, window_len=36, batch_size=0))
+
+    @pytest.mark.parametrize("compute_bg_freqs", [True, False])
+    def test_sample_calibration_from_bigwig_bit_exact(self, tmp_path, compute_bg_freqs):
+        from figwig import write_bigwig
+
+        rng = np.random.default_rng(19)
+        chrom_len = 600
+        seq_list = ["ACGT"[int(i)] for i in rng.integers(0, 4, size=chrom_len)]
+        # Mix in N bases and lowercase letters to verify identical handling
+        seq_list[45] = "N"
+        seq_list[120] = "N"
+        seq_list[200] = "g"
+        seq = "".join(seq_list)
+        fa = tmp_path / "genome.fa"
+        fa.write_text(
+            ">chr1\n" + "\n".join(seq[i : i + 50] for i in range(0, chrom_len, 50)) + "\n"
+        )
+        track = rng.normal(0.0, 0.4, size=chrom_len).astype(np.float32)
+        bw = tmp_path / "contrib.bigWig"
+        write_bigwig(bw, {"chr1": chrom_len}, ["chr1"], [0], track[None, :], n_jobs=1)
+
+        # Include a clipped region extending past chrom_len and one starting < 0
+        regions = {"0": ("chr1", -10), "1": ("chr1", 30), "2": ("chr1", 100), "3": ("chr1", 575)}
+        fai = load_fasta_index(fa)
+        full = load_attribution_batch_from_bigwig(
+            bw,
+            fa,
+            regions,
+            window_len=40,
+            crop_offset=4,
+            n_jobs=1,
+            projected_only=True,
+            fasta_index=fai,
+        )
+        exp_bg = sample_bg_windows(full, max_windows=100, seed=0)
+        exp_proj = sample_projected_bg_windows(full, max_windows=100, seed=0)
+        exp_freqs = (
+            estimate_bg_freqs(full) if compute_bg_freqs else np.full(4, 0.25, dtype=np.float64)
+        )
+
+        got_bg, got_proj, got_freqs = sample_calibration_from_bigwig(
+            bw,
+            fa,
+            regions,
+            window_len=40,
+            crop_offset=4,
+            max_windows=100,
+            seed=0,
+            n_jobs=1,
+            compute_bg_freqs=compute_bg_freqs,
+            fasta_index=fai,
+        )
+        np.testing.assert_array_equal(got_bg[0], exp_bg[0])
+        np.testing.assert_array_equal(got_proj[0], exp_proj[0])
+        np.testing.assert_array_equal(got_freqs, exp_freqs)
 
 
 class TestIncrementalWritersAndDecoder:
@@ -345,31 +412,16 @@ class TestStreamingHelpers:
     def test_resolve_stream_batch_size(self):
         assert _resolve_stream_batch_size(0, 1000, True) is None
         assert _resolve_stream_batch_size(4096, 1000, True) == 4096
-        assert _resolve_stream_batch_size(None, 1000, True) == 32768
-        assert _resolve_stream_batch_size(None, 1000, False) == 8192
-        # Longer windows automatically scale down batch size to keep byte budget bounded
-        assert _resolve_stream_batch_size(None, 2114, True) < 32768
-        assert _resolve_stream_batch_size(None, 10000, True) < 5000
-
-    def test_stratified_block_ranges(self):
-        assert _stratified_block_ranges(0, 100) == []
-        assert _stratified_block_ranges(50, 0) == []
-        assert _stratified_block_ranges(50, 100) == [(0, 50)]
-
-        for n_total, target in [(100, 50), (1000, 128), (270_000, 16_384), (73, 17)]:
-            ranges = _stratified_block_ranges(n_total, target, n_blocks=64)
-            assert sum(e - s for s, e in ranges) == target
-            prev_e = -1
-            for s, e in ranges:
-                assert 0 <= s < e <= n_total
-                assert s >= prev_e
-                prev_e = e
+        assert _resolve_stream_batch_size(None, 1000, True) == 65536
+        assert _resolve_stream_batch_size(None, 1000, False) == 16384
+        assert _resolve_stream_batch_size(None, 2114, True) < 65536
+        assert _resolve_stream_batch_size(None, 10000, True) < 10000
 
 
-class TestCliStreamingEndToEnd:
+class TestCliStreamingZeroDrift:
     @pytest.mark.parametrize("compressed", [False, True])
     @pytest.mark.parametrize("attr_mode", ["projected", "hybrid"])
-    def test_cli_annotate_streaming_npz(self, tmp_path, compressed, attr_mode):
+    def test_cli_annotate_streaming_npz_zero_drift(self, tmp_path, compressed, attr_mode):
         motif = _make_motif(L=8, seed=5)
         h5 = tmp_path / "motifs.h5"
         _write_synthetic_h5(h5, [motif])
@@ -395,7 +447,6 @@ class TestCliStreamingEndToEnd:
             str(p_ohe),
             "--attr-mode",
             attr_mode,
-            "--uniform-bg-freqs",
             "--no-revcomp",
             "--workers",
             "2",
@@ -410,18 +461,11 @@ class TestCliStreamingEndToEnd:
             parser.parse_args([*common, "--stream-batch-size", "5", "--output", str(out_stream)])
         )
 
-        anns_full = load_annotations(out_full)
-        anns_stream = load_annotations(out_stream)
-        assert len(anns_full) == 18
-        assert len(anns_stream) == 18
-        for sid in anns_full:
-            assert len(anns_stream[sid]) == len(anns_full[sid]) == 1
-            assert anns_stream[sid][0].start == anns_full[sid][0].start
-            assert anns_stream[sid][0].end == anns_full[sid][0].end
-            assert anns_stream[sid][0].posterior_prob is not None
-            assert anns_stream[sid][0].motif_occupancy >= 0.5
+        # Zero output drift: byte-for-byte identical TSV
+        assert out_stream.read_text() == out_full.read_text()
+        assert len(load_annotations(out_stream)) == 18
 
-    def test_cli_annotate_streaming_bigwig_with_genomic_dedup(self, tmp_path):
+    def test_cli_annotate_streaming_bigwig_zero_drift(self, tmp_path):
         from figwig import write_bigwig
 
         motif = _make_motif(L=8, seed=8)
@@ -435,7 +479,6 @@ class TestCliStreamingEndToEnd:
 
         consensus = motif.pwm.argmax(axis=0)
         cwm_proj = motif.cwm_contrib
-        # Plant 12 motifs along chr1; include overlapping BED regions around several hits
         starts: list[int] = []
         for k in range(12):
             reg_s = 100 + k * 180
@@ -446,7 +489,7 @@ class TestCliStreamingEndToEnd:
                 track[plant + j] = float(3.0 * cwm_proj[b, j])
             starts.append(reg_s)
             if k % 3 == 0:
-                starts.append(reg_s + 10)  # overlapping window containing the exact same motif
+                starts.append(reg_s + 10)
 
         fa = tmp_path / "ref.fa"
         seq_str = "".join(seq_arr)
@@ -459,44 +502,69 @@ class TestCliStreamingEndToEnd:
         bed = tmp_path / "regions.bed"
         bed.write_text("".join(f"chr1\t{s}\t{s + 100}\tpk_{i}\n" for i, s in enumerate(starts)))
 
-        out_tsv = tmp_path / "stream_bw.tsv.gz"
-        out_genomic = tmp_path / "stream_genomic.tsv.gz"
-        out_bed = tmp_path / "stream_hits.bed.gz"
         parser = _build_parser()
+        common = [
+            "annotate",
+            "--motifs",
+            str(h5),
+            "--attr-bw",
+            str(bw),
+            "--fasta",
+            str(fa),
+            "--regions-bed",
+            str(bed),
+            "--deduplicate",
+            "exact",
+            "--no-revcomp",
+            "--workers",
+            "2",
+        ]
+
+        full_tsv = tmp_path / "full_bw.tsv.gz"
+        full_genomic = tmp_path / "full_genomic.tsv.gz"
+        full_bed = tmp_path / "full_hits.bed.gz"
+        stream_tsv = tmp_path / "stream_bw.tsv.gz"
+        stream_genomic = tmp_path / "stream_genomic.tsv.gz"
+        stream_bed = tmp_path / "stream_hits.bed.gz"
+
         _run_annotate(
             parser.parse_args(
                 [
-                    "annotate",
-                    "--motifs",
-                    str(h5),
-                    "--attr-bw",
-                    str(bw),
-                    "--fasta",
-                    str(fa),
-                    "--regions-bed",
-                    str(bed),
+                    *common,
+                    "--stream-batch-size",
+                    "0",
+                    "--output",
+                    str(full_tsv),
+                    "--output-genomic",
+                    str(full_genomic),
+                    "--output-bed",
+                    str(full_bed),
+                ]
+            )
+        )
+        _run_annotate(
+            parser.parse_args(
+                [
+                    *common,
                     "--stream-batch-size",
                     "4",
                     "--output",
-                    str(out_tsv),
+                    str(stream_tsv),
                     "--output-genomic",
-                    str(out_genomic),
+                    str(stream_genomic),
                     "--output-bed",
-                    str(out_bed),
-                    "--deduplicate",
-                    "exact",
-                    "--no-revcomp",
-                    "--workers",
-                    "2",
-                    "--verbose",
+                    str(stream_bed),
                 ]
             )
         )
 
-        peak_anns = load_annotations(out_tsv)
-        assert len(peak_anns) == len(starts)
-        genomic_anns = load_annotations(out_genomic)
-        # 4 overlapping duplicate windows should collapse to 12 unique genomic hits
-        n_genomic_hits = sum(len(v) for v in genomic_anns.values())
-        assert n_genomic_hits == 12
-        assert out_bed.exists() and out_bed.stat().st_size > 0
+        # Zero output drift across peak-local TSV, genomic TSV, and BED6
+        with gzip.open(full_tsv, "rt") as f1, gzip.open(stream_tsv, "rt") as f2:
+            assert f2.read() == f1.read()
+        with gzip.open(full_genomic, "rt") as f1, gzip.open(stream_genomic, "rt") as f2:
+            assert f2.read() == f1.read()
+        with gzip.open(full_bed, "rt") as f1, gzip.open(stream_bed, "rt") as f2:
+            assert f2.read() == f1.read()
+
+        assert len(load_annotations(stream_tsv)) == len(starts)
+        assert sum(len(v) for v in load_annotations(stream_genomic).values()) == 12

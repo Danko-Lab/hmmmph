@@ -154,17 +154,17 @@ Full-dataset `hmmmph report` (QC evaluation + empirical Hit CWMs + `figwig` BigW
 
 ### Out-of-Core Streaming Annotation (`--stream-batch-size`, End-to-End CLI on 8 CPUs)
 
-Measured on full-dataset end-to-end `hmmmph annotate` (I/O + calibration + decoding + TSV write):
+Measured on full-dataset end-to-end `hmmmph annotate` (I/O + exact calibration + decoding + TSV write):
 
-| Dataset (ENCODE ID) | Input / Mode | Setting | Wall Time | Peak RSS | Exact-Hit Jaccard vs. Full |
-| --- | --- | --- | ---: | ---: | ---: |
-| K562 ATAC-seq counts ([`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) / `ENCSR868FGK`, 269,718 peaks) | BigWig + FASTA (`projected`) | `--stream-batch-size 0` (in-memory) | `41.18s` | `3,176.6 MiB` | `1.0000` |
-| | | **Auto streaming (`32,768`, default)** | **`31.91s`** | **`786.6 MiB`** (**4.04× lower**) | **`0.9889`** |
-| | | `--stream-batch-size 16384` | **`32.72s`** | **`666.7 MiB`** (**4.76× lower**) | **`0.9889`** |
-| K562 PRO-cap count (`ENCSR220XSM`, 56,129 peaks) | `.npz` (`hybrid`) | `--stream-batch-size 0` (in-memory) | `19.67s` | `1,410.0 MiB` | `1.0000` |
-| | | **Auto streaming (`8,192`, default)** | **`18.36s`** | **`817.0 MiB`** (**1.73× lower**) | **`0.9931`** |
-| K562 PRO-cap count (`ENCSR220XSM`, 56,129 peaks) | `.npz` (`projected`) | `--stream-batch-size 0` (in-memory) | `14.51s` | `863.1 MiB` | `1.0000` |
-| | | **Auto streaming (`32,768`, default)** | **`14.02s`** | **`787.1 MiB`** | **`0.9788`** |
+| Dataset (ENCODE ID) | Input / Mode | Setting | Wall Time | Peak RSS | Parity vs. Full |
+| --- | --- | --- | ---: | ---: | :---: |
+| K562 ATAC-seq counts ([`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) / `ENCSR868FGK`, 269,718 peaks) | BigWig + FASTA (`projected`) | `--stream-batch-size 0` (in-memory) | `60.60s` | `3,175.6 MiB` | reference (`720,805` hits) |
+| | | **Auto streaming (`65,536`, default)** | **`38.97s`** (1.56× faster) | **`1,122.7 MiB`** (2.83× lower) | **byte-identical** (`1.0000`) |
+| | | `--stream-batch-size 16384` | **`42.07s`** (1.44× faster) | **`614.4 MiB`** (**5.17× lower**) | **byte-identical** (`1.0000`) |
+| K562 PRO-cap count (`ENCSR220XSM`, 56,129 peaks) | `.npz` (`hybrid`) | `--stream-batch-size 0` (in-memory) | `22.33s` | `1,422.1 MiB` | reference (`361,964` hits) |
+| | | **Auto streaming (`16,384`, default)** | `27.31s` | **`939.4 MiB`** (1.51× lower) | **byte-identical** (`1.0000`) |
+| K562 PRO-cap count (`ENCSR220XSM`, 56,129 peaks) | `.npz` (`projected`) | **Auto (`65,536`, single-pass)** | **`14.48s`** | **`856.8 MiB`** | reference (`251,405` hits) |
+| | | `--stream-batch-size 16384` | `22.93s` | **`700.4 MiB`** | **byte-identical** (`1.0000`) |
 
 Compared to the pre-optimization `ProcessPoolExecutor` + Matplotlib-logo baseline (`58s`/`138s` annotate, `71s`/`107s` report, `~4.3 GiB` RSS, `32 MB` profile HTML), decoding is **>15× faster** with **~4.5–5× lower peak RAM** and **~4.5× smaller HTML output**.
 

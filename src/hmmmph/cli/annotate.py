@@ -26,7 +26,6 @@ from hmmmph.io import (
     GenomicHitCollector,
     _resolve_crop_bounds,
     _select_bigwig_sids,
-    is_npz_seekable,
     iter_attribution_batches,
     iter_attribution_batches_from_bigwig,
     load_attribution_batch,
@@ -40,7 +39,8 @@ from hmmmph.io import (
     peek_npz_seq_len,
     peek_npz_shape,
     resolve_bigwig_region_layout,
-    sample_attribution_batch_npz,
+    sample_calibration_from_bigwig,
+    sample_calibration_from_npz,
     trim_motifs_by_contrib_scores,
     write_genomic_hits_bed,
     write_genomic_hits_tsv,
@@ -154,9 +154,10 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         metavar="N",
         help=(
             "Out-of-core I/O batch size (number of sequences held in RAM at once while "
-            "streaming .npz or BigWig inputs and writing --output incrementally). "
-            "Default: auto-sized to ~128 MiB per batch (32,768 seqs at 1 kb in projected "
-            "mode; 8,192 in hybrid/hypothetical). Pass 0 to load all sequences into memory."
+            "streaming .npz or BigWig inputs and writing --output incrementally with exact "
+            "zero-drift calibration). Default: auto-sized to ~256 MiB per batch (65,536 "
+            "seqs at 1 kb in projected mode; 16,384 in hybrid/hypothetical). Pass 0 to "
+            "load all sequences into memory."
         ),
     )
 
@@ -524,7 +525,7 @@ def _filter_motifs(
 
 def _calibrate_emission_params(
     args: argparse.Namespace,
-    attr_batch: AttributionBatch,
+    bg_proj_windows: list[np.ndarray],
     decode_motifs: list[Motif],
     calib_motifs: list[Motif],
     calib_windows: list[tuple[Motif, np.ndarray]],
@@ -554,7 +555,6 @@ def _calibrate_emission_params(
     prior_fit_mode = "log_normal" if args.emission_model == "student_t" else "normal"
     alpha_mu, alpha_sigma = fit_alpha_priors(calib_motifs, calib_windows, mode=prior_fit_mode)
     sigma2_dof3 = sigma2_raw * (4.0 / 3.0)
-    bg_proj_windows = sample_projected_bg_windows(attr_batch)
 
     active_bg_floor_frac = getattr(args, "active_bg_floor_frac", 0.25)
     if args.emission_model == "student_t" and args.background_model == "single":
@@ -596,8 +596,7 @@ def _calibrate_emission_params(
     )
 
 
-_STREAM_TARGET_BYTES = 128 * 1024 * 1024
-_CALIB_MAX_SEQUENCES = 16384
+_STREAM_TARGET_BYTES = 256 * 1024 * 1024
 
 
 def _resolve_stream_batch_size(
@@ -614,28 +613,6 @@ def _resolve_stream_batch_size(
         return 1024
     aligned = (raw // 1024) * 1024
     return max(1024, min(65536, aligned))
-
-
-def _stratified_block_ranges(
-    n_total: int,
-    target_n: int,
-    n_blocks: int = 64,
-) -> list[tuple[int, int]]:
-    """Return disjoint contiguous ``(start, end)`` ranges spanning ``[0, n_total)``."""
-    if n_total <= 0 or target_n <= 0:
-        return []
-    if target_n >= n_total:
-        return [(0, n_total)]
-    nb = min(max(1, int(n_blocks)), target_n)
-    q_n, r_n = divmod(n_total, nb)
-    q_t, r_t = divmod(target_n, nb)
-    ranges: list[tuple[int, int]] = []
-    for k in range(nb):
-        start = k * q_n + min(k, r_n)
-        take = q_t + (1 if k < r_t else 0)
-        if take > 0:
-            ranges.append((start, start + take))
-    return ranges
 
 
 def _prepend_first_batch(
@@ -724,7 +701,6 @@ def _run_annotate(args: argparse.Namespace) -> None:
     bw_window_len: int | None = None
     bw_crop_offset: int | None = None
     fasta_index: dict[str, tuple[int, int, int, int]] | None = None
-    selected_bw_sids: list[str] | None = None
 
     if has_bw:
         assert attr_bw is not None and fasta is not None
@@ -735,10 +711,11 @@ def _run_annotate(args: argparse.Namespace) -> None:
             crop_width=args.crop_width,
             crop_offset=crop_offset_arg,
         )
-        selected_bw_sids = _select_bigwig_sids(
-            bw_region_intervals, indices=indices, max_examples=args.max_sequences
+        n_total = len(
+            _select_bigwig_sids(
+                bw_region_intervals, indices=indices, max_examples=args.max_sequences
+            )
         )
-        n_total = len(selected_bw_sids)
         seq_len = bw_window_len
         fasta_index = load_fasta_index(fasta)
     else:
@@ -766,11 +743,16 @@ def _run_annotate(args: argparse.Namespace) -> None:
             seq_len = 0
 
     eff_batch_size = _resolve_stream_batch_size(stream_batch_size_arg, seq_len, use_compact_proj)
-    streaming = eff_batch_size is not None and n_total > eff_batch_size
+    streaming = (
+        eff_batch_size is not None
+        and n_total > eff_batch_size
+        and not (has_npz and indices is not None)
+    )
 
-    pending_npz_iter: Iterator[AttributionBatch] | None = None
-    first_stream_batch: AttributionBatch | None = None
     single_batch: AttributionBatch | None = None
+    bg_windows: list[np.ndarray]
+    bg_proj_windows: list[np.ndarray]
+    bg_freqs: np.ndarray
 
     if not streaming:
         if has_bw:
@@ -808,84 +790,56 @@ def _run_annotate(args: argparse.Namespace) -> None:
             )
         n_total = single_batch.n_sequences
         seq_len = single_batch.seq_len
-        calib_batch = single_batch
+        bg_windows = sample_bg_windows(single_batch)
+        bg_proj_windows = (
+            [] if args.emission_model == "gaussian" else sample_projected_bg_windows(single_batch)
+        )
+        bg_freqs = (
+            np.full(4, 0.25, dtype=np.float64)
+            if args.uniform_bg_freqs
+            else estimate_bg_freqs(single_batch)
+        )
         _log_step(verbose, f"  {n_total} sequences (len={seq_len}).", t0)
     else:
         assert eff_batch_size is not None
-        calib_target = min(n_total, min(eff_batch_size, _CALIB_MAX_SEQUENCES))
         if has_bw:
             assert attr_bw is not None and fasta is not None
             assert bw_region_intervals is not None and bw_window_len is not None
-            assert bw_crop_offset is not None and selected_bw_sids is not None
-            ranges = _stratified_block_ranges(n_total, calib_target)
-            calib_intervals = {
-                selected_bw_sids[i]: bw_region_intervals[selected_bw_sids[i]]
-                for s, e in ranges
-                for i in range(s, e)
-            }
+            assert bw_crop_offset is not None
             _log_step(
                 verbose,
                 f"Streaming {n_total} sequences (len={seq_len}, batch_size={eff_batch_size}) "
-                f"from {attr_bw} + {fasta}; sampling {len(calib_intervals)} sequences across "
-                f"{len(ranges)} stratified blocks for calibration ...",
+                f"from {attr_bw} + {fasta}; sampling exact calibration background ...",
             )
-            calib_batch = load_attribution_batch_from_bigwig(
+            bg_windows, bg_proj_windows, bg_freqs = sample_calibration_from_bigwig(
                 attr_bw,
                 fasta,
-                calib_intervals,
+                bw_region_intervals,
                 window_len=bw_window_len,
                 crop_offset=bw_crop_offset,
+                indices=indices,
+                max_examples=args.max_sequences,
                 n_jobs=max(1, args.workers),
-                projected_only=use_compact_proj,
+                compute_bg_freqs=not args.uniform_bg_freqs,
                 fasta_index=fasta_index,
             )
-            _log_step(verbose, f"  sampled {calib_batch.n_sequences} calibration sequences.", t0)
-        elif (
-            args.attr is not None
-            and args.ohe is not None
-            and indices is None
-            and is_npz_seekable(args.attr)
-            and is_npz_seekable(args.ohe)
-        ):
-            ranges = _stratified_block_ranges(n_total, calib_target)
-            _log_step(
-                verbose,
-                f"Streaming {n_total} sequences (len={seq_len}, batch_size={eff_batch_size}) "
-                f"from seekable {args.attr} / {args.ohe}; sampling {calib_target} sequences "
-                f"across {len(ranges)} stratified blocks for calibration ...",
-            )
-            calib_batch = sample_attribution_batch_npz(
-                args.attr,
-                args.ohe,
-                ranges,
-                crop_width=args.crop_width,
-                projected_only=use_compact_proj,
-            )
-            _log_step(verbose, f"  sampled {calib_batch.n_sequences} calibration sequences.", t0)
+            _log_step(verbose, "  exact calibration background sampled.", t0)
         else:
             assert args.attr is not None and args.ohe is not None
             _log_step(
                 verbose,
                 f"Streaming {n_total} sequences (len={seq_len}, batch_size={eff_batch_size}) "
-                f"from {args.attr} / {args.ohe} (single-pass calibration on first batch) ...",
+                f"from {args.attr} / {args.ohe}; sampling exact calibration background ...",
             )
-            pending_npz_iter = iter_attribution_batches(
+            bg_windows, bg_proj_windows, bg_freqs = sample_calibration_from_npz(
                 args.attr,
                 args.ohe,
-                batch_size=eff_batch_size,
-                indices=indices,
                 max_examples=args.max_sequences,
                 crop_width=args.crop_width,
-                warn_projected=(args.attr_mode != "projected"),
                 projected_only=use_compact_proj,
+                compute_bg_freqs=not args.uniform_bg_freqs,
             )
-            first_stream_batch = next(pending_npz_iter)
-            calib_batch = first_stream_batch
-            _log_step(
-                verbose,
-                f"  loaded first batch ({calib_batch.n_sequences} sequences) for calibration.",
-                t0,
-            )
+            _log_step(verbose, "  exact calibration background sampled.", t0)
 
     t_calib = time.perf_counter()
     _log_step(verbose, "Trimming motifs and estimating parameters ...")
@@ -930,7 +884,6 @@ def _run_annotate(args: argparse.Namespace) -> None:
             flush=True,
         )
 
-    bg_windows = sample_bg_windows(calib_batch)
     sigma2_bg_raw = fit_sigma2_bg(bg_windows)
     sigma2_bg_floored, sigma2_floored = apply_sigma2_floor(
         sigma2_raw, sigma2_bg_raw, floor_frac=args.sigma2_floor_frac
@@ -978,7 +931,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
         alpha_sigma,
     ) = _calibrate_emission_params(
         args,
-        calib_batch,
+        bg_proj_windows,
         decode_motifs,
         calib_motifs,
         calib_windows,
@@ -996,12 +949,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             alpha_mu = np.repeat(alpha_mu, 2)
             alpha_sigma = np.repeat(alpha_sigma, 2)
 
-    bg_freqs = (
-        np.full(4, 0.25, dtype=np.float64)
-        if args.uniform_bg_freqs
-        else estimate_bg_freqs(calib_batch)
-    )
-    del calib_batch, windows, calib_windows, bg_windows
+    del windows, calib_windows, bg_windows, bg_proj_windows
 
     trans_motif = make_trans_motif(
         decode_motifs, expected_gap=args.expected_gap, prior_mode=args.prior_mode
@@ -1076,10 +1024,6 @@ def _run_annotate(args: argparse.Namespace) -> None:
         assert single_batch is not None
         batch_iter = _prepend_first_batch(single_batch, iter(()))
         del single_batch
-    elif pending_npz_iter is not None:
-        assert first_stream_batch is not None
-        batch_iter = _prepend_first_batch(first_stream_batch, pending_npz_iter)
-        del first_stream_batch
     elif has_bw:
         assert attr_bw is not None and fasta is not None
         assert bw_region_intervals is not None and bw_window_len is not None

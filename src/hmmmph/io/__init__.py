@@ -23,6 +23,7 @@ from hmmmph.io.bigwig import (
     load_attribution_batch_from_bigwig,
     load_fasta_index,
     resolve_bigwig_region_layout,
+    sample_calibration_from_bigwig,
 )
 from hmmmph.io.modisco import (
     contribution_support_span,
@@ -38,14 +39,13 @@ from hmmmph.io.npz import (
     _load_npz_array,
     _read_npy_header,
     _resolve_crop_bounds,
-    is_npz_seekable,
     is_projected_attribution_array,
     iter_attribution_batches,
     load_attribution_batch,
     load_attribution_maps,
     peek_npz_seq_len,
     peek_npz_shape,
-    sample_attribution_batch_npz,
+    sample_calibration_from_npz,
 )
 
 __all__ = [
@@ -59,7 +59,6 @@ __all__ = [
     "VALID_DEDUP_MODES",
     "contribution_support_span",
     "deduplicate_genomic_hits",
-    "is_npz_seekable",
     "is_projected_attribution_array",
     "iter_attribution_batches",
     "iter_attribution_batches_from_bigwig",
@@ -83,7 +82,8 @@ __all__ = [
     "peek_npz_shape",
     "project_annotations_to_genome",
     "resolve_bigwig_region_layout",
-    "sample_attribution_batch_npz",
+    "sample_calibration_from_bigwig",
+    "sample_calibration_from_npz",
     "trim_motifs_by_contrib_scores",
     "write_annotations",
     "write_genomic_hits_bed",
