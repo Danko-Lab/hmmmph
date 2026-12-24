@@ -50,5 +50,8 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ## Performance & Ecosystem
 
+- **Long-context / AlphaGenome-scale decoding along sequence length (`100 kb – 1 Mb`)**
+  - Add position-tiled `im2col` + SGEMM (`4–16 kb` tiles) and parallel overlapping-tile DP/FB with exact traceback-coalescence verification along $L$, enabling multi-core parallelization and `< 500 MiB` peak RSS even on single `1 Mb` loci (e.g., AlphaGenome, Borzoi, Enformer) with zero boundary drift.
+  - Add exact silent-tile skipping (bypassing SGEMM on dead-flat intergenic tiles whose max $|x|$ falls below the exact Stage-0 threshold) and long-context `two_state` background defaults (`--expected-quiet-len` guidance for sparse `100 kb – 1 Mb` loci).
 - **Optional PyTorch + Triton GPU acceleration (`hmmmph[gpu]`)**
   - Evaluate a batched PyTorch (cuBLAS GEMM) + fused Triton (1 thread-block per sequence semi-Markov DP/FB) backend targeted at very large motif libraries ($K > 300$) or multi-million-sequence atlases, keeping the pure-CPU Numba/OpenBLAS backend as the zero-GPU default.
