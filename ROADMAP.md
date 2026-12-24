@@ -4,23 +4,20 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
-## Recently Completed (Pre-`v0.1.0`)
+## Shipped in `v0.1.0`
 
-- **Core semi-Markov HMM engine & calibration** (`gaussian_bayes` shared-variance marginalized emission, sticky `two_state` background with `q85` / `floor_frac=0.25` cross-assay defaults, `projected` default + `hybrid`/`hypothetical`, diffuse-pattern quality filters).
-- **Direct contribution BigWig + FASTA inputs (`--attr-bw` / `--fasta`) & genomic coordinate export** (`--output-genomic`, `--output-bed`, `--deduplicate {exact,same_motif,any_overlap,none}`).
-- **Exact semi-Markov Forward–Backward posteriors** (`--posteriors`, `--min-posterior`, `--min-occupancy`, `ViterbiDecoder.forward_backward` / `segment_posteriors`, and report posterior summaries).
-- **High-throughput CPU & memory engine** (2-bit DNA + compact 2-D scalar projected `AttributionBatch`, bucketed OpenBLAS `float32` SGEMM, `float32` Stage-0 + exact PWM-before-CDF pruning, sparsity-guarded DP/FB, two-pass active-halo FB; `13k–80k seq/s` on 8 CPUs, `~0.9 GiB` RSS on 56k × 1 kb).
-- **Cross-assay validation** across K562 PRO-cap BPNet (`ENCSR220XSM`) and public ENCODE GRAMMAR ChromBPNet (ATAC-seq `ENCSR893SUD`, DNase-seq `ENCSR281PSW`) and BPNet TF ChIP-seq (`ENCSR263BFL` CTCF, `ENCSR411PLH` GATA1, `ENCSR468WGQ` HNF4A).
+- **PyPI release (`v0.1.0`) & CI/CD**: published on [PyPI](https://pypi.org/project/hmmmph/) (`uv tool install hmmmph` / `pip install hmmmph`) with GitHub Actions CI across Python 3.11–3.14 and OIDC Trusted Publishing.
+- **Core semi-Markov HMM engine & calibration**: `gaussian_bayes` shared-variance marginalized emission, sticky `two_state` background with `q85` / `floor_frac=0.25` cross-assay defaults, `projected` default + `hybrid`/`hypothetical`, and diffuse-pattern quality filters.
+- **Direct contribution BigWig + FASTA inputs (`--attr-bw` / `--fasta`) & genomic coordinate export**: `--output-genomic`, `--output-bed`, and `--deduplicate {exact,same_motif,any_overlap,none}`.
+- **Exact semi-Markov Forward–Backward posteriors**: `--posteriors`, `--min-posterior`, `--min-occupancy`, `ViterbiDecoder.forward_backward` / `segment_posteriors`, and report posterior summaries.
+- **HTML QC reporting & sub-window seqlet alignment**: self-contained Fi-NeMo-style SVG reports, stranded/unstranded `figwig` signal metaplots, companion TSVs, and `--seqlet-offset` / `--seqlet-window` alignment for sub-window TF-MoDISco runs (e.g., 400 bp / 500 bp ENCODE GRAMMAR seqlets inside 1,000 bp peaks).
+- **High-throughput CPU & memory engine**: 2-bit DNA + compact 2-D scalar projected `AttributionBatch`, bucketed OpenBLAS `float32` SGEMM, `float32` Stage-0 + exact PWM-before-CDF pruning, sparsity-guarded DP/FB, two-pass active-halo FB (`13k–80k seq/s` on 8 CPUs, `~0.9 GiB` RSS on 56k × 1 kb).
+- **Cross-assay validation**: K562 PRO-cap BPNet (`ENCSR220XSM`) and public ENCODE GRAMMAR ChromBPNet (ATAC-seq `ENCSR893SUD`, DNase-seq `ENCSR281PSW`) and BPNet TF ChIP-seq (`ENCSR263BFL` CTCF, `ENCSR411PLH` GATA1, `ENCSR468WGQ` HNF4A).
 
 ---
 
-## Near-Term (v0.1.0 – v0.2)
+## Near-Term (`v0.2`)
 
-- **Initial PyPI release (`v0.1.0`) & Python 3.15 support**
-  - Finalize `CHANGELOG.md` for `0.1.0` and cut the first tagged release via GitHub Releases / PyPI Trusted Publishing.
-  - Add Python 3.15 to the CI test matrix and classifiers once upstream `h5py` ships `cp315` wheels.
-- **ENCODE GRAMMAR / sub-window seqlet alignment in `hmmmph report`**
-  - Add `--seqlet-offset` / `--seqlet-window` to `hmmmph report` (and `write_report`) so seqlet recall aligns natively when TF-MoDISco was run on a central sub-window (e.g., 400 bp / 500 bp inside 1,000 bp ENCODE peaks) without needing to crop peak annotation windows.
 - **Additional motif input formats & curation/renaming**
   - Support loading curated motifs from MEME, JASPAR, PFM/CWM TSVs, and Fi-NeMo `motif_data.tsv` files in addition to TF-MoDISco HDF5.
   - Support a motif curation/mapping file to include, exclude, rename, or group motifs (e.g., attaching Tomtom database names to TF-MoDISco pattern IDs in both annotations and reports).
@@ -28,6 +25,8 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
   - Building on exact semi-Markov forward–backward inference (`--posteriors` and `ViterbiDecoder.forward_backward`), enable optional transition-prior-only EM refinement of motif entry probabilities and quiet/active background transitions when transferring curated MEME/JASPAR motif libraries onto datasets without TF-MoDISco seqlet windows.
 - **Broader assay & model coverage**
   - Extend cross-assay validation to additional architectures and modalities beyond PRO-cap, ATAC-seq, DNase-seq, and TF ChIP-seq — including ProCapNet, ReporterNet, Cherimoya, ChIP-nexus, and RNA-binding / splicing models.
+- **Python 3.15 support**
+  - Add Python 3.15 to the CI test matrix and package classifiers once upstream `h5py` ships `cp315` wheels.
 
 ---
 
@@ -51,7 +50,7 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 - **Out-of-core streaming annotation**
   - Stream chunks directly from `.npz` / HDF5 into the decoder without holding the full dataset's `float32` attribution tensor in RAM, enabling genome-scale (>500k peaks) runs on modest memory budgets.
-- **Optional GPU acceleration**
-  - Evaluate batched PyTorch / Triton kernels for very large motif libraries ($K > 300$) or multi-million-sequence atlases, keeping the pure-CPU Numba/OpenBLAS backend as the zero-GPU default.
+- **Optional PyTorch + Triton GPU acceleration (`hmmmph[gpu]`)**
+  - Evaluate a batched PyTorch (cuBLAS GEMM) + fused Triton (1 thread-block per sequence semi-Markov DP/FB) backend targeted at large motif libraries ($K > 300$), multi-million-sequence atlases, and GPU-resident `bpnet-lite` / `tangermeme` tensors, keeping the pure-CPU Numba/OpenBLAS backend as the zero-GPU default.
 - **Python ecosystem interoperability**
   - Direct helpers accepting in-memory objects from `bpnet-lite`, `tangermeme`, and `modiscolite` without intermediate `.npz` / `.h5` serialization.
