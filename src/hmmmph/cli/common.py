@@ -15,6 +15,13 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
+
+
 def _peak_rss_mb() -> float:
     """Return the current process peak RSS in MiB."""
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

@@ -15,10 +15,10 @@ src/hmmmph/
 ├── calibration.py    # CWM-supported sigma2 calibration spans (make_sigma2_calibration_inputs)
 ├── metaplot.py       # Stranded & unstranded 5'->3' hit-centered metaplots (figwig BigWig & .npz)
 ├── io/
-│   ├── npz.py        # Concurrent chunked .npz streaming into 2-bit AttributionBatch + projected detection
-│   ├── bigwig.py     # Indexed FASTA + figwig contribution BigWig streaming into compact projected batches
+│   ├── npz.py        # Concurrent chunked & out-of-core .npz streaming (iter_attribution_batches, seekable sampling)
+│   ├── bigwig.py     # Indexed FASTA + figwig contribution BigWig streaming (load/iter_attribution_batches_from_bigwig)
 │   ├── modisco.py    # TF-MoDISco HDF5 motif, CWM, seqlet window, and seqlet interval loaders
-│   └── annotations.py# Annotation TSV, Fi-NeMo hits (with overlapping-peak projection), regions.npz/BED
+│   └── annotations.py# Streaming AnnotationWriter, GenomicHitCollector, TSV/BED, Fi-NeMo hits, regions.npz/BED
 ├── emission/
 │   ├── params.py     # EmissionParams, Dirichlet smooth_pwm, information_content, DP SGEMM bucket packing
 │   ├── gaussian.py   # Legacy plug-in MLE Gaussian emission
@@ -29,7 +29,7 @@ src/hmmmph/
 │   ├── dp.py         # Unified single- & two-state length-grouped Numba DP and traceback kernels
 │   ├── forward_backward.py # Compiled length-grouped semi-Markov Forward–Backward posterior kernels
 │   ├── fused_gb.py   # Zero-GIL minibatch SGEMM + branch-and-bound lazy PWM + optional FB gaussian_bayes decoder
-│   └── decoder.py    # ViterbiDecoder (decode, forward_backward, segment_posteriors), viterbi(), annotate()
+│   └── decoder.py    # ViterbiDecoder (decode, annotate_batch, annotate_batches, forward_backward), viterbi(), annotate()
 ├── eval/
 │   ├── types.py      # EvalReport & per-motif/bucket/recall/recon/CWM/fragmentation dataclasses
 │   ├── metrics.py    # Seqlet/strand/any recall, hit fragmentation/overlap, zero/shuffled null generators
@@ -61,7 +61,7 @@ src/hmmmph/
 
 For the default `gaussian_bayes` emission model, `ViterbiDecoder.annotate_batch` dispatches into `annotate_batch_gaussian_bayes`:
 
-1. **Concurrent chunked `.npz` & BigWig streaming (`io/npz.py`, `io/bigwig.py`):** reads `.npz` zip entries in fixed-size chunks (or contribution BigWigs via multi-threaded `figwig` + indexed FASTA), applies `--crop-width` on the fly, 2-bit-packs OHE bases immediately (`pack_bases_2bit`), and projects to 2-D `(M, N)` scalars in `projected` mode (`projected_only=True`), cutting peak RSS ~4–5× vs. naive `np.load`.
+1. **Out-of-core streaming `.npz` & BigWig I/O (`io/npz.py`, `io/bigwig.py`, `io/annotations.py`):** `hmmmph annotate` automatically streams datasets larger than `--stream-batch-size` (default auto-sized to ~128 MiB/batch: `32,768` seqs at 1 kb in `projected` mode, `8,192` in `hybrid`/`hypothetical`; `--stream-batch-size 0` forces single-batch in-memory loading). Calibration uses a deterministic 64-block stratified sample across the full dataset for BigWig + FASTA and seekable (`ZIP_STORED`) `.npz` archives, or single-pass first-batch calibration for compressed (`ZIP_DEFLATED`) `.npz` streams; batches are decoded, written incrementally via `AnnotationWriter`, projected/deduplicated via `GenomicHitCollector`, and freed immediately before loading the next batch, keeping peak RSS bounded (~0.7–0.9 GiB even on 270k–1M+ regions).
 2. **Shared-memory multi-threading (`--workers N`, auto `--chunk-size`):** uses `ThreadPoolExecutor` over shared read-only `AttributionBatch` arrays with zero pickling or forked-process memory duplication, allocating per-thread reusable `_MinibatchBuffers` and auto-sizing chunk sizes (`32–256`) for balanced minibatch SGEMM throughput.
 3. **DP length-bucketed OpenBLAS `float32` `SGEMM`:** `emission/params.py:_build_sgemm_buckets` uses 1-D DP to partition motifs into $\le 4$ contiguous padded length buckets, then mini-batches (`B = 8`) compute sliding attribution inner products via `np.matmul(..., out=...)` with BLAS pinned to 1 thread per worker (`_single_thread_blas`) to prevent oversubscription.
 4. **Specialized `float32` Stage-0 + exact PWM-before-CDF branch-and-bound + sparsity-guarded DP:**

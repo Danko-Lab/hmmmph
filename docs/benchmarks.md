@@ -149,10 +149,24 @@ Measured on 8 CPUs (`projected` + `gaussian_bayes` + `two_state`) with compact 2
 
 Full-dataset `hmmmph report` (QC evaluation + empirical Hit CWMs + `figwig` BigWig metaplots + vector SVG HTML + companion TSVs, 8 CPUs):
 - **K562 PRO-cap (`56,129` peaks):** `17–24s`, `1.4 GiB` peak RSS (`2.5 MB` count / `7.1 MB` profile HTML).
-- **K562 ATAC-seq (`ENCSR893SUD`, all `269,718` peaks):** `37–43s` report (`5.3–7.1 MB` HTML), `~3.2 GiB` peak RSS during full-genome annotation.
-- **K562 DNase-seq (`ENCSR281PSW`, all `210,783` peaks):** `80–87s` report (`3.6–7.7 MB` HTML), `~2.7 GiB` peak RSS.
+- **K562 ATAC-seq (`ENCSR893SUD`, all `269,718` peaks):** `37–43s` report (`5.3–7.1 MB` HTML).
+- **K562 DNase-seq (`ENCSR281PSW`, all `210,783` peaks):** `80–87s` report (`3.6–7.7 MB` HTML).
 
-Compared to the pre-optimization `ProcessPoolExecutor` + Matplotlib-logo baseline (`58s`/`138s` annotate, `71s`/`107s` report, `~4.3 GiB` RSS, `32 MB` profile HTML), decoding is **>15× faster** with **~4.5× lower peak RAM** and **~4.5× smaller HTML output**.
+### Out-of-Core Streaming Annotation (`--stream-batch-size`, End-to-End CLI on 8 CPUs)
+
+Measured on full-dataset end-to-end `hmmmph annotate` (I/O + calibration + decoding + TSV write):
+
+| Dataset (ENCODE ID) | Input / Mode | Setting | Wall Time | Peak RSS | Exact-Hit Jaccard vs. Full |
+| --- | --- | --- | ---: | ---: | ---: |
+| K562 ATAC-seq counts ([`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) / `ENCSR868FGK`, 269,718 peaks) | BigWig + FASTA (`projected`) | `--stream-batch-size 0` (in-memory) | `41.18s` | `3,176.6 MiB` | `1.0000` |
+| | | **Auto streaming (`32,768`, default)** | **`31.91s`** | **`786.6 MiB`** (**4.04× lower**) | **`0.9889`** |
+| | | `--stream-batch-size 16384` | **`32.72s`** | **`666.7 MiB`** (**4.76× lower**) | **`0.9889`** |
+| K562 PRO-cap count (`ENCSR220XSM`, 56,129 peaks) | `.npz` (`hybrid`) | `--stream-batch-size 0` (in-memory) | `19.67s` | `1,410.0 MiB` | `1.0000` |
+| | | **Auto streaming (`8,192`, default)** | **`18.36s`** | **`817.0 MiB`** (**1.73× lower**) | **`0.9931`** |
+| K562 PRO-cap count (`ENCSR220XSM`, 56,129 peaks) | `.npz` (`projected`) | `--stream-batch-size 0` (in-memory) | `14.51s` | `863.1 MiB` | `1.0000` |
+| | | **Auto streaming (`32,768`, default)** | **`14.02s`** | **`787.1 MiB`** | **`0.9788`** |
+
+Compared to the pre-optimization `ProcessPoolExecutor` + Matplotlib-logo baseline (`58s`/`138s` annotate, `71s`/`107s` report, `~4.3 GiB` RSS, `32 MB` profile HTML), decoding is **>15× faster** with **~4.5–5× lower peak RAM** and **~4.5× smaller HTML output**.
 
 ---
 

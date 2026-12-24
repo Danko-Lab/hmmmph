@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import sys
 import zipfile
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO
@@ -293,18 +294,394 @@ def is_projected_attribution_array(
     return float(np.mean(attr_sample[off_mask] == 0.0)) > 0.99
 
 
-def peek_npz_seq_len(path: str | Path) -> int:
-    """Return the sequence length (last axis) of the leading array in an npz without reading it."""
+def peek_npz_shape(path: str | Path) -> tuple[int, ...]:
+    """Return the shape of the leading array in an ``.npz`` without reading its data."""
     p = Path(path)
     if zipfile.is_zipfile(p):
         with zipfile.ZipFile(p) as zf:
             member = _select_npz_member(zf, path, "NPZ", warn_fallback=False)
             with zf.open(member) as fh:
                 shape, _, _ = _read_npy_header(fh)
-                return int(shape[-1])
+                return tuple(int(d) for d in shape)
     with np.load(p) as data:
         key = "arr_0" if "arr_0" in data else list(data.keys())[0]
-        return int(data[key].shape[-1])
+        return tuple(int(d) for d in data[key].shape)
+
+
+def peek_npz_seq_len(path: str | Path) -> int:
+    """Return the sequence length (last axis) of the leading array in an npz without reading it."""
+    return int(peek_npz_shape(path)[-1])
+
+
+def is_npz_seekable(path: str | Path) -> bool:
+    """Return True if the leading ``.npy`` member of an ``.npz`` is uncompressed & C-order."""
+    p = Path(path)
+    if not zipfile.is_zipfile(p):
+        return False
+    with zipfile.ZipFile(p) as zf:
+        member = _select_npz_member(zf, path, "NPZ", warn_fallback=False)
+        info = zf.getinfo(member)
+        if info.compress_type != zipfile.ZIP_STORED:
+            return False
+        with zf.open(member) as fh:
+            if not fh.seekable():
+                return False
+            _, fortran, _ = _read_npy_header(fh)
+            return not fortran
+
+
+def _warmup_npz_packers(
+    seq_len: int,
+    offset: int,
+    out_len: int,
+    dtype_a: np.dtype,
+    dtype_o: np.dtype,
+    out_dtype: np.dtype,
+    projected_only: bool,
+) -> tuple[bool, bool, np.dtype, np.dtype]:
+    """Warm up Numba OHE/projection packers once before concurrent streaming."""
+    need_cast_a = dtype_a == np.float16
+    need_cast_o = dtype_o == np.float16
+    a_numba_dtype = out_dtype if need_cast_a else dtype_a
+    o_numba_dtype = np.dtype(np.float32) if need_cast_o else dtype_o
+    n_bytes = (out_len + 3) >> 2
+    dummy_packed = np.empty((1, n_bytes), dtype=np.uint8)
+    if projected_only:
+        dummy_attr = np.empty((1, out_len), dtype=out_dtype)
+        _pack_ohe_and_project_chunk(
+            np.zeros((1, 4, seq_len), dtype=a_numba_dtype),
+            np.zeros((1, 4, seq_len), dtype=o_numba_dtype),
+            offset,
+            out_len,
+            dummy_attr,
+            dummy_packed,
+            0,
+        )
+    else:
+        _pack_ohe_chunk_2bit(
+            np.zeros((1, 4, seq_len), dtype=o_numba_dtype),
+            offset,
+            out_len,
+            dummy_packed,
+            0,
+        )
+    return need_cast_a, need_cast_o, a_numba_dtype, o_numba_dtype
+
+
+def _read_npz_batch_from_streams(
+    fh_attr: IO[bytes],
+    fh_ohe: IO[bytes],
+    n_take: int,
+    seq_len: int,
+    dtype_a: np.dtype,
+    dtype_o: np.dtype,
+    offset: int,
+    out_len: int,
+    out_dtype: np.dtype,
+    projected_only: bool,
+    step: int,
+    io_pool: ThreadPoolExecutor,
+    need_cast_a: bool,
+    need_cast_o: bool,
+    a_numba_dtype: np.dtype,
+    o_numba_dtype: np.dtype,
+    *,
+    seq_id_start: int = 0,
+    warn_projected_path: str | Path | None = None,
+) -> AttributionBatch:
+    """Read *n_take* contiguous rows from open ``.npy`` streams into a batch."""
+    row_elems = 4 * seq_len
+    a_row_bytes = row_elems * dtype_a.itemsize
+    o_row_bytes = row_elems * dtype_o.itemsize
+    out_packed = np.empty((n_take, (out_len + 3) >> 2), dtype=np.uint8)
+
+    if projected_only:
+        out_attr = np.empty((n_take, out_len), dtype=out_dtype)
+        pos = 0
+        while pos < n_take:
+            take = min(step, n_take - pos)
+            f_a = io_pool.submit(_read_exact, fh_attr, take * a_row_bytes)
+            f_o = io_pool.submit(_read_exact, fh_ohe, take * o_row_bytes)
+            chunk_a = np.frombuffer(f_a.result(), dtype=dtype_a).reshape((take, 4, seq_len))
+            chunk_o = np.frombuffer(f_o.result(), dtype=dtype_o).reshape((take, 4, seq_len))
+            if need_cast_a:
+                chunk_a = chunk_a.astype(a_numba_dtype, copy=False)
+            if need_cast_o:
+                chunk_o = chunk_o.astype(o_numba_dtype, copy=False)
+            _pack_ohe_and_project_chunk(
+                chunk_a, chunk_o, offset, out_len, out_attr, out_packed, pos
+            )
+            pos += take
+        return AttributionBatch(
+            attributions=out_attr,
+            packed_bases=out_packed,
+            sequence_ids=[str(i) for i in range(seq_id_start, seq_id_start + n_take)],
+        )
+
+    out_attr = np.empty((n_take, 4, out_len), dtype=out_dtype)
+    first_attr_sample: list[np.ndarray] = []
+    first_ohe_sample: list[np.ndarray] = []
+    check_proj = warn_projected_path is not None
+
+    def _stream_attr() -> None:
+        pos_a = 0
+        while pos_a < n_take:
+            take = min(step, n_take - pos_a)
+            raw_a = _read_exact(fh_attr, take * a_row_bytes)
+            chunk_a = np.frombuffer(raw_a, dtype=dtype_a).reshape((take, 4, seq_len))
+            chunk_a_crop = (
+                chunk_a[:, :, offset : offset + out_len]
+                if (offset != 0 or out_len != seq_len)
+                else chunk_a
+            )
+            if check_proj and pos_a == 0:
+                first_attr_sample.append(chunk_a_crop[:64].copy())
+            out_attr[pos_a : pos_a + take] = chunk_a_crop
+            pos_a += take
+
+    def _stream_ohe() -> None:
+        pos_o = 0
+        while pos_o < n_take:
+            take = min(step, n_take - pos_o)
+            raw_o = _read_exact(fh_ohe, take * o_row_bytes)
+            chunk_o = np.frombuffer(raw_o, dtype=dtype_o).reshape((take, 4, seq_len))
+            if check_proj and pos_o == 0:
+                chunk_o_crop = (
+                    chunk_o[:, :, offset : offset + out_len]
+                    if (offset != 0 or out_len != seq_len)
+                    else chunk_o
+                )
+                first_ohe_sample.append(chunk_o_crop[:64].copy())
+            if need_cast_o:
+                chunk_o = chunk_o.astype(o_numba_dtype, copy=False)
+            _pack_ohe_chunk_2bit(chunk_o, offset, out_len, out_packed, pos_o)
+            pos_o += take
+
+    f_a = io_pool.submit(_stream_attr)
+    f_o = io_pool.submit(_stream_ohe)
+    f_a.result()
+    f_o.result()
+
+    if warn_projected_path is not None and first_attr_sample and first_ohe_sample:
+        _warn_if_projected(warn_projected_path, first_attr_sample[0], first_ohe_sample[0])
+
+    return AttributionBatch(
+        attributions=out_attr,
+        packed_bases=out_packed,
+        sequence_ids=[str(i) for i in range(seq_id_start, seq_id_start + n_take)],
+    )
+
+
+def sample_attribution_batch_npz(
+    attr_path: str | Path,
+    ohe_path: str | Path,
+    row_ranges: Sequence[tuple[int, int]],
+    *,
+    crop_width: int | None = None,
+    dtype: np.dtype | type = np.float32,
+    chunk_rows: int = 2048,
+    projected_only: bool = False,
+) -> AttributionBatch:
+    """Read selected ``(start, end)`` row blocks from uncompressed seekable ``.npz`` files."""
+    out_dtype = np.dtype(dtype)
+    p_attr = Path(attr_path)
+    p_ohe = Path(ohe_path)
+
+    with zipfile.ZipFile(p_attr) as zf_attr, zipfile.ZipFile(p_ohe) as zf_ohe:
+        m_attr = _select_npz_member(zf_attr, attr_path, "attr", warn_fallback=False)
+        m_ohe = _select_npz_member(zf_ohe, ohe_path, "ohe", warn_fallback=False)
+        if (
+            zf_attr.getinfo(m_attr).compress_type != zipfile.ZIP_STORED
+            or zf_ohe.getinfo(m_ohe).compress_type != zipfile.ZIP_STORED
+        ):
+            raise ValueError("sample_attribution_batch_npz requires uncompressed ZIP_STORED npz")
+        with zf_attr.open(m_attr) as fh_attr, zf_ohe.open(m_ohe) as fh_ohe:
+            if not fh_attr.seekable() or not fh_ohe.seekable():
+                raise ValueError(
+                    "sample_attribution_batch_npz requires uncompressed ZIP_STORED npz"
+                )
+            shape_a, fortran_a, dtype_a = _read_npy_header(fh_attr)
+            shape_o, fortran_o, dtype_o = _read_npy_header(fh_ohe)
+            _validate_attr_ohe_shapes(shape_a, shape_o)
+            if fortran_a or fortran_o:
+                raise ValueError("sample_attribution_batch_npz requires C-order arrays")
+
+            n_total, _, seq_len = shape_a
+            offset, out_len = _resolve_crop_bounds(seq_len, crop_width)
+            data_start_a = fh_attr.tell()
+            data_start_o = fh_ohe.tell()
+            row_elems = 4 * seq_len
+            a_row_bytes = row_elems * dtype_a.itemsize
+            o_row_bytes = row_elems * dtype_o.itemsize
+
+            valid_ranges: list[tuple[int, int]] = []
+            for r_start, r_end in row_ranges:
+                s = max(0, int(r_start))
+                e = min(n_total, int(r_end))
+                if e > s:
+                    valid_ranges.append((s, e))
+
+            n_out = sum(e - s for s, e in valid_ranges)
+            out_packed = np.empty((n_out, (out_len + 3) >> 2), dtype=np.uint8)
+            if projected_only:
+                out_attr = np.empty((n_out, out_len), dtype=out_dtype)
+            else:
+                out_attr = np.empty((n_out, 4, out_len), dtype=out_dtype)
+            if n_out == 0:
+                return AttributionBatch(
+                    attributions=out_attr, packed_bases=out_packed, sequence_ids=[]
+                )
+
+            need_cast_a, need_cast_o, a_numba_dtype, o_numba_dtype = _warmup_npz_packers(
+                seq_len, offset, out_len, dtype_a, dtype_o, out_dtype, projected_only
+            )
+            step = max(1, int(chunk_rows))
+            seq_ids: list[str] = []
+            dst_pos = 0
+            with ThreadPoolExecutor(max_workers=2) as io_pool:
+                for r_start, r_end in valid_ranges:
+                    fh_attr.seek(data_start_a + r_start * a_row_bytes)
+                    fh_ohe.seek(data_start_o + r_start * o_row_bytes)
+                    rem = r_end - r_start
+                    cur_src = r_start
+                    while rem > 0:
+                        take = min(step, rem)
+                        f_a = io_pool.submit(_read_exact, fh_attr, take * a_row_bytes)
+                        f_o = io_pool.submit(_read_exact, fh_ohe, take * o_row_bytes)
+                        chunk_a = np.frombuffer(f_a.result(), dtype=dtype_a).reshape(
+                            (take, 4, seq_len)
+                        )
+                        chunk_o = np.frombuffer(f_o.result(), dtype=dtype_o).reshape(
+                            (take, 4, seq_len)
+                        )
+                        if projected_only:
+                            if need_cast_a:
+                                chunk_a = chunk_a.astype(a_numba_dtype, copy=False)
+                            if need_cast_o:
+                                chunk_o = chunk_o.astype(o_numba_dtype, copy=False)
+                            _pack_ohe_and_project_chunk(
+                                chunk_a, chunk_o, offset, out_len, out_attr, out_packed, dst_pos
+                            )
+                        else:
+                            chunk_a_crop = (
+                                chunk_a[:, :, offset : offset + out_len]
+                                if (offset != 0 or out_len != seq_len)
+                                else chunk_a
+                            )
+                            out_attr[dst_pos : dst_pos + take] = chunk_a_crop
+                            if need_cast_o:
+                                chunk_o = chunk_o.astype(o_numba_dtype, copy=False)
+                            _pack_ohe_chunk_2bit(chunk_o, offset, out_len, out_packed, dst_pos)
+                        seq_ids.extend(str(i) for i in range(cur_src, cur_src + take))
+                        dst_pos += take
+                        cur_src += take
+                        rem -= take
+
+            return AttributionBatch(
+                attributions=out_attr,
+                packed_bases=out_packed,
+                sequence_ids=seq_ids,
+            )
+
+
+def iter_attribution_batches(
+    attr_path: str | Path,
+    ohe_path: str | Path,
+    *,
+    batch_size: int = 16384,
+    indices: np.ndarray | None = None,
+    max_examples: int | None = None,
+    crop_width: int | None = None,
+    warn_projected: bool = True,
+    dtype: np.dtype | type = np.float32,
+    chunk_rows: int = 2048,
+    projected_only: bool = False,
+) -> Iterator[AttributionBatch]:
+    """Stream attribution maps from ``.npz`` files as fixed-size :class:`AttributionBatch` chunks.
+
+    When *indices* is ``None`` and both inputs are standard C-order ``.npz`` zip
+    archives, each yielded batch is read directly from the open zip streams so
+    peak memory stays proportional to *batch_size* rather than total dataset size.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive; got {batch_size}")
+
+    out_dtype = np.dtype(dtype)
+    p_attr = Path(attr_path)
+    p_ohe = Path(ohe_path)
+    step = max(1, int(chunk_rows))
+
+    if indices is None and zipfile.is_zipfile(p_attr) and zipfile.is_zipfile(p_ohe):
+        with zipfile.ZipFile(p_attr) as zf_attr, zipfile.ZipFile(p_ohe) as zf_ohe:
+            m_attr = _select_npz_member(zf_attr, attr_path, "attr")
+            m_ohe = _select_npz_member(zf_ohe, ohe_path, "ohe")
+            with zf_attr.open(m_attr) as fh_attr, zf_ohe.open(m_ohe) as fh_ohe:
+                shape_a, fortran_a, dtype_a = _read_npy_header(fh_attr)
+                shape_o, fortran_o, dtype_o = _read_npy_header(fh_ohe)
+                _validate_attr_ohe_shapes(shape_a, shape_o)
+
+                if not fortran_a and not fortran_o:
+                    n_total, _, seq_len = shape_a
+                    n_out = (
+                        n_total if max_examples is None else min(n_total, max(0, int(max_examples)))
+                    )
+                    offset, out_len = _resolve_crop_bounds(seq_len, crop_width)
+                    if n_out == 0:
+                        return
+
+                    need_cast_a, need_cast_o, a_numba_dtype, o_numba_dtype = _warmup_npz_packers(
+                        seq_len, offset, out_len, dtype_a, dtype_o, out_dtype, projected_only
+                    )
+                    with ThreadPoolExecutor(max_workers=2) as io_pool:
+                        pos = 0
+                        while pos < n_out:
+                            take = min(batch_size, n_out - pos)
+                            yield _read_npz_batch_from_streams(
+                                fh_attr,
+                                fh_ohe,
+                                take,
+                                seq_len,
+                                dtype_a,
+                                dtype_o,
+                                offset,
+                                out_len,
+                                out_dtype,
+                                projected_only,
+                                step,
+                                io_pool,
+                                need_cast_a,
+                                need_cast_o,
+                                a_numba_dtype,
+                                o_numba_dtype,
+                                seq_id_start=pos,
+                                warn_projected_path=(
+                                    attr_path if (warn_projected and pos == 0) else None
+                                ),
+                            )
+                            pos += take
+                    return
+
+    # General fallback (explicit indices or Fortran-ordered / non-zip inputs)
+    full = load_attribution_batch(
+        attr_path,
+        ohe_path,
+        indices=indices,
+        max_examples=max_examples,
+        crop_width=crop_width,
+        warn_projected=warn_projected,
+        dtype=dtype,
+        chunk_rows=chunk_rows,
+        projected_only=projected_only,
+    )
+    n_seqs = full.n_sequences
+    seq_ids = full.sequence_ids or [str(i) for i in range(n_seqs)]
+    for pos in range(0, n_seqs, batch_size):
+        end = min(pos + batch_size, n_seqs)
+        yield AttributionBatch(
+            attributions=np.ascontiguousarray(full.attributions[pos:end]),
+            packed_bases=np.ascontiguousarray(full.packed_bases[pos:end]),
+            sequence_ids=seq_ids[pos:end],
+        )
 
 
 def load_attribution_batch(
@@ -347,118 +724,38 @@ def load_attribution_batch(
                         n_total if max_examples is None else min(n_total, max(0, int(max_examples)))
                     )
                     offset, out_len = _resolve_crop_bounds(seq_len, crop_width)
-
-                    out_packed = np.empty((n_out, (out_len + 3) >> 2), dtype=np.uint8)
-                    row_elems = 4 * seq_len
-                    a_row_bytes = row_elems * dtype_a.itemsize
-                    o_row_bytes = row_elems * dtype_o.itemsize
-                    step = max(1, int(chunk_rows))
-
-                    if projected_only:
-                        out_attr = np.empty((n_out, out_len), dtype=out_dtype)
-                        need_cast_a = dtype_a == np.float16
-                        need_cast_o = dtype_o == np.float16
-                        a_numba_dtype = out_dtype if need_cast_a else dtype_a
-                        o_numba_dtype = np.float32 if need_cast_o else dtype_o
-                        if n_out > 0:
-                            _pack_ohe_and_project_chunk(
-                                np.zeros((1, 4, seq_len), dtype=a_numba_dtype),
-                                np.zeros((1, 4, seq_len), dtype=o_numba_dtype),
-                                offset,
-                                out_len,
-                                out_attr[:1],
-                                out_packed[:1],
-                                0,
-                            )
-                        with ThreadPoolExecutor(max_workers=2) as io_pool:
-                            pos = 0
-                            while pos < n_out:
-                                take = min(step, n_out - pos)
-                                f_a = io_pool.submit(_read_exact, fh_attr, take * a_row_bytes)
-                                f_o = io_pool.submit(_read_exact, fh_ohe, take * o_row_bytes)
-                                chunk_a = np.frombuffer(f_a.result(), dtype=dtype_a).reshape(
-                                    (take, 4, seq_len)
-                                )
-                                chunk_o = np.frombuffer(f_o.result(), dtype=dtype_o).reshape(
-                                    (take, 4, seq_len)
-                                )
-                                if need_cast_a:
-                                    chunk_a = chunk_a.astype(a_numba_dtype, copy=False)
-                                if need_cast_o:
-                                    chunk_o = chunk_o.astype(o_numba_dtype, copy=False)
-                                _pack_ohe_and_project_chunk(
-                                    chunk_a, chunk_o, offset, out_len, out_attr, out_packed, pos
-                                )
-                                pos += take
+                    if n_out == 0:
+                        empty_shape = (0, out_len) if projected_only else (0, 4, out_len)
                         return AttributionBatch(
-                            attributions=out_attr,
-                            packed_bases=out_packed,
-                            sequence_ids=[str(i) for i in range(n_out)],
+                            attributions=np.empty(empty_shape, dtype=out_dtype),
+                            packed_bases=np.empty((0, (out_len + 3) >> 2), dtype=np.uint8),
+                            sequence_ids=[],
                         )
 
-                    out_attr = np.empty((n_out, 4, out_len), dtype=out_dtype)
-                    first_attr_sample: list[np.ndarray] = []
-                    first_ohe_sample: list[np.ndarray] = []
-
-                    def _stream_attr() -> None:
-                        pos_a = 0
-                        while pos_a < n_out:
-                            take = min(step, n_out - pos_a)
-                            raw_a = _read_exact(fh_attr, take * a_row_bytes)
-                            chunk_a = np.frombuffer(raw_a, dtype=dtype_a).reshape(
-                                (take, 4, seq_len)
-                            )
-                            chunk_a_crop = (
-                                chunk_a[:, :, offset : offset + out_len]
-                                if (offset != 0 or out_len != seq_len)
-                                else chunk_a
-                            )
-                            if warn_projected and pos_a == 0:
-                                first_attr_sample.append(chunk_a_crop[:64].copy())
-                            out_attr[pos_a : pos_a + take] = chunk_a_crop
-                            pos_a += take
-
-                    def _stream_ohe() -> None:
-                        pos_o = 0
-                        while pos_o < n_out:
-                            take = min(step, n_out - pos_o)
-                            raw_o = _read_exact(fh_ohe, take * o_row_bytes)
-                            chunk_o = np.frombuffer(raw_o, dtype=dtype_o).reshape(
-                                (take, 4, seq_len)
-                            )
-                            if warn_projected and pos_o == 0:
-                                chunk_o_crop = (
-                                    chunk_o[:, :, offset : offset + out_len]
-                                    if (offset != 0 or out_len != seq_len)
-                                    else chunk_o
-                                )
-                                first_ohe_sample.append(chunk_o_crop[:64].copy())
-                            _pack_ohe_chunk_2bit(chunk_o, offset, out_len, out_packed, pos_o)
-                            pos_o += take
-
-                    # Warm up Numba packer before concurrent streaming
-                    if n_out > 0:
-                        _pack_ohe_chunk_2bit(
-                            np.zeros((1, 4, seq_len), dtype=dtype_o),
+                    need_cast_a, need_cast_o, a_numba_dtype, o_numba_dtype = _warmup_npz_packers(
+                        seq_len, offset, out_len, dtype_a, dtype_o, out_dtype, projected_only
+                    )
+                    with ThreadPoolExecutor(max_workers=2) as io_pool:
+                        return _read_npz_batch_from_streams(
+                            fh_attr,
+                            fh_ohe,
+                            n_out,
+                            seq_len,
+                            dtype_a,
+                            dtype_o,
                             offset,
                             out_len,
-                            out_packed[:1],
-                            0,
+                            out_dtype,
+                            projected_only,
+                            max(1, int(chunk_rows)),
+                            io_pool,
+                            need_cast_a,
+                            need_cast_o,
+                            a_numba_dtype,
+                            o_numba_dtype,
+                            seq_id_start=0,
+                            warn_projected_path=attr_path if warn_projected else None,
                         )
-                    with ThreadPoolExecutor(max_workers=2) as io_pool:
-                        f_a = io_pool.submit(_stream_attr)
-                        f_o = io_pool.submit(_stream_ohe)
-                        f_a.result()
-                        f_o.result()
-
-                    if warn_projected and first_attr_sample and first_ohe_sample:
-                        _warn_if_projected(attr_path, first_attr_sample[0], first_ohe_sample[0])
-
-                    return AttributionBatch(
-                        attributions=out_attr,
-                        packed_bases=out_packed,
-                        sequence_ids=[str(i) for i in range(n_out)],
-                    )
 
     # General path (explicit indices or Fortran-ordered / non-zip inputs)
     max_rows = _compute_max_rows(indices, max_examples)

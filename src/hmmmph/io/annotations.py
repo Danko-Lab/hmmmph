@@ -45,6 +45,71 @@ def _parse_optional_prob(raw: str | None) -> float | None:
     return None if np.isnan(val) else val
 
 
+def _write_annotation_header(fh: TextIO, *, include_posteriors: bool) -> None:
+    if include_posteriors:
+        fh.write(
+            "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
+            "\tposterior_prob\tmotif_occupancy\n"
+        )
+    else:
+        fh.write("sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n")
+
+
+def _write_annotation_rows(
+    fh: TextIO,
+    results: Iterable[tuple[str, list[Annotation]]],
+    *,
+    include_posteriors: bool,
+) -> int:
+    n_written = 0
+    if include_posteriors:
+        for seq_id, seq_anns in results:
+            for ann in seq_anns:
+                fh.write(
+                    f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
+                    f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}"
+                    f"\t{_fmt_optional_float(ann.posterior_prob)}"
+                    f"\t{_fmt_optional_float(ann.motif_occupancy)}\n"
+                )
+                n_written += 1
+    else:
+        for seq_id, seq_anns in results:
+            for ann in seq_anns:
+                fh.write(
+                    f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
+                    f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}\n"
+                )
+                n_written += 1
+    return n_written
+
+
+class AnnotationWriter:
+    """Streaming TSV (plain or ``.gz``) writer for batch-by-batch annotation output."""
+
+    def __init__(self, path: str | Path, *, include_posteriors: bool = False) -> None:
+        self.path = Path(path)
+        self.include_posteriors = bool(include_posteriors)
+        self._fh: TextIO | None = None
+        self.n_written = 0
+
+    def __enter__(self) -> AnnotationWriter:
+        self._fh = _open_write_text(self.path)
+        _write_annotation_header(self._fh, include_posteriors=self.include_posteriors)
+        return self
+
+    def write_batch(self, results: Iterable[tuple[str, list[Annotation]]]) -> int:
+        if self._fh is None:
+            raise RuntimeError("AnnotationWriter must be used as a context manager")
+        n = _write_annotation_rows(self._fh, results, include_posteriors=self.include_posteriors)
+        self.n_written += n
+        return n
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+
 def write_annotations(
     path: str | Path,
     results: Iterable[tuple[str, list[Annotation]]],
@@ -77,27 +142,8 @@ def write_annotations(
         yield from it
 
     with _open_write_text(path) as fh:
-        if has_post:
-            fh.write(
-                "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
-                "\tposterior_prob\tmotif_occupancy\n"
-            )
-            for seq_id, seq_anns in _iter_all():
-                for ann in seq_anns:
-                    fh.write(
-                        f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
-                        f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}"
-                        f"\t{_fmt_optional_float(ann.posterior_prob)}"
-                        f"\t{_fmt_optional_float(ann.motif_occupancy)}\n"
-                    )
-        else:
-            fh.write("sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n")
-            for seq_id, seq_anns in _iter_all():
-                for ann in seq_anns:
-                    fh.write(
-                        f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
-                        f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}\n"
-                    )
+        _write_annotation_header(fh, include_posteriors=has_post)
+        _write_annotation_rows(fh, _iter_all(), include_posteriors=has_post)
 
 
 def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
@@ -463,14 +509,13 @@ def _greedy_nonoverlap(hits: list[GenomicHit]) -> list[GenomicHit]:
     return kept
 
 
-def project_annotations_to_genome(
+def _project_annotations_unsorted(
     results: Iterable[tuple[str, list[Annotation]]],
     region_intervals: dict[str, tuple[str, int]],
     *,
     crop_offset: int = 0,
     peak_names: dict[str, str] | None = None,
 ) -> list[GenomicHit]:
-    """Project peak-local annotations onto 0-based half-open genomic coordinates."""
     hits: list[GenomicHit] = []
     for seq_id, seq_anns in results:
         anchor = region_intervals.get(seq_id)
@@ -497,8 +542,69 @@ def project_annotations_to_genome(
                     motif_occupancy=ann.motif_occupancy,
                 )
             )
+    return hits
+
+
+def project_annotations_to_genome(
+    results: Iterable[tuple[str, list[Annotation]]],
+    region_intervals: dict[str, tuple[str, int]],
+    *,
+    crop_offset: int = 0,
+    peak_names: dict[str, str] | None = None,
+) -> list[GenomicHit]:
+    """Project peak-local annotations onto 0-based half-open genomic coordinates."""
+    hits = _project_annotations_unsorted(
+        results, region_intervals, crop_offset=crop_offset, peak_names=peak_names
+    )
     hits.sort(key=_hit_sort_key)
     return hits
+
+
+class GenomicHitCollector:
+    """Incrementally project and deduplicate genomic hits across streaming batches."""
+
+    def __init__(
+        self,
+        region_intervals: dict[str, tuple[str, int]],
+        *,
+        crop_offset: int = 0,
+        peak_names: dict[str, str] | None = None,
+        mode: str = "exact",
+    ) -> None:
+        if mode not in VALID_DEDUP_MODES:
+            raise ValueError(f"deduplicate mode must be one of {VALID_DEDUP_MODES}; got {mode!r}")
+        self.region_intervals = region_intervals
+        self.crop_offset = int(crop_offset)
+        self.peak_names = peak_names
+        self.mode = mode
+        self.n_raw = 0
+        self._best_by_key: dict[tuple[str, int, int, str, str], GenomicHit] = {}
+        self._raw_hits: list[GenomicHit] = []
+
+    def add_batch(self, results: Iterable[tuple[str, list[Annotation]]]) -> None:
+        batch_hits = _project_annotations_unsorted(
+            results,
+            self.region_intervals,
+            crop_offset=self.crop_offset,
+            peak_names=self.peak_names,
+        )
+        self.n_raw += len(batch_hits)
+        if self.mode == "exact":
+            best = self._best_by_key
+            for h in batch_hits:
+                key = (h.chrom, h.start, h.end, h.motif_name, h.strand)
+                prev = best.get(key)
+                if prev is None or _hit_rank_key(h) < _hit_rank_key(prev):
+                    best[key] = h
+        else:
+            self._raw_hits.extend(batch_hits)
+
+    def finalize(self) -> list[GenomicHit]:
+        if self.mode == "exact":
+            out = list(self._best_by_key.values())
+            out.sort(key=_hit_sort_key)
+            return out
+        return deduplicate_genomic_hits(self._raw_hits, mode=self.mode)
 
 
 def deduplicate_genomic_hits(

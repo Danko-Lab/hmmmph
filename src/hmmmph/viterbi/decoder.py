@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterable, Iterator
 from dataclasses import replace as _dc_replace
 from typing import Callable
 
@@ -495,6 +496,62 @@ class ViterbiDecoder:
             return out
 
         return _run_chunked(_decode_range, n_seqs, n_workers, chunk_size, progress_cb)
+
+    def annotate_batches(
+        self,
+        batches: Iterable[AttributionBatch],
+        sigma2: float | np.ndarray = 1.0,
+        sigma2_bg: float = 1.0,
+        bg_freqs: np.ndarray | None = None,
+        filter_negative_alpha: bool = True,
+        min_alpha: float = 0.0,
+        *,
+        seq_weight: float = 1.0,
+        pwm_pseudocount: float = 1.0,
+        seq_weight_cap_len: float | None = None,
+        emission_model: str = "gaussian",
+        attr_mode: str = "hypothetical",
+        alpha_mu: float | np.ndarray | None = None,
+        alpha_sigma: float | np.ndarray | None = None,
+        student_t_df: float = 4.0,
+        hybrid_proj_weight: float = 0.5,
+        sigma2_bg_proj: float | None = None,
+        sigma2_bg_quiet: float | None = None,
+        sigma2_bg_quiet_proj: float | None = None,
+        n_workers: int = 1,
+        chunk_size: int = 250,
+        progress_cb: Callable[[int], None] | None = None,
+        compute_posteriors: bool = False,
+    ) -> Iterator[tuple[str, list[Annotation]]]:
+        """Stream-decode an iterable of :class:`AttributionBatch` chunks out-of-core."""
+        for batch in batches:
+            batch_results = self.annotate_batch(
+                batch,
+                sigma2=sigma2,
+                sigma2_bg=sigma2_bg,
+                bg_freqs=bg_freqs,
+                filter_negative_alpha=filter_negative_alpha,
+                min_alpha=min_alpha,
+                seq_weight=seq_weight,
+                pwm_pseudocount=pwm_pseudocount,
+                seq_weight_cap_len=seq_weight_cap_len,
+                emission_model=emission_model,
+                attr_mode=attr_mode,
+                alpha_mu=alpha_mu,
+                alpha_sigma=alpha_sigma,
+                student_t_df=student_t_df,
+                hybrid_proj_weight=hybrid_proj_weight,
+                sigma2_bg_proj=sigma2_bg_proj,
+                sigma2_bg_quiet=sigma2_bg_quiet,
+                sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
+                n_workers=n_workers,
+                chunk_size=chunk_size,
+                progress_cb=progress_cb,
+                compute_posteriors=compute_posteriors,
+            )
+            del batch
+            yield from batch_results
+            del batch_results
 
     def annotate(
         self,

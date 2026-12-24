@@ -19,9 +19,12 @@ from hmmmph.eval import (
 )
 from hmmmph.io import (
     VALID_DEDUP_MODES,
+    AnnotationWriter,
     contribution_support_span,
     deduplicate_genomic_hits,
     is_projected_attribution_array,
+    iter_attribution_batches,
+    iter_attribution_batches_from_bigwig,
     load_annotations,
     load_attribution_batch,
     load_attribution_batch_from_bigwig,
@@ -82,6 +85,7 @@ from hmmmph.viterbi import (
 
 __all__ = [
     "Annotation",
+    "AnnotationWriter",
     "AttributionBatch",
     "AttributionMap",
     "EvalReport",
@@ -113,6 +117,8 @@ __all__ = [
     "fit_sigma2_bg",
     "fit_student_t_scale",
     "is_projected_attribution_array",
+    "iter_attribution_batches",
+    "iter_attribution_batches_from_bigwig",
     "load_annotations",
     "load_attribution_batch",
     "load_attribution_batch_from_bigwig",

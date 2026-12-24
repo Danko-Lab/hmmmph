@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from collections.abc import Iterator
 
 import numpy as np
 from tqdm import tqdm
@@ -14,25 +15,33 @@ from hmmmph.cli.common import (
     _add_common_dataset_args,
     _add_region_args,
     _log_step,
+    _non_negative_int,
     _peak_rss_mb,
     _positive_int,
 )
 from hmmmph.emission import VALID_ATTR_MODES, VALID_EMISSION_MODELS, information_content
 from hmmmph.io import (
     VALID_DEDUP_MODES,
-    deduplicate_genomic_hits,
+    AnnotationWriter,
+    GenomicHitCollector,
+    _resolve_crop_bounds,
+    _select_bigwig_sids,
+    is_npz_seekable,
+    iter_attribution_batches,
+    iter_attribution_batches_from_bigwig,
     load_attribution_batch,
     load_attribution_batch_from_bigwig,
+    load_fasta_index,
     load_motifs,
     load_region_intervals,
     load_region_intervals_bed,
     load_region_peak_names,
     load_seqlet_windows,
     peek_npz_seq_len,
-    project_annotations_to_genome,
+    peek_npz_shape,
     resolve_bigwig_region_layout,
+    sample_attribution_batch_npz,
     trim_motifs_by_contrib_scores,
-    write_annotations,
     write_genomic_hits_bed,
     write_genomic_hits_tsv,
 )
@@ -136,6 +145,18 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         help=(
             "Number of sequences per worker task (auto-sized for minibatch SGEMM "
             "and load balancing when omitted, e.g. 64–256)."
+        ),
+    )
+    ann.add_argument(
+        "--stream-batch-size",
+        type=_non_negative_int,
+        default=None,
+        metavar="N",
+        help=(
+            "Out-of-core I/O batch size (number of sequences held in RAM at once while "
+            "streaming .npz or BigWig inputs and writing --output incrementally). "
+            "Default: auto-sized to ~128 MiB per batch (32,768 seqs at 1 kb in projected "
+            "mode; 8,192 in hybrid/hypothetical). Pass 0 to load all sequences into memory."
         ),
     )
 
@@ -575,6 +596,58 @@ def _calibrate_emission_params(
     )
 
 
+_STREAM_TARGET_BYTES = 128 * 1024 * 1024
+_CALIB_MAX_SEQUENCES = 16384
+
+
+def _resolve_stream_batch_size(
+    stream_batch_size: int | None,
+    seq_len: int,
+    use_compact_proj: bool,
+) -> int | None:
+    """Resolve effective out-of-core I/O batch size (``None`` disables streaming)."""
+    if stream_batch_size is not None:
+        return None if stream_batch_size == 0 else int(stream_batch_size)
+    bytes_per_seq = max(1, int(seq_len)) * (4 if use_compact_proj else 16)
+    raw = _STREAM_TARGET_BYTES // bytes_per_seq
+    if raw < 1024:
+        return 1024
+    aligned = (raw // 1024) * 1024
+    return max(1024, min(65536, aligned))
+
+
+def _stratified_block_ranges(
+    n_total: int,
+    target_n: int,
+    n_blocks: int = 64,
+) -> list[tuple[int, int]]:
+    """Return disjoint contiguous ``(start, end)`` ranges spanning ``[0, n_total)``."""
+    if n_total <= 0 or target_n <= 0:
+        return []
+    if target_n >= n_total:
+        return [(0, n_total)]
+    nb = min(max(1, int(n_blocks)), target_n)
+    q_n, r_n = divmod(n_total, nb)
+    q_t, r_t = divmod(target_n, nb)
+    ranges: list[tuple[int, int]] = []
+    for k in range(nb):
+        start = k * q_n + min(k, r_n)
+        take = q_t + (1 if k < r_t else 0)
+        if take > 0:
+            ranges.append((start, start + take))
+    return ranges
+
+
+def _prepend_first_batch(
+    first_batch: AttributionBatch,
+    rest: Iterator[AttributionBatch],
+) -> Iterator[AttributionBatch]:
+    """Yield *first_batch* then release its reference before iterating *rest*."""
+    yield first_batch
+    del first_batch
+    yield from rest
+
+
 def _run_annotate(args: argparse.Namespace) -> None:
     verbose = args.verbose
     t_total = time.perf_counter()
@@ -646,8 +719,13 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     t0 = time.perf_counter()
     use_compact_proj = args.attr_mode == "projected" and args.emission_model != "gaussian"
+    stream_batch_size_arg = getattr(args, "stream_batch_size", None)
     bw_region_intervals: dict[str, tuple[str, int]] | None = None
+    bw_window_len: int | None = None
     bw_crop_offset: int | None = None
+    fasta_index: dict[str, tuple[int, int, int, int]] | None = None
+    selected_bw_sids: list[str] | None = None
+
     if has_bw:
         assert attr_bw is not None and fasta is not None
         bw_region_intervals, bw_window_len, bw_crop_offset = resolve_bigwig_region_layout(
@@ -657,35 +735,157 @@ def _run_annotate(args: argparse.Namespace) -> None:
             crop_width=args.crop_width,
             crop_offset=crop_offset_arg,
         )
-        _log_step(
-            verbose,
-            f"Loading projected attribution maps from {attr_bw} + {fasta} "
-            f"(window={bw_window_len}, crop_offset={bw_crop_offset}) ...",
+        selected_bw_sids = _select_bigwig_sids(
+            bw_region_intervals, indices=indices, max_examples=args.max_sequences
         )
-        attr_batch = load_attribution_batch_from_bigwig(
-            attr_bw,
-            fasta,
-            bw_region_intervals,
-            window_len=bw_window_len,
-            crop_offset=bw_crop_offset,
-            indices=indices,
-            max_examples=args.max_sequences,
-            n_jobs=max(1, args.workers),
-            projected_only=use_compact_proj,
-        )
+        n_total = len(selected_bw_sids)
+        seq_len = bw_window_len
+        fasta_index = load_fasta_index(fasta)
     else:
         assert args.attr is not None and args.ohe is not None
-        _log_step(verbose, f"Loading attribution maps from {args.attr} / {args.ohe} ...")
-        attr_batch = load_attribution_batch(
-            args.attr,
-            args.ohe,
-            indices=indices,
-            max_examples=args.max_sequences,
-            crop_width=args.crop_width,
-            warn_projected=(args.attr_mode != "projected"),
-            projected_only=use_compact_proj,
-        )
-    _log_step(verbose, f"  {attr_batch.n_sequences} sequences (len={attr_batch.seq_len}).", t0)
+        shape_a = peek_npz_shape(args.attr)
+        if len(shape_a) == 3:
+            n_raw, _, raw_len = shape_a
+            if indices is not None:
+                idx_arr = np.asarray(indices)
+                n_avail = (
+                    int(np.count_nonzero(idx_arr))
+                    if idx_arr.dtype == np.bool_
+                    else int(idx_arr.size)
+                )
+            else:
+                n_avail = n_raw
+            n_total = (
+                n_avail
+                if args.max_sequences is None
+                else min(n_avail, max(0, int(args.max_sequences)))
+            )
+            _, seq_len = _resolve_crop_bounds(raw_len, args.crop_width)
+        else:
+            n_total = 0
+            seq_len = 0
+
+    eff_batch_size = _resolve_stream_batch_size(stream_batch_size_arg, seq_len, use_compact_proj)
+    streaming = eff_batch_size is not None and n_total > eff_batch_size
+
+    pending_npz_iter: Iterator[AttributionBatch] | None = None
+    first_stream_batch: AttributionBatch | None = None
+    single_batch: AttributionBatch | None = None
+
+    if not streaming:
+        if has_bw:
+            assert attr_bw is not None and fasta is not None
+            assert bw_region_intervals is not None and bw_window_len is not None
+            assert bw_crop_offset is not None
+            _log_step(
+                verbose,
+                f"Loading projected attribution maps from {attr_bw} + {fasta} "
+                f"(window={bw_window_len}, crop_offset={bw_crop_offset}) ...",
+            )
+            single_batch = load_attribution_batch_from_bigwig(
+                attr_bw,
+                fasta,
+                bw_region_intervals,
+                window_len=bw_window_len,
+                crop_offset=bw_crop_offset,
+                indices=indices,
+                max_examples=args.max_sequences,
+                n_jobs=max(1, args.workers),
+                projected_only=use_compact_proj,
+                fasta_index=fasta_index,
+            )
+        else:
+            assert args.attr is not None and args.ohe is not None
+            _log_step(verbose, f"Loading attribution maps from {args.attr} / {args.ohe} ...")
+            single_batch = load_attribution_batch(
+                args.attr,
+                args.ohe,
+                indices=indices,
+                max_examples=args.max_sequences,
+                crop_width=args.crop_width,
+                warn_projected=(args.attr_mode != "projected"),
+                projected_only=use_compact_proj,
+            )
+        n_total = single_batch.n_sequences
+        seq_len = single_batch.seq_len
+        calib_batch = single_batch
+        _log_step(verbose, f"  {n_total} sequences (len={seq_len}).", t0)
+    else:
+        assert eff_batch_size is not None
+        calib_target = min(n_total, min(eff_batch_size, _CALIB_MAX_SEQUENCES))
+        if has_bw:
+            assert attr_bw is not None and fasta is not None
+            assert bw_region_intervals is not None and bw_window_len is not None
+            assert bw_crop_offset is not None and selected_bw_sids is not None
+            ranges = _stratified_block_ranges(n_total, calib_target)
+            calib_intervals = {
+                selected_bw_sids[i]: bw_region_intervals[selected_bw_sids[i]]
+                for s, e in ranges
+                for i in range(s, e)
+            }
+            _log_step(
+                verbose,
+                f"Streaming {n_total} sequences (len={seq_len}, batch_size={eff_batch_size}) "
+                f"from {attr_bw} + {fasta}; sampling {len(calib_intervals)} sequences across "
+                f"{len(ranges)} stratified blocks for calibration ...",
+            )
+            calib_batch = load_attribution_batch_from_bigwig(
+                attr_bw,
+                fasta,
+                calib_intervals,
+                window_len=bw_window_len,
+                crop_offset=bw_crop_offset,
+                n_jobs=max(1, args.workers),
+                projected_only=use_compact_proj,
+                fasta_index=fasta_index,
+            )
+            _log_step(verbose, f"  sampled {calib_batch.n_sequences} calibration sequences.", t0)
+        elif (
+            args.attr is not None
+            and args.ohe is not None
+            and indices is None
+            and is_npz_seekable(args.attr)
+            and is_npz_seekable(args.ohe)
+        ):
+            ranges = _stratified_block_ranges(n_total, calib_target)
+            _log_step(
+                verbose,
+                f"Streaming {n_total} sequences (len={seq_len}, batch_size={eff_batch_size}) "
+                f"from seekable {args.attr} / {args.ohe}; sampling {calib_target} sequences "
+                f"across {len(ranges)} stratified blocks for calibration ...",
+            )
+            calib_batch = sample_attribution_batch_npz(
+                args.attr,
+                args.ohe,
+                ranges,
+                crop_width=args.crop_width,
+                projected_only=use_compact_proj,
+            )
+            _log_step(verbose, f"  sampled {calib_batch.n_sequences} calibration sequences.", t0)
+        else:
+            assert args.attr is not None and args.ohe is not None
+            _log_step(
+                verbose,
+                f"Streaming {n_total} sequences (len={seq_len}, batch_size={eff_batch_size}) "
+                f"from {args.attr} / {args.ohe} (single-pass calibration on first batch) ...",
+            )
+            pending_npz_iter = iter_attribution_batches(
+                args.attr,
+                args.ohe,
+                batch_size=eff_batch_size,
+                indices=indices,
+                max_examples=args.max_sequences,
+                crop_width=args.crop_width,
+                warn_projected=(args.attr_mode != "projected"),
+                projected_only=use_compact_proj,
+            )
+            first_stream_batch = next(pending_npz_iter)
+            calib_batch = first_stream_batch
+            _log_step(
+                verbose,
+                f"  loaded first batch ({calib_batch.n_sequences} sequences) for calibration.",
+                t0,
+            )
 
     t_calib = time.perf_counter()
     _log_step(verbose, "Trimming motifs and estimating parameters ...")
@@ -730,7 +930,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             flush=True,
         )
 
-    bg_windows = sample_bg_windows(attr_batch)
+    bg_windows = sample_bg_windows(calib_batch)
     sigma2_bg_raw = fit_sigma2_bg(bg_windows)
     sigma2_bg_floored, sigma2_floored = apply_sigma2_floor(
         sigma2_raw, sigma2_bg_raw, floor_frac=args.sigma2_floor_frac
@@ -778,7 +978,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
         alpha_sigma,
     ) = _calibrate_emission_params(
         args,
-        attr_batch,
+        calib_batch,
         decode_motifs,
         calib_motifs,
         calib_windows,
@@ -799,8 +999,10 @@ def _run_annotate(args: argparse.Namespace) -> None:
     bg_freqs = (
         np.full(4, 0.25, dtype=np.float64)
         if args.uniform_bg_freqs
-        else estimate_bg_freqs(attr_batch)
+        else estimate_bg_freqs(calib_batch)
     )
+    del calib_batch, windows, calib_windows, bg_windows
+
     trans_motif = make_trans_motif(
         decode_motifs, expected_gap=args.expected_gap, prior_mode=args.prior_mode
     )
@@ -831,78 +1033,9 @@ def _run_annotate(args: argparse.Namespace) -> None:
         length_neutral_transitions=args.length_neutral_transitions,
     )
 
-    if args.chunk_size is not None:
-        chunk_size = args.chunk_size
-    elif args.workers > 1:
-        n_tasks = 4 * args.workers
-        chunk_size = max(32, min(256, (attr_batch.n_sequences + n_tasks - 1) // n_tasks))
-    else:
-        chunk_size = 250
-
-    t_decode = time.perf_counter()
-    with tqdm(
-        total=attr_batch.n_sequences, desc="Annotating", unit="seq", disable=not verbose
-    ) as pbar:
-        results = decoder.annotate_batch(
-            attr_batch,
-            sigma2=sigma2,
-            sigma2_bg=sigma2_bg,
-            bg_freqs=bg_freqs,
-            filter_negative_alpha=not args.keep_negative_alpha,
-            min_alpha=args.min_alpha,
-            seq_weight=args.seq_weight,
-            pwm_pseudocount=args.pwm_pseudocount,
-            seq_weight_cap_len=seq_weight_cap_len,
-            emission_model=args.emission_model,
-            attr_mode=args.attr_mode,
-            alpha_mu=alpha_mu,
-            alpha_sigma=alpha_sigma,
-            student_t_df=args.student_t_df,
-            hybrid_proj_weight=args.hybrid_proj_weight,
-            sigma2_bg_proj=sigma2_bg_proj,
-            sigma2_bg_quiet=sigma2_bg_quiet,
-            sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
-            n_workers=args.workers,
-            chunk_size=chunk_size,
-            progress_cb=pbar.update,
-            compute_posteriors=compute_posteriors,
-        )
-
-    if min_posterior > 0.0 or min_occupancy > 0.0:
-        results = [
-            (
-                sid,
-                [
-                    a
-                    for a in anns
-                    if (
-                        min_posterior <= 0.0
-                        or (a.posterior_prob is not None and a.posterior_prob >= min_posterior)
-                    )
-                    and (
-                        min_occupancy <= 0.0
-                        or (a.motif_occupancy is not None and a.motif_occupancy >= min_occupancy)
-                    )
-                ],
-            )
-            for sid, anns in results
-        ]
-
-    if verbose:
-        total_anns = sum(len(a) for _, a in results)
-        dt_decode = time.perf_counter() - t_decode
-        rate = attr_batch.n_sequences / dt_decode if dt_decode > 0 else 0.0
-        _log_step(
-            verbose,
-            f"  {total_anns} annotations across {attr_batch.n_sequences} sequences "
-            f"({rate:.1f} seq/s).",
-            t_decode,
-        )
-
-    t_write = time.perf_counter()
-    _log_step(verbose, f"Writing {args.output} ...")
-    write_annotations(args.output, results, include_posteriors=compute_posteriors)
-
+    # Prepare genomic hit collector up front so streaming batches can project & drop Annotations
+    genomic_collector: GenomicHitCollector | None = None
+    genomic_crop_offset = 0
     if output_genomic is not None or output_bed is not None:
         if regions_npz is not None:
             region_intervals = (
@@ -921,27 +1054,153 @@ def _run_annotate(args: argparse.Namespace) -> None:
             peak_names = load_region_peak_names(regions_bed)
 
         if bw_crop_offset is not None:
-            crop_offset = bw_crop_offset
+            genomic_crop_offset = bw_crop_offset
         elif crop_offset_arg is not None:
-            crop_offset = int(crop_offset_arg)
+            genomic_crop_offset = int(crop_offset_arg)
         elif args.crop_width is not None:
             assert args.attr is not None
             raw_len = peek_npz_seq_len(args.attr)
-            crop_offset = (raw_len - args.crop_width) // 2
+            genomic_crop_offset = (raw_len - args.crop_width) // 2
         else:
-            crop_offset = 0
+            genomic_crop_offset = 0
 
-        raw_genomic = project_annotations_to_genome(
-            results,
+        genomic_collector = GenomicHitCollector(
             region_intervals,
-            crop_offset=crop_offset,
+            crop_offset=genomic_crop_offset,
             peak_names=peak_names,
+            mode=dedup_mode,
         )
-        genomic_hits = deduplicate_genomic_hits(raw_genomic, mode=dedup_mode)
+
+    batch_iter: Iterator[AttributionBatch]
+    if not streaming:
+        assert single_batch is not None
+        batch_iter = _prepend_first_batch(single_batch, iter(()))
+        del single_batch
+    elif pending_npz_iter is not None:
+        assert first_stream_batch is not None
+        batch_iter = _prepend_first_batch(first_stream_batch, pending_npz_iter)
+        del first_stream_batch
+    elif has_bw:
+        assert attr_bw is not None and fasta is not None
+        assert bw_region_intervals is not None and bw_window_len is not None
+        assert bw_crop_offset is not None and eff_batch_size is not None
+        batch_iter = iter_attribution_batches_from_bigwig(
+            attr_bw,
+            fasta,
+            bw_region_intervals,
+            window_len=bw_window_len,
+            crop_offset=bw_crop_offset,
+            batch_size=eff_batch_size,
+            indices=indices,
+            max_examples=args.max_sequences,
+            n_jobs=max(1, args.workers),
+            projected_only=use_compact_proj,
+            fasta_index=fasta_index,
+        )
+    else:
+        assert args.attr is not None and args.ohe is not None and eff_batch_size is not None
+        batch_iter = iter_attribution_batches(
+            args.attr,
+            args.ohe,
+            batch_size=eff_batch_size,
+            indices=indices,
+            max_examples=args.max_sequences,
+            crop_width=args.crop_width,
+            warn_projected=(args.attr_mode != "projected"),
+            projected_only=use_compact_proj,
+        )
+
+    t_decode = time.perf_counter()
+    n_batches = 0
+    with (
+        AnnotationWriter(args.output, include_posteriors=compute_posteriors) as writer,
+        tqdm(total=n_total, desc="Annotating", unit="seq", disable=not verbose) as pbar,
+    ):
+        for batch in batch_iter:
+            n_batches += 1
+            if args.chunk_size is not None:
+                chunk_size = args.chunk_size
+            elif args.workers > 1:
+                n_tasks = 4 * args.workers
+                chunk_size = max(32, min(256, (batch.n_sequences + n_tasks - 1) // n_tasks))
+            else:
+                chunk_size = 250
+
+            batch_results = decoder.annotate_batch(
+                batch,
+                sigma2=sigma2,
+                sigma2_bg=sigma2_bg,
+                bg_freqs=bg_freqs,
+                filter_negative_alpha=not args.keep_negative_alpha,
+                min_alpha=args.min_alpha,
+                seq_weight=args.seq_weight,
+                pwm_pseudocount=args.pwm_pseudocount,
+                seq_weight_cap_len=seq_weight_cap_len,
+                emission_model=args.emission_model,
+                attr_mode=args.attr_mode,
+                alpha_mu=alpha_mu,
+                alpha_sigma=alpha_sigma,
+                student_t_df=args.student_t_df,
+                hybrid_proj_weight=args.hybrid_proj_weight,
+                sigma2_bg_proj=sigma2_bg_proj,
+                sigma2_bg_quiet=sigma2_bg_quiet,
+                sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
+                n_workers=args.workers,
+                chunk_size=chunk_size,
+                progress_cb=pbar.update,
+                compute_posteriors=compute_posteriors,
+            )
+            del batch
+            if min_posterior > 0.0 or min_occupancy > 0.0:
+                batch_results = [
+                    (
+                        sid,
+                        [
+                            a
+                            for a in anns
+                            if (
+                                min_posterior <= 0.0
+                                or (
+                                    a.posterior_prob is not None
+                                    and a.posterior_prob >= min_posterior
+                                )
+                            )
+                            and (
+                                min_occupancy <= 0.0
+                                or (
+                                    a.motif_occupancy is not None
+                                    and a.motif_occupancy >= min_occupancy
+                                )
+                            )
+                        ],
+                    )
+                    for sid, anns in batch_results
+                ]
+
+            writer.write_batch(batch_results)
+            if genomic_collector is not None:
+                genomic_collector.add_batch(batch_results)
+            del batch_results
+        total_anns = writer.n_written
+
+    if verbose:
+        dt_decode = time.perf_counter() - t_decode
+        rate = n_total / dt_decode if dt_decode > 0 else 0.0
+        batch_note = f" across {n_batches} batches" if streaming else ""
         _log_step(
             verbose,
-            f"  projected {len(raw_genomic)} genomic hits -> {len(genomic_hits)} "
-            f"(deduplicate={dedup_mode}, crop_offset={crop_offset})",
+            f"  {total_anns} annotations across {n_total} sequences{batch_note} "
+            f"({rate:.1f} seq/s) -> {args.output}.",
+            t_decode,
+        )
+
+    t_write = time.perf_counter()
+    if genomic_collector is not None:
+        genomic_hits = genomic_collector.finalize()
+        _log_step(
+            verbose,
+            f"  projected {genomic_collector.n_raw} genomic hits -> {len(genomic_hits)} "
+            f"(deduplicate={dedup_mode}, crop_offset={genomic_crop_offset})",
         )
         if output_genomic is not None:
             _log_step(verbose, f"Writing {output_genomic} ...")
@@ -954,7 +1213,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
 
     if verbose:
         print(
-            f"Done. [write {time.perf_counter() - t_write:.2f}s, "
+            f"Done. [post-write {time.perf_counter() - t_write:.2f}s, "
             f"total {time.perf_counter() - t_total:.2f}s, "
             f"parent peak RSS {_peak_rss_mb():.1f} MiB]",
             flush=True,
