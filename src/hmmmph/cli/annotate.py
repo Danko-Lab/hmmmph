@@ -155,9 +155,9 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         help=(
             "Out-of-core I/O batch size (number of sequences held in RAM at once while "
             "streaming .npz or BigWig inputs and writing --output incrementally with exact "
-            "zero-drift calibration). Default: auto-sized to ~256 MiB per batch (65,536 "
-            "seqs at 1 kb in projected mode; 16,384 in hybrid/hypothetical). Pass 0 to "
-            "load all sequences into memory."
+            "zero-drift calibration). Default: auto-sized to ~128 MiB/batch for BigWig "
+            "(32,768 seqs at 1 kb) and ~256 MiB/batch for .npz (65,536 in projected mode; "
+            "16,384 in hybrid/hypothetical). Pass 0 to load all sequences into memory."
         ),
     )
 
@@ -596,19 +596,23 @@ def _calibrate_emission_params(
     )
 
 
-_STREAM_TARGET_BYTES = 256 * 1024 * 1024
+_STREAM_TARGET_BYTES_NPZ = 256 * 1024 * 1024
+_STREAM_TARGET_BYTES_BW = 128 * 1024 * 1024
 
 
 def _resolve_stream_batch_size(
     stream_batch_size: int | None,
     seq_len: int,
     use_compact_proj: bool,
+    *,
+    is_bigwig: bool = False,
 ) -> int | None:
     """Resolve effective out-of-core I/O batch size (``None`` disables streaming)."""
     if stream_batch_size is not None:
         return None if stream_batch_size == 0 else int(stream_batch_size)
+    target_bytes = _STREAM_TARGET_BYTES_BW if is_bigwig else _STREAM_TARGET_BYTES_NPZ
     bytes_per_seq = max(1, int(seq_len)) * (4 if use_compact_proj else 16)
-    raw = _STREAM_TARGET_BYTES // bytes_per_seq
+    raw = target_bytes // bytes_per_seq
     if raw < 1024:
         return 1024
     aligned = (raw // 1024) * 1024
@@ -742,7 +746,9 @@ def _run_annotate(args: argparse.Namespace) -> None:
             n_total = 0
             seq_len = 0
 
-    eff_batch_size = _resolve_stream_batch_size(stream_batch_size_arg, seq_len, use_compact_proj)
+    eff_batch_size = _resolve_stream_batch_size(
+        stream_batch_size_arg, seq_len, use_compact_proj, is_bigwig=has_bw
+    )
     streaming = (
         eff_batch_size is not None
         and n_total > eff_batch_size

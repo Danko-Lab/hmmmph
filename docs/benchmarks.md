@@ -158,9 +158,10 @@ Measured on full-dataset end-to-end `hmmmph annotate` (I/O + exact calibration +
 
 | Dataset (ENCODE ID) | Input / Mode | Setting | Wall Time | Peak RSS | Parity vs. Full |
 | --- | --- | --- | ---: | ---: | :---: |
-| K562 ATAC-seq counts ([`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) / `ENCSR868FGK`, 269,718 peaks) | BigWig + FASTA (`projected`) | `--stream-batch-size 0` (in-memory) | `60.60s` | `3,175.6 MiB` | reference (`720,805` hits) |
-| | | **Auto streaming (`65,536`, default)** | **`38.97s`** (1.56× faster) | **`1,122.7 MiB`** (2.83× lower) | **byte-identical** (`1.0000`) |
-| | | `--stream-batch-size 16384` | **`42.07s`** (1.44× faster) | **`614.4 MiB`** (**5.17× lower**) | **byte-identical** (`1.0000`) |
+| K562 ATAC-seq counts ([`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) / `ENCSR868FGK`, 269,718 peaks) | BigWig + FASTA (`projected`) | `--stream-batch-size 0` (in-memory) | `56.54–60.60s` | `3,175.6 MiB` | reference (`720,805` hits) |
+| | | **Auto streaming (`32,768`, default)** | `60.29s` | **`779.5 MiB`** (**4.07× lower**) | **byte-identical** (`1.0000`) |
+| | | `--stream-batch-size 65536` | **`38.97s`** | **`1,122.7 MiB`** (2.83× lower) | **byte-identical** (`1.0000`) |
+| | | `--stream-batch-size 16384` | **`42.07s`** | **`614.4 MiB`** (**5.17× lower**) | **byte-identical** (`1.0000`) |
 | K562 PRO-cap count (`ENCSR220XSM`, 56,129 peaks) | `.npz` (`hybrid`) | `--stream-batch-size 0` (in-memory) | `22.33s` | `1,422.1 MiB` | reference (`361,964` hits) |
 | | | **Auto streaming (`16,384`, default)** | `27.31s` | **`939.4 MiB`** (1.51× lower) | **byte-identical** (`1.0000`) |
 | K562 PRO-cap count (`ENCSR220XSM`, 56,129 peaks) | `.npz` (`projected`) | **Auto (`65,536`, single-pass)** | **`14.48s`** | **`856.8 MiB`** | reference (`251,405` hits) |

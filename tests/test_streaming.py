@@ -412,9 +412,11 @@ class TestStreamingHelpers:
     def test_resolve_stream_batch_size(self):
         assert _resolve_stream_batch_size(0, 1000, True) is None
         assert _resolve_stream_batch_size(4096, 1000, True) == 4096
-        assert _resolve_stream_batch_size(None, 1000, True) == 65536
-        assert _resolve_stream_batch_size(None, 1000, False) == 16384
-        assert _resolve_stream_batch_size(None, 2114, True) < 65536
+        assert _resolve_stream_batch_size(None, 1000, True, is_bigwig=False) == 65536
+        assert _resolve_stream_batch_size(None, 1000, True, is_bigwig=True) == 32768
+        assert _resolve_stream_batch_size(None, 1000, False, is_bigwig=False) == 16384
+        assert _resolve_stream_batch_size(None, 2114, True, is_bigwig=False) < 65536
+        assert _resolve_stream_batch_size(None, 2114, True, is_bigwig=True) < 32768
         assert _resolve_stream_batch_size(None, 10000, True) < 10000
 
 
