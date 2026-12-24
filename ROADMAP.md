@@ -31,6 +31,9 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ## Medium-Term (v0.3+)
 
+- **Additional motif input formats & curation/renaming**
+  - Support loading curated motifs from MEME, JASPAR, PFM/CWM TSVs, and Fi-NeMo `motif_data.tsv` files in addition to TF-MoDISco HDF5.
+  - Support a motif curation/mapping file to include, exclude, rename, or group motifs (e.g., attaching Tomtom database names to TF-MoDISco pattern IDs in both annotations and reports).
 - **Overlapping & composite motif resolution**
   - Explore optional multi-pass residual decoding (peeling off primary Viterbi hits and decoding significant residual attribution) or explicit composite-motif annotation for genuinely overlapping TF binding sites, while preserving HMMMPH's zero-self-fragmentation guarantee by default.
 - **Richer regulatory grammar diagnostics in `hmmmph report`**
