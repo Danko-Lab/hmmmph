@@ -9,7 +9,7 @@ Given a TF-MoDISco HDF5 motif library and sequence attribution maps (either `(n,
 - **Zero overlapping or self-fragmented hits** by construction — especially helpful for short and self-similar motifs (e.g., 4–5 bp Inr, TATA).
 - **Shared-variance Bayesian emission (`gaussian_bayes`, default)** with an empirical positive-amplitude prior fitted from TF-MoDISco seqlets, sticky **two-state background** (`bg_quiet` + `bg_active`, calibrated with `--active-bg-quantile 85.0 --active-bg-floor-frac 0.25` across PRO-cap, ATAC, DNase, and TF ChIP-seq), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**.
 - **Exact semi-Markov Forward–Backward posteriors (`--posteriors`)** — opt-in calibrated `[0, 1]` per-hit `posterior_prob` (`P(hit)`) and `motif_occupancy` (`P(any)`) confidence scores separating motif-family/shift ambiguity from background noise, with optional `--min-posterior` and `--min-occupancy` filtering.
-- **Self-contained Fi-NeMo-style HTML QC reports** with vector SVG logos, seqlet recall, projected & hypothetical $R^2$, empirical Hit–Seqlet CWM similarity, posterior summaries, and multi-threaded **`figwig` BigWig metaplots** (stranded and unstranded).
+- **Self-contained Fi-NeMo-style HTML QC reports** with vector SVG logos, seqlet recall, projected & hypothetical R², empirical Hit–Seqlet CWM similarity, posterior summaries, and multi-threaded **`figwig` BigWig metaplots** (stranded and unstranded).
 
 ## Installation
 
@@ -26,13 +26,13 @@ uv add hmmmph
 uv pip install hmmmph
 ```
 
-Standard `pip` is also supported (`pip install hmmmph`). For editable/development installation, testing, and linting, see [CONTRIBUTING.md](CONTRIBUTING.md).
+Standard `pip` is also supported (`pip install hmmmph`). For editable/development installation, testing, and linting, see [CONTRIBUTING.md](https://github.com/Danko-Lab/hmmmph/blob/main/CONTRIBUTING.md).
 
 ## Quick Start
 
 ### 1. Call motif instances (`hmmmph annotate`)
 
-Recommended configurations validated across K562 PRO-cap BPNet and ENCODE GRAMMAR ATAC/DNase/TF ChIP-seq benchmarks ([docs/benchmarks.md](docs/benchmarks.md)):
+Recommended configurations validated across K562 PRO-cap BPNet and ENCODE GRAMMAR ATAC/DNase/TF ChIP-seq benchmarks ([docs/benchmarks.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/benchmarks.md)):
 
 ```bash
 # Default pick: gaussian_bayes + projected + two_state (from .npz attributions + OHE)
@@ -73,7 +73,7 @@ hmmmph annotate \
   --workers 8 --verbose
 ```
 
-Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score` (plus `posterior_prob`, `motif_occupancy` when `--posteriors`, `--min-posterior`, or `--min-occupancy` is enabled). See [docs/cli.md](docs/cli.md) for all flags (including `--min-snr 0.25` to exclude low-SNR repeat elements).
+Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score` (plus `posterior_prob`, `motif_occupancy` when `--posteriors`, `--min-posterior`, or `--min-occupancy` is enabled). See [docs/cli.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/cli.md) for all flags (including `--min-snr 0.25` to exclude low-SNR repeat elements).
 
 ### 2. Generate an HTML QC report (`hmmmph report`)
 
@@ -99,7 +99,7 @@ hmmmph report \
   --output report_atac.html
 ```
 
-Omit `--attr`/`--ohe` and signal flags for a lightweight count/logo report. See [docs/report-guide.md](docs/report-guide.md) for definitions of all QC metrics and plots.
+Omit `--attr`/`--ohe` and signal flags for a lightweight count/logo report. See [docs/report-guide.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/report-guide.md) for definitions of all QC metrics and plots.
 
 ### 3. Python API
 
@@ -124,25 +124,25 @@ The pipeline streams `.npz` or contribution BigWig inputs into **2-bit byte-pack
 
 Measured on 8 CPUs (`projected` + `gaussian_bayes` + `two_state`, `1,000 bp` windows):
 
-| Dataset (ENCODE ID) | Peaks | States ($K$) | Decode — Viterbi | Decode — `+Posteriors` | Peak RSS |
+| Dataset (ENCODE ID) | Peaks | States (K) | Decode — Viterbi | Decode — `+Posteriors` | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | K562 PRO-cap count (`ENCSR220XSM`) | 56,129 | 44 | **3.44s** (`16,300 seq/s`) | **14.97s** | **0.9 GiB** |
 | K562 PRO-cap profile (`ENCSR220XSM`) | 56,129 | 76 | **4.19s** (`13,400 seq/s`) | **13.24s** | **0.9 GiB** |
 | K562 CTCF ChIP-seq (`ENCSR263BFL`) | 45,913 | 6 | **0.57s** (`80,500 seq/s`) | **2.00s** | **0.8 GiB** |
 | K562 ATAC-seq (`ENCSR893SUD`, 25k) | 25,000 | 120 | **1.49s** (`16,800 seq/s`) | **7.44s** | **~1.1 GiB** |
 
-Full-dataset `hmmmph report` (QC evaluation + empirical Hit CWMs + `figwig` BigWig metaplots + vector SVG HTML + TSVs) completes in **17–24s** (`1.4 GiB` RSS) for 56,129 K562 PRO-cap peaks and **37–43s** for all 269,718 K562 ATAC-seq peaks. See [docs/benchmarks.md](docs/benchmarks.md) for full accuracy and runtime tables.
+Full-dataset `hmmmph report` (QC evaluation + empirical Hit CWMs + `figwig` BigWig metaplots + vector SVG HTML + TSVs) completes in **17–24s** (`1.4 GiB` RSS) for 56,129 K562 PRO-cap peaks and **37–43s** for all 269,718 K562 ATAC-seq peaks. See [docs/benchmarks.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/benchmarks.md) for full accuracy and runtime tables.
 
 ## Documentation
 
 | Document | Description |
 | --- | --- |
-| [docs/cli.md](docs/cli.md) | Full `hmmmph annotate` & `hmmmph report` CLI flag reference, file formats, and recipes |
-| [docs/model-and-calibration.md](docs/model-and-calibration.md) | Semi-Markov HMM formulation, emission models, two-state background, diffuse-pattern mitigation, and short-motif behavior |
-| [docs/report-guide.md](docs/report-guide.md) | Interpreting HTML QC metrics (Projected/Hyp $R^2$, Seqlet/Strand/Any recall, Hit–Seqlet CWM similarity, metaplots) & companion TSVs |
-| [docs/benchmarks.md](docs/benchmarks.md) | K562 PRO-cap BPNet benchmarks vs. Fi-NeMo, diffuse-pattern audit, and reproducing benchmarks |
-| [docs/architecture.md](docs/architecture.md) | Package layout, 2-bit DNA data model, and SGEMM + Numba performance architecture |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Development install (`uv`), tests, linting/typechecking, benchmarking, and releasing |
-| [ROADMAP.md](ROADMAP.md) | Planned features and future directions |
-| [CHANGELOG.md](CHANGELOG.md) | Release history and notable changes |
-| [historical_notes/](historical_notes/README.md) | Archived pre-redesign audits and early design logs |
+| [docs/cli.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/cli.md) | Full `hmmmph annotate` & `hmmmph report` CLI flag reference, file formats, and recipes |
+| [docs/model-and-calibration.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/model-and-calibration.md) | Semi-Markov HMM formulation, emission models, two-state background, diffuse-pattern mitigation, and short-motif behavior |
+| [docs/report-guide.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/report-guide.md) | Interpreting HTML QC metrics (Projected/Hyp R², Seqlet/Strand/Any recall, Hit–Seqlet CWM similarity, metaplots) & companion TSVs |
+| [docs/benchmarks.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/benchmarks.md) | K562 PRO-cap BPNet benchmarks vs. Fi-NeMo, diffuse-pattern audit, and reproducing benchmarks |
+| [docs/architecture.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/architecture.md) | Package layout, 2-bit DNA data model, and SGEMM + Numba performance architecture |
+| [CONTRIBUTING.md](https://github.com/Danko-Lab/hmmmph/blob/main/CONTRIBUTING.md) | Development install (`uv`), tests, linting/typechecking, benchmarking, and releasing |
+| [ROADMAP.md](https://github.com/Danko-Lab/hmmmph/blob/main/ROADMAP.md) | Planned features and future directions |
+| [CHANGELOG.md](https://github.com/Danko-Lab/hmmmph/blob/main/CHANGELOG.md) | Release history and notable changes |
+| [historical_notes/](https://github.com/Danko-Lab/hmmmph/blob/main/historical_notes/README.md) | Archived pre-redesign audits and early design logs |
