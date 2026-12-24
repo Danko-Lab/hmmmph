@@ -18,11 +18,10 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ## Near-Term (`v0.2`)
 
-- **Additional motif input formats & curation/renaming**
-  - Support loading curated motifs from MEME, JASPAR, PFM/CWM TSVs, and Fi-NeMo `motif_data.tsv` files in addition to TF-MoDISco HDF5.
-  - Support a motif curation/mapping file to include, exclude, rename, or group motifs (e.g., attaching Tomtom database names to TF-MoDISco pattern IDs in both annotations and reports).
-- **Optional transition-prior EM for unlabeled motif libraries**
-  - Building on exact semi-Markov forward–backward inference (`--posteriors` and `ViterbiDecoder.forward_backward`), enable optional transition-prior-only EM refinement of motif entry probabilities and quiet/active background transitions when transferring curated MEME/JASPAR motif libraries onto datasets without TF-MoDISco seqlet windows.
+- **Out-of-core streaming annotation**
+  - Stream chunks directly from `.npz` or contribution BigWig + FASTA into the decoder and write annotations incrementally without holding the full dataset's `float32` attribution tensor in RAM, enabling genome-scale (>500k–3M regions) runs on modest memory budgets.
+- **Optional transition-prior EM**
+  - Building on exact semi-Markov forward–backward inference (`--posteriors` and `ViterbiDecoder.forward_backward`), enable optional transition-prior-only EM refinement of motif entry probabilities and quiet/active background transitions when transferring TF-MoDISco motif libraries across datasets or conditions.
 - **Broader assay & model coverage**
   - Extend cross-assay validation to additional architectures and modalities beyond PRO-cap, ATAC-seq, DNase-seq, and TF ChIP-seq — including ProCapNet, ReporterNet, Cherimoya, ChIP-nexus, and RNA-binding / splicing models.
 - **Python 3.15 support**
@@ -48,9 +47,5 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ## Performance & Ecosystem
 
-- **Out-of-core streaming annotation**
-  - Stream chunks directly from `.npz` / HDF5 into the decoder without holding the full dataset's `float32` attribution tensor in RAM, enabling genome-scale (>500k peaks) runs on modest memory budgets.
 - **Optional PyTorch + Triton GPU acceleration (`hmmmph[gpu]`)**
-  - Evaluate a batched PyTorch (cuBLAS GEMM) + fused Triton (1 thread-block per sequence semi-Markov DP/FB) backend targeted at large motif libraries ($K > 300$), multi-million-sequence atlases, and GPU-resident `bpnet-lite` / `tangermeme` tensors, keeping the pure-CPU Numba/OpenBLAS backend as the zero-GPU default.
-- **Python ecosystem interoperability**
-  - Direct helpers accepting in-memory objects from `bpnet-lite`, `tangermeme`, and `modiscolite` without intermediate `.npz` / `.h5` serialization.
+  - Evaluate a batched PyTorch (cuBLAS GEMM) + fused Triton (1 thread-block per sequence semi-Markov DP/FB) backend targeted at very large motif libraries ($K > 300$) or multi-million-sequence atlases, keeping the pure-CPU Numba/OpenBLAS backend as the zero-GPU default.
