@@ -124,6 +124,30 @@ def _add_report_subparser(sub: argparse._SubParsersAction) -> None:
     )
     _add_region_args(rep, purpose="BigWig metaplots or --attr-bw extraction")
     rep.add_argument(
+        "--seqlet-offset",
+        type=int,
+        default=None,
+        metavar="BP",
+        help=(
+            "Base-pair offset added to TF-MoDISco seqlet coordinates to align them "
+            "with the evaluated attribution window (e.g. 250 for 500 bp ChromBPNet "
+            "seqlets inside 1,000 bp peaks, or 300 for 400 bp BPNet ChIP-seq seqlets). "
+            "Mutually exclusive with --seqlet-window."
+        ),
+    )
+    rep.add_argument(
+        "--seqlet-window",
+        type=_positive_int,
+        default=None,
+        metavar="BP",
+        help=(
+            "Width (bp) of the centered TF-MoDISco seqlet window (e.g. 500 for "
+            "ENCODE ChromBPNet ATAC/DNase or 400 for ENCODE BPNet TF ChIP-seq). "
+            "Automatically sets seqlet offset to (eval_window - seqlet_window) // 2. "
+            "Mutually exclusive with --seqlet-offset."
+        ),
+    )
+    rep.add_argument(
         "--metaplot-flank",
         type=_positive_int,
         default=100,
@@ -181,6 +205,8 @@ def _run_report(args: argparse.Namespace) -> None:
         regions_bed=args.regions_bed,
         region_width=args.region_width,
         crop_offset=args.crop_offset,
+        seqlet_offset=args.seqlet_offset,
+        seqlet_window=args.seqlet_window,
         metaplot_flank=args.metaplot_flank,
         metaplot_max_hits=args.metaplot_max_hits,
         signal_label=args.signal_label,

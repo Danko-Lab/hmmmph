@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
 ### Added
+- **Sub-window TF-MoDISco seqlet alignment in `hmmmph report`**:
+  - Added `--seqlet-offset` and `--seqlet-window` to `hmmmph report` / `write_report` (and `seqlet_offset` / `max_len` to `load_seqlet_intervals`) for native seqlet-recall alignment on ENCODE GRAMMAR ChromBPNet (500 bp seqlets) and BPNet TF ChIP-seq (400 bp seqlets) inside 1,000 bp peak windows.
 - **Redesigned semi-Markov HMM emission & calibration engine** ([#2](https://github.com/Danko-Lab/hmmmph/pull/2)):
   - Forward and reverse-complement motif states (`--revcomp` / `--no-revcomp`, enabled by default).
   - Shared-variance Bayesian Gaussian emission (`--emission-model gaussian_bayes`, default) with exact analytical marginalization of positive motif amplitude $\alpha > 0$ under an empirical truncated-normal prior fitted from TF-MoDISco seqlet windows (`fit_alpha_priors`), plus heavy-tailed `--emission-model student_t` and legacy plug-in MLE `--emission-model gaussian`.
@@ -59,4 +63,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed unreachable pure-NumPy fallback paths and `try: import numba` shims now that `numba>=0.59` is a required dependency ([#2](https://github.com/Danko-Lab/hmmmph/pull/2), [#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
 - Removed unused pre-release helpers `template_from_pwm` and `reverse_complement_motif` (use `Motif.reverse_complement()`) ([#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
 
-[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/5cd6e13...HEAD
+[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Danko-Lab/hmmmph/releases/tag/v0.1.0

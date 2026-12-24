@@ -20,6 +20,9 @@ Computed by `evaluate_seqlet_recall` (`src/hmmmph/eval/metrics.py`). A TF-MoDISc
 - **Strand:** fraction of seqlets overlapped by a hit with the **same motif name AND the same strand** (`+`/`-`). A small gap below `Seqlet recall` is normal for palindromic or near-symmetric motifs (e.g., CREB, E-box, TATA/AT-rich) where `+` and `-` score nearly identically.
 - **Any:** fraction of seqlets overlapped by **any called motif hit**, regardless of motif identity or strand.
 
+> **Sub-window TF-MoDISco seqlets (e.g., ENCODE GRAMMAR):**  
+> When TF-MoDISco was run on a centered sub-window (such as 500 bp for ChromBPNet ATAC/DNase or 400 bp for BPNet TF ChIP-seq) inside 1,000 bp evaluated peaks, pass `--seqlet-window 500` / `--seqlet-window 400` (or explicit `--seqlet-offset 250` / `300`) so seqlet recall aligns natively with the full-peak annotations.
+
 > **Why can global `Seqlet recall` be noticeably lower than `Any`?**  
 > The denominator includes all seqlets from **all patterns** in `--motifs` — including any diffuse/degenerate patterns dropped by quality filters during `hmmmph annotate`. Dropped motifs have `0%` exact-motif recall by definition, while a high **Any** recall (e.g., `98.5%`) confirms that their seqlets are still absorbed by the kept core motifs. Check per-motif recall on individual motif cards to evaluate kept motifs directly.
 

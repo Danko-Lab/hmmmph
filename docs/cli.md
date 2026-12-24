@@ -208,6 +208,8 @@ hmmmph report \
 | `--regions-npz REGIONS_NPZ` | `None` | Fi-NeMo `regions.npz` providing `(chr, start)` genomic anchors for BigWig metaplots. |
 | `--regions-bed REGIONS_BED` (`--region-width W`) | `None` | BED / `narrowPeak(.gz)` genomic anchors (optional `--region-width` centers on peak summits). |
 | `--crop-offset BP` | auto-inferred | Base-pair offset from region start to annotation window start (inferred from `--attr` + `--crop-width` when omitted). |
+| `--seqlet-offset BP` | `None` | Base-pair offset added to TF-MoDISco seqlet coordinates to align with the evaluated window (e.g., `250` for 500 bp ChromBPNet seqlets in 1,000 bp peaks; mutually exclusive with `--seqlet-window`). |
+| `--seqlet-window BP` | `None` | Centered TF-MoDISco seqlet window width in bp (e.g., `500` for ChromBPNet ATAC/DNase or `400` for BPNet TF ChIP-seq); sets offset to `(eval_window - seqlet_window) // 2`. |
 | `--metaplot-flank BP` | `100` | Half-window flank around each hit center. |
 | `--metaplot-max-hits N` | `5000` | Max hits sampled per motif for metaplot aggregation. |
 | `--signal-label LABEL` | `None` | Y-axis label on metaplot figures. |

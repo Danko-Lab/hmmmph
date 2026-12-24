@@ -386,6 +386,8 @@ def write_report(
     regions_bed: str | Path | None = None,
     region_width: int | None = None,
     crop_offset: int | None = None,
+    seqlet_offset: int | None = None,
+    seqlet_window: int | None = None,
     metaplot_flank: int = 100,
     metaplot_max_hits: int = 5000,
     signal_label: str | None = None,
@@ -426,6 +428,10 @@ def write_report(
         raise ValueError("Provide both --attr and --ohe together for attribution QC")
     if has_bw_attr and (attr_bw is None or fasta_path is None):
         raise ValueError("Provide both --attr-bw and --fasta together for BigWig attribution QC")
+    if seqlet_offset is not None and seqlet_window is not None:
+        raise ValueError("Provide either seqlet_offset or seqlet_window, not both")
+    if seqlet_window is not None and seqlet_window <= 0:
+        raise ValueError(f"seqlet_window must be positive; got {seqlet_window}")
 
     eval_report: EvalReport | None = None
     empirical_hit_cwms: dict[str, np.ndarray] = {}
@@ -484,11 +490,20 @@ def write_report(
                 threshold=decode_cwm_trim_threshold,
                 pattern_groups=pattern_groups,
             )
+        if seqlet_offset is not None:
+            resolved_seqlet_offset = int(seqlet_offset)
+        elif seqlet_window is not None:
+            resolved_seqlet_offset = (attr_batch.seq_len - int(seqlet_window)) // 2
+        else:
+            resolved_seqlet_offset = 0
+
         seqlets = load_seqlet_intervals(
             motifs_path,
             pattern_groups=pattern_groups,
             trim_spans=trim_spans,
             allowed_seq_ids=set(eval_seq_ids),
+            seqlet_offset=resolved_seqlet_offset,
+            max_len=attr_batch.seq_len,
         )
         if seqlets:
             sub_counts: dict[str, int] = defaultdict(int)
