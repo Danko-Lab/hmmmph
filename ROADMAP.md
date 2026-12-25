@@ -16,14 +16,18 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
-## Near-Term (`v0.2`)
+## Near-Term (`v0.2.0`)
 
-- **Out-of-core streaming annotation**
-  - Stream chunks directly from `.npz` or contribution BigWig + FASTA into the decoder and write annotations incrementally without holding the full dataset's `float32` attribution tensor in RAM, enabling genome-scale (>500k–3M regions) runs on modest memory budgets.
-- **Optional transition-prior EM**
-  - Building on exact semi-Markov forward–backward inference (`--posteriors` and `ViterbiDecoder.forward_backward`), enable optional transition-prior-only EM refinement of motif entry probabilities and quiet/active background transitions when transferring TF-MoDISco motif libraries across datasets or conditions.
+- **Out-of-core streaming annotation (`--stream-batch-size`)** *(shipped on `main`, PR #16)*
+  - Zero-drift streaming from `.npz` or contribution BigWig + FASTA into the decoder with incremental TSV writing and exact calibration sampling (`5.17×` lower peak RSS on 270k ATAC peaks, byte-identical output).
+- **Per-sequence / local-window noise scaling**
+  - Estimate active-background variance adaptively per sequence (with empirical-Bayes shrinkage toward the dataset-level scale and a quiet-flank floor) so moderate-amplitude binding sites (e.g., `NRF1`, `CREB1`, `YY1`) in quieter peaks are not suppressed by a single global `q85` scale dominated by the highest-attribution `CTCF`/`GATA1` peaks.
+- **Posterior-decoded calling**
+  - Emit non-overlapping motif calls directly from exact semi-Markov Forward–Backward segment and occupancy posteriors (`P(any)` / `P(m, i)`) in addition to hard MAP Viterbi, rescuing genuine sites where posterior mass splits across palindromes, 1-bp shifts, or paralogs (`ETS`/`GABPA`, `SP1`/`KLF`) while preserving zero overlapping hits.
+- **Transition-prior EM & assay-class tuning guidance**
+  - Building on `ViterbiDecoder.forward_backward`, add optional 1–2 round empirical-Bayes EM (Baum–Welch) refinement of motif entry probabilities (`expected_gap`, `trans_motif`) and quiet/active background run lengths so hit density adapts automatically across sparse TF ChIP-seq, intermediate ATAC/DNase, and dense PRO-cap promoters (alongside documented assay-class presets/guidance).
 - **Broader assay & model coverage**
-  - Extend cross-assay validation to additional architectures and modalities beyond PRO-cap, ATAC-seq, DNase-seq, and TF ChIP-seq — including ProCapNet, ReporterNet, Cherimoya, ChIP-nexus, and RNA-binding / splicing models.
+  - Extend cross-assay and orthogonal biological validation to additional architectures and modalities beyond PRO-cap, ATAC-seq, DNase-seq, and TF ChIP-seq — including ProCapNet, ReporterNet, Cherimoya, ChIP-nexus, and RNA-binding / splicing models.
 - **Python 3.15 support**
   - Add Python 3.15 to the CI test matrix and package classifiers once upstream `h5py` ships `cp315` wheels.
 
