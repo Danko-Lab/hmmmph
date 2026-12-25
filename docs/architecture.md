@@ -27,9 +27,9 @@ src/hmmmph/
 ├── viterbi/
 │   ├── params.py     # ViterbiDecoderParams, two-state log transitions, shared-memory _run_chunked
 │   ├── dp.py         # Unified single- & two-state length-grouped Numba DP and traceback kernels
-│   ├── forward_backward.py # Compiled length-grouped semi-Markov Forward–Backward posterior kernels
-│   ├── fused_gb.py   # Zero-GIL minibatch SGEMM + branch-and-bound lazy PWM + optional FB gaussian_bayes decoder
-│   └── decoder.py    # ViterbiDecoder (decode, annotate_batch, annotate_batches, forward_backward), viterbi(), annotate()
+│   ├── forward_backward.py # Compiled length-grouped semi-Markov Forward–Backward & dense/sparse MEA DP kernels
+│   ├── fused_gb.py   # Zero-GIL minibatch SGEMM + branch-and-bound lazy PWM + active-halo FB & MEA gaussian_bayes decoder
+│   └── decoder.py    # ViterbiDecoder (decode, decode_posterior, annotate_batch, annotate_batches, forward_backward), viterbi(), annotate()
 ├── eval/
 │   ├── types.py      # EvalReport & per-motif/bucket/recall/recon/CWM/fragmentation dataclasses
 │   ├── metrics.py    # Seqlet/strand/any recall, hit fragmentation/overlap, zero/shuffled null generators
@@ -68,7 +68,7 @@ For the default `gaussian_bayes` emission model, `ViterbiDecoder.annotate_batch`
    - Precomputes exact per-motif background-stay lower bounds (`m_s_prec_min` / `m_ip_min_f32`) so `_score_viterbi_proj_fast` prunes `91–99%` of candidate windows with a single `float32` comparison and zero runtime mode branches.
    - Because smoothed motif log-PWMs satisfy $\log p_m \le 0$ everywhere (including under `--seq-weight-cap-len`) and $\log \Phi(z) \le 0$, evaluating the cheap PWM lookup sum *before* transcendental `_log_norm_cdf` (`math.erfc`) yields an exact upper bound that skips ~70% of remaining CDF evaluations with bit-exact Viterbi parity (within `float32` rounding; verified by `scripts/check_viterbi_paths.py --exact-only`).
    - 1-byte `has_motif_end` guards in `_dp_single_grouped` / `_dp_two_state_grouped` skip the length-group scan on >95% of positions with zero ending motifs (~1.3–2.0× faster Viterbi; `13k–80k seq/s` on 8 CPUs).
-5. **Two-pass active-halo Forward–Backward (`--posteriors`, `forward_backward.py`):**
-   - Pass 1 runs the tight Viterbi path (skipping Forward–Backward completely on 0-hit sequences).
-   - Pass 2 populates `group_lse` within merged `max_L + 40` bp hit halos at `20`-nat margin (preserving all non-halo Viterbi cells), then runs `_fb_single_grouped` / `_fb_two_state_grouped` with 1-byte `has_lse_start` / `has_lse_end` guards and an exact `-37.0`-nat `_logaddexp` shortcut (`0` ULP error in `float64`), achieving `max |ΔP| ≤ 1.7e-5` vs. exact unpruned Forward–Backward at 1.5–2.6× faster runtime.
+5. **Two-pass active-halo Forward–Backward & MEA posterior decoding (`--posteriors`, `--decode-mode posterior`, `forward_backward.py`):**
+   - **Viterbi + `--posteriors`:** Pass 1 runs the tight Viterbi path (skipping Forward–Backward completely on 0-hit sequences). Pass 2 populates `group_lse` within merged `max_L + 40` bp hit halos at `20`-nat margin (preserving all non-halo Viterbi cells), then runs `_fb_single_grouped` / `_fb_two_state_grouped` with 1-byte `has_lse_start` / `has_lse_end` guards and an exact `-37.0`-nat `_logaddexp` shortcut (`0` ULP error in `float64`), achieving `max |ΔP| ≤ 1.7e-5` vs. exact unpruned Forward–Backward at 1.5–2.6× faster runtime.
+   - **MEA posterior decoding (`--decode-mode posterior`):** Pass 1 uses the exact logit seed bound $P(m, s \mid X, S) \ge p_{\min} \implies \Delta(m, s) \ge \operatorname{logit}(p_{\min})$ (`_find_posterior_seeds_proj_fast`) to skip 0-seed sequences and quiet flanks via `float32` Stage-0 pruning; Pass 2 populates `group_lse` inside merged seed halos and collects surviving candidates in a single pass (`_fill_halo_lse_and_collect`), then executes `_fb_*_grouped` and $O(N + n_\text{cand})$ sparse MEA DP (`_mea_dp_sparse_into`), matching dense `decode_posterior` hit-for-hit at `1.03–1.9×` the runtime of `viterbi + --posteriors`.
 6. **Fast QC & vector SVG reporting:** `eval/reconstruction.py:_eval_batch_nonoverlap` computes global/per-sequence projected & hypothetical $R^2$ and empirical Hit CWMs in a single compiled Numba pass; `metaplot.py` extracts BigWig slices across threads with `figwig`; and `report/svg.py` renders all motif logos, histograms, and metaplots as compact vector SVGs using cached font glyph paths.

@@ -6,13 +6,17 @@ Benchmarks across **K562 PRO-cap BPNet** ([`ENCSR220XSM`](https://www.encodeproj
 
 ## Recommended Configurations
 
-Current `hmmmph annotate` defaults (`--emission-model gaussian_bayes --attr-mode projected --background-model two_state --active-bg-quantile 85.0 --active-bg-floor-frac 0.25 --seq-weight 0.25 --prior-mode seqlet --expected-gap 20.0 --revcomp`):
+Current `v0.2.0` `hmmmph annotate` defaults (`--emission-model gaussian_bayes --attr-mode projected --background-model two_state --active-bg-quantile 85.0 --active-bg-floor-frac 0.25 --alpha-prior half_normal --seq-weight 0.4 --prior-mode seqlet --seqlet-exponent 1.0 --expected-gap 20.0 --decode-mode viterbi --revcomp`):
 
-1. **Default pick — `gaussian_bayes:projected:two_state`** (`hmmmph annotate` defaults):
-   - Sharpest hit-centered assay signal metaplots, highest CWM cosine similarity (`0.976–0.999` across all 4 assays), **4.3–5.7× lower shuffled-null FPR (`0.48–1.18 hits/kb`)** than `hybrid`, `0%` overlapping hits, and compatible with both `.npz` arrays and scalar contribution BigWigs (`--attr-bw` + `--fasta`).
+1. **Default pick — `v0.2.0` fast balanced Viterbi** (`hmmmph annotate` defaults):
+   - Sharpest hit-centered assay signal metaplots, high CWM cosine similarity (`0.976–0.999` across all 4 assays), `0%` overlapping hits, `0.000/kb` zero-attribution FPR, and compatible with both `.npz` arrays and scalar contribution BigWigs (`--attr-bw` + `--fasta`).
+   - Upgrading `--seq-weight 0.4` and `--alpha-prior half_normal` in `v0.2.0` lifts seqlet recall (`+0.2–1.7%`), projected $R^2$ (`+0.006–0.009`), orthogonal ChIP-seq recall (`+1.8–2.0%`), and ChIP F1 (especially on moderate-amplitude TFs such as `NRF1`, `CREB1`, `YY1`, and `CTCF`) while keeping fast Viterbi throughput (`2,300–16,000 seq/s` on 4 CPUs).
    - Raising `--active-bg-quantile 85.0` with `--active-bg-floor-frac 0.25` protects sparse single-TF ChIP-seq peak windows (`CTCF`, `GATA1`, `HNF4A`) without affecting broad-active assays (`PRO-cap`, `DNase`, `ATAC counts`).
-   - Add `--posteriors` (plus optional `--min-occupancy 0.8–0.9` to preserve paralog-ambiguous strong sites or `--min-posterior 0.5–0.9` for maximal single-motif purity) when calibrated `[0, 1]` hit confidence scores are needed.
-2. **Dense hypothetical alternative — `gaussian_bayes:hybrid:two_state`** (add `--attr-mode hybrid` with dense 4-channel `.npz` inputs):
+2. **Higher-precision / lowest-FPR alternative — segment MEA (`--decode-mode posterior --posterior-mode segment --posterior-threshold 0.5`)**:
+   - Only calls placements whose exact marginal posterior $P(m, s \mid X, S) > 0.5$. Cuts shuffled-null FPR `-4%` to `-11%` below `v0.2.0` default (even below `v0.1.0`) while raising ChIP precision (`+0.8–2.0%`), AUPRC (`+0.003–0.014`), and CWM cosine at `~3–4.5×` Viterbi runtime. Best for variant fine-mapping, motif-pair grammar/spacing, and strict binding catalogs.
+3. **Maximum-recall / split-mass alternative — occupancy MEA (`--decode-mode posterior --posterior-mode occupancy --posterior-threshold 0.4`)**:
+   - Maximizes span-level any-motif occupancy $P(\text{any}_t)$, rescuing palindromic or paralog-ambiguous loci (`NRF1`, `CREB1`, `ELF1`/`GABPA`) where posterior mass splits across competing placements (`+0.4–1.0%` ChIP recall and `+0.6%` CTCF seqlet recall over `v0.2.0` default at `~3.2–5.7×` Viterbi runtime). Optionally add `--seqlet-exponent 0.5` to further rebalance moderate-count vs. dominant TFs on multi-TF chromatin assays.
+4. **Dense hypothetical alternative — `gaussian_bayes:hybrid:two_state`** (add `--attr-mode hybrid` with dense 4-channel `.npz` inputs):
    - Maximizes combined projected + hypothetical $R^2$ (`0.646 / 0.557` count, `0.469 / 0.460` profile on K562 PRO-cap) at higher hit counts and shuffled-null FPR.
 
 ---
@@ -232,6 +236,41 @@ Evaluated on **PRO-cap profile** for core promoter elements (`TATA`, `CA_Inr`, `
   - Combined `TATA → Inr` (`CA + TA`): **`31.6%`** (`772 / 2,446`) vs. **`16.6%`** (`unique`) and **`17.7%`** (`filtered`).
 - **Posterior filtering (`P(hit) ≥ 0.5`)** further sharpens TATA positioning (`25.3% → 27.5%` PRO-cap canonical, `284.3× → 324.5×` metaplot peak/flank, `40.2% → 42.0%` GENCODE canonical).
 - On the PRO-cap **count head**, `hmmmph` beats Fi-NeMo on **5/6 motifs even at matched top-N** (`SP1`, `ETS`, `NFY`, `NRF1`, `CREB`; tied on `YY1` `16.7%` vs. `17.0%`).
+
+---
+
+## 8. `v0.2.0` vs. `v0.1.0` Accuracy & MEA Posterior Decoding Benchmarks
+
+Direct head-to-head comparison of `v0.1.0 default` (`--seq-weight 0.25 --alpha-prior seqlet`) vs. `v0.2.0 default` (`--seq-weight 0.4 --alpha-prior half_normal`, Viterbi) and the `v0.2.0` Forward–Backward MEA posterior decoding modes (`seg_0.5` = `--decode-mode posterior --posterior-mode segment --posterior-threshold 0.5`, `occ_0.4` = `--decode-mode posterior --posterior-mode occupancy --posterior-threshold 0.4`), evaluated on 4 CPUs with `0.000/kb` zero-attribution FPR across every row. Orthogonal ChIP-seq metrics average across 11 independent ENCODE K562 TF ChIP-seq IDR peak sets (`GATA1, CTCF, SP1, JUN, ELF1, GABPA, NFYA, NRF1, CREB1, ZNF143, YY1`).
+
+### K562 ATAC-seq counts (`ENCSR893SUD`, `10,000` peaks × `1,000 bp`, `120` states)
+
+| Config | Time (4 CPU) | Hits/pk | SeqRec | AnyRec | $R^2_\text{proj}$ | CWM cos | Shuf/kb | ChIP Prec | ChIP Rec | ChIP F1 | AUPRC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v0.1.0 default` | `2.94s` | 2.74 | 92.6% | 99.7% | 0.565 | 0.9939 | 1.616 | 46.1% | 40.1% | 33.8% | 0.621 |
+| **`v0.2.0 default`** | `4.37s` | 3.12 | **93.0%** | 99.8% | 0.571 | 0.9935 | 1.706 | 44.5% | 41.9% | 33.9% | 0.608 |
+| **`v0.2.0 + seg_0.5`** | `17.72s` | 2.91 | 92.6% | 99.1% | 0.565 | **0.9950** | **1.520** | **46.5%** | 40.8% | 33.7% | **0.622** |
+| **`v0.2.0 + occ_0.4`** | `24.35s` | 3.27 | 92.8% | **99.9%** | 0.574 | 0.9930 | 1.806 | 43.8% | **42.9%** | 34.1% | 0.601 |
+| `v0.2.0 + exp=0.5 + occ_0.4` | `26.41s` | 3.27 | 91.8% | **99.9%** | **0.575** | 0.9918 | 1.806 | 43.5% | 42.3% | **34.4%** | 0.602 |
+
+### K562 PRO-cap count (`ENCSR220XSM`, `5,000` peaks × `1,000 bp`, `44` states)
+
+| Config | Time (4 CPU) | Hits/pk | SeqRec | AnyRec | $R^2_\text{proj}$ | CWM cos | Shuf/kb | ChIP Prec | ChIP Rec | ChIP F1 | AUPRC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v0.1.0 default` | `1.20s` | 4.46 | 96.6% | 99.8% | 0.604 | 0.9986 | 2.766 | **55.6%** | 43.2% | 38.1% | **0.639** |
+| **`v0.2.0 default`** | `1.79s` | 5.09 | **96.8%** | 99.9% | 0.613 | 0.9986 | 2.966 | 54.1% | 45.2% | 38.7% | 0.631 |
+| **`v0.2.0 + seg_0.5`** | `8.08s` | 4.91 | 96.5% | 99.5% | 0.610 | **0.9987** | **2.730** | 54.9% | 44.6% | 38.3% | 0.634 |
+| **`v0.2.0 + occ_0.4`** | `10.25s` | 5.20 | **96.8%** | **100.0%** | **0.615** | 0.9985 | 3.108 | 53.8% | **45.6%** | 38.8% | 0.628 |
+| `v0.2.0 + exp=0.5 + occ_0.4` | `10.24s` | 5.07 | 96.6% | **100.0%** | 0.614 | 0.9983 | 3.074 | 53.2% | 45.4% | **39.0%** | 0.627 |
+
+### K562 CTCF ChIP-seq counts (`ENCSR263BFL`, `10,000` peaks × `1,000 bp`, `6` states)
+
+| Config | Time (4 CPU) | Hits/pk | SeqRec | AnyRec | $R^2_\text{proj}$ | CWM cos | Shuf/kb |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v0.1.0 default` | `0.48s` | 1.42 | 86.7% | 94.0% | 0.724 | 0.9938 | 1.050 |
+| **`v0.2.0 default`** | `0.63s` | 1.48 | 88.4% | 95.5% | 0.724 | **0.9943** | 1.068 |
+| **`v0.2.0 + seg_0.5`** | `2.01s` | 1.46 | 88.0% | 95.1% | 0.724 | **0.9943** | **1.028** |
+| **`v0.2.0 + occ_0.4`** | `2.01s` | 1.52 | **89.0%** | **96.1%** | 0.724 | 0.9942 | 1.086 |
 
 ---
 

@@ -45,17 +45,47 @@
      --workers 8 --chunk-size 250 --verbose
    ```
 
-3. **Posterior confidence scoring & filtering (`--posteriors`, `--min-posterior`, `--min-occupancy`):** compute exact semi-Markov Forward–Backward posteriors (`posterior_prob` and `motif_occupancy`) for every hit, optionally filtering calls while preserving paralog/shift-ambiguous strong sites (`--min-occupancy`) or maximizing single-motif identity purity (`--min-posterior`):
+3. **Posterior confidence scoring, filtering & MEA decoding (`--posteriors`, `--decode-mode posterior`):** compute exact semi-Markov Forward–Backward posteriors (`posterior_prob` and `motif_occupancy`) for every hit, optionally filter MAP calls (`--min-occupancy` / `--min-posterior`), or switch directly to exact Maximum Expected Accuracy posterior decoding (`--decode-mode posterior`) to rescue split-mass palindrome/paralog sites or smoothly trade precision for recall via `--posterior-threshold`:
    ```bash
+   # MAP Viterbi with posterior confidence filtering
    hmmmph annotate \
      --motifs motifs.h5 \
      --attr-bw contrib.bigWig --fasta hg38.fa --regions-bed regions.bed.gz \
      --posteriors --min-occupancy 0.8 \
      --output hits_post.tsv \
      --workers 8 --verbose
+
+   # Exact segment-MEA posterior decoding (max precision / AUPRC / lowest shuffled-null FPR)
+   hmmmph annotate \
+     --motifs motifs.h5 \
+     --attr-bw contrib.bigWig --fasta hg38.fa --regions-bed regions.bed.gz \
+     --decode-mode posterior --posterior-mode segment --posterior-threshold 0.5 \
+     --output hits_mea_seg.tsv \
+     --workers 8 --verbose
+
+   # Exact occupancy-guided MEA posterior decoding + sublinear seqlet weighting (max multi-TF F1/recall)
+   hmmmph annotate \
+     --motifs motifs.h5 \
+     --attr-bw contrib.bigWig --fasta hg38.fa --regions-bed regions.bed.gz \
+     --decode-mode posterior --posterior-mode occupancy --posterior-threshold 0.4 \
+     --seqlet-exponent 0.5 \
+     --output hits_mea_occ.tsv \
+     --workers 8 --verbose
    ```
 
-4. **Excluding low-SNR repeat elements:** raise `--min-snr` (e.g., `--min-snr 0.25`) to filter out weak, flanking repeat patterns (such as Alu copies) while retaining active core TFs and transcribed elements.
+4. **Multi-TF prior rebalancing (`--seqlet-exponent 0.5`):** dampens the transition-prior advantage of dominant high-seqlet motifs (e.g., `GATA1`, `SP1`) relative to moderate-count TFs (e.g., `NRF1`, `CREB1`, `YY1`, `CTCF` in PRO-cap), improving multi-TF ChIP-seq F1 and lowering shuffled-null FPR at zero runtime cost.
+
+5. **Excluding low-SNR repeat elements:** raise `--min-snr` (e.g., `--min-snr 0.25`) to filter out weak, flanking repeat patterns (such as Alu copies) while retaining active core TFs and transcribed elements.
+
+### Choosing a Decoding Mode & Key Alternatives
+
+| Mode / Flags | Best For | Compared to `v0.2.0` Default |
+| --- | --- | --- |
+| **Default** (`--decode-mode viterbi`, `--seq-weight 0.4`, `--alpha-prior half_normal`) | Everyday large-scale annotation; best speed–accuracy balance (`2k–16k seq/s` on 4 CPUs). | Baseline (`0.000/kb` zero FPR; `+0.2–1.7%` seqlet recall and `+1.8–2.0%` ChIP recall over `v0.1.0`). |
+| **Segment MEA** (`--decode-mode posterior --posterior-mode segment --posterior-threshold 0.5`) | **Highest precision, lowest shuffled-null FPR, clean single-motif identity** (variant fine-mapping, motif-pair grammar/spacing, noisy peaks). | Cuts shuffled-null FPR `-4%` to `-11%`, raises ChIP precision `+0.8–2.0%` & AUPRC `+0.003–0.014`, adds posterior columns (`~3–4.5×` slower; drops split-mass palindromes with individual $P \le 0.5$). |
+| **Occupancy MEA** (`--decode-mode posterior --posterior-mode occupancy --posterior-threshold 0.4`) | **Maximum recall, F1, and $R^2$**, especially on **palindromic or paralog-rich libraries** (`NRF1`, `CREB1`, `ELF1`/`GABPA`). | Rescues split-mass sites (`+0.4–1.0%` ChIP recall, `+0.6%` CTCF seqlet recall, `+0.9–2.2%` `NRF1` F1), adds posterior columns (`~3.2–5.7×` slower; slightly higher null FPR `+2–6%`). |
+| **Sublinear seqlet prior** (`--seqlet-exponent 0.5`) | Rebalancing dominant (`GATA1`/`SP1`) vs. moderate-count (`NRF1`/`CREB1`/`YY1`/`CTCF`) TFs on multi-TF chromatin assays. | Higher multi-TF ChIP F1 and slightly lower null FPR at `0%` runtime cost (trades ~1% exact TF-MoDISco sub-variant ID match). |
+| **Density & legacy tuning** (`--expected-gap`, `--active-bg-quantile`, `--alpha-prior seqlet --seq-weight 0.25`) | Tuning overall call sparsity or reproducing `v0.1.0` calls. | Raise `--expected-gap` (e.g. `50–100`) or `--active-bg-quantile` (e.g. `90`) for sparser calls; pass `--alpha-prior seqlet --seq-weight 0.25` to match `v0.1.0` defaults. |
 
 ### Required Arguments
 
@@ -96,9 +126,10 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--student-t-df NU` | `4.0` | Degrees of freedom for `--emission-model student_t`. |
 | `--revcomp` / `--no-revcomp` | `--revcomp` | Include reverse-complement motif states. |
 | `--prior-mode` | `seqlet` | `seqlet` (smoothed TF-MoDISco seqlet counts) or `uniform`. |
+| `--seqlet-exponent EXP` | `1.0` | Power exponent on smoothed seqlet counts under `--prior-mode seqlet` (use e.g. `0.5` for sublinear multi-TF rebalancing). |
 | `--expected-gap BP` | `20.0` | Expected background bp between motif hits (sets total transition mass `1 / expected_gap`). |
 | `--length-neutral-transitions` / `--no-length-neutral-transitions` | enabled | Compensate geometric background self-transition cost across motif lengths. |
-| `--seq-weight W` | `0.25` | Weight on sequence log-likelihood ratio vs. attribution log-likelihood. |
+| `--seq-weight W` | `0.4` | Weight on sequence log-likelihood ratio vs. attribution log-likelihood. |
 | `--seq-weight-cap-len BP` | `10.0` | Cap sequence LLR scaling for motifs longer than `BP` (`0` disables). |
 | `--pwm-pseudocount C` | `1.0` | Dirichlet pseudocount for PWM smoothing. |
 | `--uniform-bg-freqs` | `False` | Use uniform `0.25` base frequencies instead of empirical `--ohe` frequencies. |
@@ -108,6 +139,10 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--posteriors` / `--no-posteriors` | `--no-posteriors` | Run exact semi-Markov forward–backward inference to append `posterior_prob` and `motif_occupancy` columns to output TSVs (and summarize them in `hmmmph report`). |
 | `--min-posterior PROB` | `0.0` | Retain only hits with exact `posterior_prob >= PROB` in `[0, 1]`. Values `> 0` automatically enable `--posteriors`. |
 | `--min-occupancy PROB` | `0.0` | Retain only hits with mean any-motif occupancy `motif_occupancy >= PROB` in `[0, 1]` (preserves paralog/shift-ambiguous strong sites while filtering background noise). Values `> 0` automatically enable `--posteriors`. |
+| `--decode-mode MODE` | `viterbi` | `viterbi` (exact semi-Markov MAP decoding) or `posterior` (exact semi-Markov Maximum Expected Accuracy decoding over Forward–Backward posteriors; automatically outputs `posterior_prob` and `motif_occupancy`). |
+| `--posterior-mode MODE` | `occupancy` | MEA objective when `--decode-mode posterior`: `occupancy` (occupancy-guided MEA rescuing split-mass palindrome/paralog sites) or `segment` (exact segment-MEA maximizing $\sum (P(m, s) - \tau)$). |
+| `--posterior-threshold TAU` | `0.4` | Posterior probability cutoff in `(0, 1)` for `--decode-mode posterior` (lower increases recall; higher increases precision). |
+| `--alpha-prior MODE` | `half_normal` | Amplitude prior for `gaussian_bayes`: `half_normal` (default: zero-centered half-normal with RMS scale $\sqrt{\mu_m^2 + \tau_m^2}$, improving recall on moderate-amplitude sites while preserving `0/kb` zero-attribution FPR) or `seqlet` (truncated normal centered at seqlet median $\mu_m$). |
 
 ### Motif Trimming & Quality Filters
 
@@ -143,7 +178,7 @@ Tab-separated file (plain or `.gz`) with one row per called motif instance (sequ
 sequence_id	motif_name	strand	start	end	alpha	log_score
 ```
 
-When `--posteriors`, `--min-posterior > 0`, or `--min-occupancy > 0` is enabled, two additional columns are appended:
+When `--posteriors`, `--min-posterior > 0`, `--min-occupancy > 0`, or `--decode-mode posterior` is enabled, two additional columns are appended:
 
 ```text
 sequence_id	motif_name	strand	start	end	alpha	log_score	posterior_prob	motif_occupancy

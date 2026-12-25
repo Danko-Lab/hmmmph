@@ -39,9 +39,9 @@ See `docs/architecture.md` for the current subpackage & performance architecture
 **Semi-Markov HMM** over joint (base, attribution) observations:
 
 - **States:** two-state background (`bg_quiet` + sticky `bg_active`, or `single`) + forward & reverse-complement motif states; each motif state emits exactly $L_m$ consecutive positions
-- **Observations:** at each position — DNA base $b_i$ (Dirichlet-smoothed PWM, default `--seq-weight 0.25`) and attributions in `projected` (default: OHE-masked `contrib_scores`, compatible with `.npz` or `--attr-bw` + `--fasta`), `hybrid` (projected + 4-channel `hypothetical_contribs`), or `hypothetical` mode
-- **Emission:** default `gaussian_bayes` (shared variance with exact marginalized truncated-normal prior on $\alpha > 0$); also supports `student_t` (heavy-tailed with Log-Normal prior) and legacy `gaussian`
-- **Inference:** exact length-grouped semi-Markov Viterbi (`nogil` Numba + bucketed OpenBLAS `float32` `SGEMM` + branch-and-bound lazy PWM scoring over 2-bit byte-packed DNA)
+- **Observations:** at each position — DNA base $b_i$ (Dirichlet-smoothed PWM, default `--seq-weight 0.4`) and attributions in `projected` (default: OHE-masked `contrib_scores`, compatible with `.npz` or `--attr-bw` + `--fasta`), `hybrid` (projected + 4-channel `hypothetical_contribs`), or `hypothetical` mode
+- **Emission:** default `gaussian_bayes` (shared variance with exact marginalized positive-amplitude prior on $\alpha > 0$, default `--alpha-prior half_normal`); also supports `student_t` (heavy-tailed with Log-Normal prior) and legacy `gaussian`
+- **Inference:** exact length-grouped semi-Markov Viterbi or MEA posterior decoding (`--decode-mode posterior`, `nogil` Numba + bucketed OpenBLAS `float32` `SGEMM` + branch-and-bound lazy PWM scoring over 2-bit byte-packed DNA)
 
 **Implementation status:** core annotation, calibration, evaluation, Fi-NeMo-style reporting with `figwig` signal metaplots, and performance optimizations are implemented. Run the full `uv run pytest` suite before release or handoff.
 
