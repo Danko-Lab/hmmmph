@@ -171,6 +171,70 @@ Compared to the pre-optimization `ProcessPoolExecutor` + Matplotlib-logo baselin
 
 ---
 
+## 7. Biologically-Driven Orthogonal Benchmarks vs. Fi-NeMo
+
+To evaluate motif calls against independent experimental biology rather than model attributions alone, we benchmarked default `hmmmph annotate --posteriors --deduplicate exact` against exact-coordinate-deduplicated Fi-NeMo (`λ = 0.7`) across two orthogonal validation suites (reproducible via `scripts/download_encode_k562_chipseq.py`, `scripts/benchmark_orthogonal_chipseq.py`, `scripts/benchmark_core_promoter_grammar.py`, and `notebooks/orthogonal_benchmarks_vs_finemo.ipynb`).
+
+### 7.1 Orthogonal K562 TF ChIP-seq Binding (`ATAC`, `DNase`, `PRO-cap` → 12 ENCODE TF ChIP-seq Tracks)
+
+Motif calls for general TFs from K562 ATAC-seq ([`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) / `ENCSR868FGK`), K562 DNase-seq ([`ENCSR281PSW`](https://www.encodeproject.org/annotations/ENCSR281PSW/) / `ENCSR000EOT`), and K562 PRO-cap count (`ENCSR220XSM`) — plus core promoter TFs (`TBP`, `YY1`) on K562 PRO-cap profile (`ENCSR220XSM`) — were evaluated against 12 released GRCh38 ENCODE K562 TF ChIP-seq experiments (IDR narrowPeak BEDs, ±50 bp overlap, and fold-change-over-control BigWigs, ±250 bp metaplots) plus 1-bp stranded 5'-cut ChIP-seq footprints for CTCF ([`ENCSR263BFL`](https://www.encodeproject.org/annotations/ENCSR263BFL/) / `ENCSR000DWE`) and GATA1 ([`ENCSR411PLH`](https://www.encodeproject.org/annotations/ENCSR411PLH/) / `ENCSR000EFT`).
+
+**Pinned GRCh38 ENCODE K562 TF ChIP-seq ground-truth accessions:**
+
+| TF | ENCODE Experiment | IDR Peaks (`ENCFF`) | Fold-Change Signal (`ENCFF`) |
+| --- | --- | --- | --- |
+| `CREB1` | [`ENCSR000BSO`](https://www.encodeproject.org/experiments/ENCSR000BSO/) | `ENCFF193LLN` | `ENCFF517YHP` |
+| `CTCF` | [`ENCSR000EGM`](https://www.encodeproject.org/experiments/ENCSR000EGM/) | `ENCFF660GHM` | `ENCFF682MFJ` |
+| `ELF1` | [`ENCSR744CXJ`](https://www.encodeproject.org/experiments/ENCSR744CXJ/) | `ENCFF763MXW` | `ENCFF865RUS` |
+| `GABPA` | [`ENCSR290MUH`](https://www.encodeproject.org/experiments/ENCSR290MUH/) | `ENCFF173GUD` | `ENCFF624HFG` |
+| `GATA1` | [`ENCSR000EFT`](https://www.encodeproject.org/experiments/ENCSR000EFT/) | `ENCFF657CTC` | `ENCFF932GTA` |
+| `JUN` | [`ENCSR946WBN`](https://www.encodeproject.org/experiments/ENCSR946WBN/) | `ENCFF865UPM` | `ENCFF612EKJ` |
+| `NFYA` | [`ENCSR163VTS`](https://www.encodeproject.org/experiments/ENCSR163VTS/) | `ENCFF786CRW` | `ENCFF300EJP` |
+| `NRF1` | [`ENCSR494TDU`](https://www.encodeproject.org/experiments/ENCSR494TDU/) | `ENCFF762CYI` | `ENCFF458LDQ` |
+| `SP1` | [`ENCSR991ELG`](https://www.encodeproject.org/experiments/ENCSR991ELG/) | `ENCFF553GPK` | `ENCFF949TXJ` |
+| `TBP` | [`ENCSR000EHA`](https://www.encodeproject.org/experiments/ENCSR000EHA/) | `ENCFF609UTS` | `ENCFF727KHF` |
+| `YY1` | [`ENCSR000BMH`](https://www.encodeproject.org/experiments/ENCSR000BMH/) | `ENCFF398UQZ` | `ENCFF914XSS` |
+| `ZNF143` | [`ENCSR427WZJ`](https://www.encodeproject.org/experiments/ENCSR427WZJ/) | `ENCFF596HNP` | `ENCFF594FWL` |
+
+**Cross-assay aggregate summary (`33` general-TF pairs across count/accessibility models + `2` core-promoter TFs on PRO-cap profile):**
+
+| Assay (ENCODE ID) | TFs | Mean ChIP Precision (`hmmmph` / `P≥0.5` vs. Fi-NeMo all) | Matched Top-N Precision (`hmmmph` vs. Fi-NeMo `coef` / `corr`) | Mean AUPRC (`hmmmph` `α` / `P(hit)` vs. Fi-NeMo `coef` / `corr`) | Mean ChIP FC Enrich. (`hmmmph` vs. Fi-NeMo) | Exclusive FC Enrich. (`h_only` vs. `f_only`) |
+| --- | ---: | :---: | :---: | :---: | :---: | :---: |
+| K562 ATAC counts (`ENCSR893SUD`) | 11 | **`0.470`** / **`0.490`** vs. `0.345` (**11/11**) | **`0.470`** vs. `0.462` / `0.492` | **`0.621`** / `0.603` vs. `0.473` / `0.492` (**11/11**) | **`4.19×`** vs. `3.41×` | **`2.65×`** vs. `2.04×` |
+| K562 DNase counts (`ENCSR281PSW`) | 11 | **`0.424`** / **`0.436`** vs. `0.298` (**10/11**) | **`0.424`** vs. `0.413` / `0.434` | **`0.602`** / `0.560` vs. `0.430` / `0.454` (**10/11**) | **`3.87×`** vs. `3.19×` | **`2.62×`** vs. `1.73×` |
+| K562 PRO-cap count (`ENCSR220XSM`) | 11 | **`0.539`** / **`0.544`** vs. `0.363` (**11/11**) | **`0.539`** vs. `0.514` / `0.513` (**11/11**) | **`0.617`** / `0.604` vs. `0.501` / `0.504` (**10/11** `α`, **11/11** `P`) | **`3.46×`** vs. `2.20×` | **`2.61×`** vs. `1.52×` |
+| K562 PRO-cap profile (`ENCSR220XSM`, core TFs: `TBP`, `YY1`) | 2 | **`0.451`** / **`0.467`** vs. `0.182` (**2/2**) | `0.451` vs. `0.515` / `0.448` | `0.510` / **`0.570`** vs. `0.364` / `0.365` (**2/2**) | **`3.67×`** vs. `1.58×` | **`1.41×`** vs. `1.21×` |
+
+- Across the 33 general-TF `(assay, TF)` pairs (`ATAC`, `DNase`, `PRO-cap count`), `hmmmph` achieves higher all-calls ChIP-seq precision on **32/33** pairs, higher hit-level AUPRC on **31/33** (`α`) and **29/33** (`posterior_prob`) pairs, and higher exclusive-hit ChIP FC enrichment (`h_only` vs. `f_only`) across **all 4 assay groups** (including core-promoter `TBP`/`YY1` on PRO-cap profile).
+- On K562 PRO-cap count, `hmmmph` outperforms Fi-NeMo on **11/11 TFs even at matched top-N** (ranked by either `hit_coefficient` or `hit_correlation`).
+- On 1-bp stranded 5'-cut ChIP-seq footprints (`CTCF` `ENCSR263BFL`, `GATA1` `ENCSR411PLH`), `hmmmph`-only calls retain crisp footprint enrichment across assays (`1.5–2.0×`), exceeding Fi-NeMo-only calls on GATA1 across all 3 count/accessibility assays (`1.5–2.0×` vs. `1.3–1.4×`).
+
+### 7.2 Core Promoter Positional & Spacing Grammar (`K562 PRO-cap ENCSR220XSM`)
+
+Evaluated on **PRO-cap profile** for core promoter elements (`TATA`, `CA_Inr`, `TA_Inr`, `YY1`) and **PRO-cap count** for positioned promoter-proximal TFs (`SP1`, `ETS`, `NFY`, `NRF1`, `CREB`, `YY1`) against experimental 1-bp stranded PRO-cap 5'-end TSS BigWigs (`ENCSR220XSM_K562_{pl,mn}.bigWig`) and independent **GENCODE v49** annotated protein-coding/lncRNA TSSs (`336,011` unique TSSs):
+
+| Head / Motif | Canonical Window | `hmmmph` Hits | Fi-NeMo `unique` Hits | PRO-cap Canon. (`hmmmph` vs. Fi-NeMo `uniq`/`filt`) | GENCODE v49 Canon. (`hmmmph` vs. Fi-NeMo `uniq`/`filt`) | Metaplot Peak/Flank (`hmmmph` vs. Fi-NeMo) | Excl. Peak/Flank (`h_only` vs. `f_only`) | Self-Frag `≤5 bp` (`hmmmph` vs. Fi-NeMo) |
+| --- | :---: | ---: | ---: | :---: | :---: | :---: | :---: | :---: |
+| Profile / `TATA` | `[-36,-24]` | `4,327` | `365,811` | **`25.3%`** vs. `3.2%` / `4.3%` | **`40.2%`** vs. `8.0%` / `8.9%` | **`284.3×`** vs. `10.1×` | **`53.3×`** vs. `1.8×` | **`19.7%`** vs. `54.7%` |
+| Profile / `CA_Inr` | `[-3,+3]` | `20,638` | `293,252` | **`45.1%`** vs. `13.6%` / `14.5%` | **`50.9%`** vs. `21.3%` / `21.8%` | **`269.3×`** vs. `41.2×` | **`27.2×`** vs. `14.9×` | **`18.4%`** vs. `23.9%` |
+| Profile / `TA_Inr` | `[-3,+3]` | `2,396` | `170,548` | **`21.2%`** vs. `4.4%` / `4.6%` | **`40.8%`** vs. `13.6%` / `13.8%` | **`185.5×`** vs. `15.9×` | **`42.2×`** vs. `10.9×` | **`15.6%`** vs. `23.4%` |
+| Profile / `YY1` | `[-4,+10]` | `2,509` | `17,412` | **`20.2%`** vs. `8.5%` / `8.5%` | **`45.1%`** vs. `26.4%` / `26.4%` | **`116.5×`** vs. `32.6×` | **`59.2×`** vs. `6.6×` | **`2.0%`** vs. `3.1%` |
+| Count / `SP1` | `[-115,-20]` | `64,969` | `187,732` | **`56.1%`** vs. `41.4%` (`@N=53.2%`) | **`47.5%`** vs. `39.4%` | **`4.7×`** vs. `3.2×` | **`10.9×`** vs. `2.2×` | **`8.1%`** vs. `25.2%` |
+| Count / `ETS` | `[-50,-5]` | `42,161` | `187,001` | **`22.7%`** vs. `14.8%` (`@N=21.9%`) | **`30.0%`** vs. `21.2%` | **`6.6×`** vs. `4.0×` | **`7.2×`** vs. `2.8×` | **`4.0%`** vs. `14.3%` |
+| Count / `NFY` | `[-115,-40]` | `12,541` | `40,571` | **`55.1%`** vs. `34.0%` (`@N=52.4%`) | **`48.3%`** vs. `33.5%` | **`4.9×`** vs. `4.0×` | **`18.6×`** vs. `6.9×` | **`0.9%`** vs. `4.5%` |
+| Count / `NRF1` | `[-100,-10]` | `8,139` | `43,525` | **`57.5%`** vs. `36.2%` (`@N=54.6%`) | **`49.5%`** vs. `38.2%` | **`4.0×`** vs. `2.5×` | **`23.2×`** vs. `2.3×` | **`5.4%`** vs. `23.8%` |
+| Count / `CREB` | `[-100,-20]` | `9,674` | `43,503` | **`50.8%`** vs. `31.5%` (`@N=47.3%`) | **`42.1%`** vs. `32.9%` | **`5.1×`** vs. `3.3×` | **`7.8×`** vs. `3.2×` | **`6.2%`** vs. `14.5%` |
+| Count / `YY1` | `[-4,+10]` | `3,039` | `17,689` | **`16.7%`** vs. `9.3%` (`@N=17.0%`) | **`35.9%`** vs. `21.6%` | **`45.7×`** vs. `12.9×` | **`28.7×`** vs. `5.0×` | **`0.3%`** vs. `1.8%` |
+
+- **`TATA → Inr` canonical spacing (`25–35 bp` among same-strand pairs `≤ 80 bp`):**
+  - `TATA → CA_Inr`: **`34.6%`** (`645 / 1,864`, sharp `28 bp` peak) for `hmmmph` vs. **`18.3%`** (`15,339 / 84,041`) for Fi-NeMo `unique` and **`19.9%`** (`11,115 / 55,840`) for Fi-NeMo `filtered`.
+  - `TATA → TA_Inr`: **`21.8%`** (`127 / 582`, sharp `28 bp` peak) for `hmmmph` vs. **`15.5%`** (`20,866 / 134,518`, flat distribution) for Fi-NeMo `unique` and **`15.7%`** (`9,645 / 61,329`) for Fi-NeMo `filtered`.
+  - Combined `TATA → Inr` (`CA + TA`): **`31.6%`** (`772 / 2,446`) vs. **`16.6%`** (`unique`) and **`17.7%`** (`filtered`).
+- **Posterior filtering (`P(hit) ≥ 0.5`)** further sharpens TATA positioning (`25.3% → 27.5%` PRO-cap canonical, `284.3× → 324.5×` metaplot peak/flank, `40.2% → 42.0%` GENCODE canonical).
+- On the PRO-cap **count head**, `hmmmph` beats Fi-NeMo on **5/6 motifs even at matched top-N** (`SP1`, `ETS`, `NFY`, `NRF1`, `CREB`; tied on `YY1` `16.7%` vs. `17.0%`).
+
+---
+
 ## Reproducing Benchmarks
 
 Use `scripts/benchmark_vs_finemo.py` to compare HMMMPH configurations against TF-MoDISco seqlets and Fi-NeMo hits on your own dataset:
@@ -184,3 +248,26 @@ uv run python scripts/benchmark_vs_finemo.py \
            student_t:hybrid:two_state gaussian:hypothetical:single \
   --run-null-fpr
 ```
+
+To reproduce the orthogonal K562 TF ChIP-seq and core promoter positional/spacing benchmarks (Section 7):
+
+```bash
+# 1. Download pinned GRCh38 ENCODE K562 TF ChIP-seq IDR peaks + fold-change BigWigs
+uv run python scripts/download_encode_k562_chipseq.py \
+  --output-dir $BENCH_DIR/chipseq_k562
+
+# 2. Orthogonal TF ChIP-seq & 1-bp stranded 5'-cut footprint benchmark
+PYTHONPATH=. uv run python scripts/benchmark_orthogonal_chipseq.py \
+  --chip-manifest $BENCH_DIR/chipseq_k562/manifest.tsv \
+  --hmmmph-dir $BENCH_DIR/hmmmph_hits \
+  --output-dir $BENCH_DIR/results_chipseq \
+  --workers 8
+
+# 3. Core promoter positional & spacing grammar benchmark (K562 PRO-cap + GENCODE v49)
+PYTHONPATH=. uv run python scripts/benchmark_core_promoter_grammar.py \
+  --hmmmph-dir $BENCH_DIR/hmmmph_hits \
+  --output-dir $BENCH_DIR/results_promoter \
+  --workers 8
+```
+
+Visualize all figures interactively in [`notebooks/orthogonal_benchmarks_vs_finemo.ipynb`](../notebooks/orthogonal_benchmarks_vs_finemo.ipynb).
