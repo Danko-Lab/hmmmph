@@ -83,19 +83,10 @@ DEFAULT_ASSAY_TF_PATTERNS: dict[str, dict[str, tuple[str, ...]]] = {
         "ZNF143": ("pos_pattern_8",),
         "YY1": ("pos_pattern_9",),
     },
+    # PRO-cap profile head is restricted to core promoter TFs (not general upstream TFs).
     "k562_procap_profile": {
-        "SP1": ("pos_pattern_0",),
-        "NFYA": ("pos_pattern_2",),
-        "ELF1": ("pos_pattern_3",),
-        "GABPA": ("pos_pattern_3",),
-        "NRF1": ("pos_pattern_4",),
-        "JUN": ("pos_pattern_6",),
-        "CREB1": ("pos_pattern_7",),
-        "ZNF143": ("pos_pattern_8",),
-        "GATA1": ("pos_pattern_9",),
-        "YY1": ("pos_pattern_10",),
         "TBP": ("pos_pattern_12",),
-        "CTCF": ("pos_pattern_14",),
+        "YY1": ("pos_pattern_10",),
     },
 }
 

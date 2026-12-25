@@ -43,18 +43,14 @@ from scripts.benchmark_orthogonal_chipseq import (
 from hmmmph.io.annotations import _open_text
 
 # Core promoter motifs on K562 PRO-cap profile head (ENCSR220XSM_profile):
-# (motif_label, pattern_name, canonical_min_bp, canonical_max_bp, tight_min_bp, tight_max_bp)
+# restricted to bp-positioned core promoter elements (TATA, CA_Inr, TA_Inr, YY1).
 # Coordinates are (hit_mid - tss_pos) oriented 5'->3' along transcription strand
 # (negative = upstream of TSS, 0 = at TSS, positive = downstream of TSS).
 PROFILE_CORE_MOTIFS: list[tuple[str, str, int, int, int, int]] = [
     ("TATA", "pos_pattern_12", -36, -24, -33, -27),
-    ("Inr", "pos_pattern_1", -3, 3, -1, 1),
+    ("CA_Inr", "pos_pattern_1", -3, 3, -1, 1),
+    ("TA_Inr", "pos_pattern_27", -3, 3, -1, 1),
     ("YY1", "pos_pattern_10", -4, 10, -1, 6),
-    ("ETS", "pos_pattern_3", -50, -5, -35, -10),
-    ("NFY", "pos_pattern_2", -115, -40, -95, -55),
-    ("SP1", "pos_pattern_0", -115, -20, -85, -35),
-    ("NRF1", "pos_pattern_4", -100, -10, -75, -25),
-    ("CREB", "pos_pattern_7", -100, -20, -80, -35),
 ]
 
 COUNT_CORE_MOTIFS: list[tuple[str, str, int, int, int, int]] = [
@@ -587,10 +583,11 @@ def main() -> None:
                 flush=True,
             )
 
-        # TATA -> Inr spacing grammar on profile head
+        # TATA -> Inr spacing grammar on profile head (CA_Inr, TA_Inr, and combined)
         if head == "profile":
             tata_same = tx_orient_map["TATA"]
-            inr_same = tx_orient_map["Inr"]
+            ca_same = tx_orient_map["CA_Inr"]
+            ta_same = tx_orient_map["TA_Inr"]
             for m_name, src in (
                 ("hmmmph_all", h_by_m),
                 ("finemo_unique", f_uniq_by_m),
@@ -601,35 +598,50 @@ def main() -> None:
                     for h in src.get("pos_pattern_12", [])
                     if region_idx.overlaps_any(h.chrom, h.start, h.end)
                 ]
-                i_hits = [
+                ca_hits = [
                     h
                     for h in src.get("pos_pattern_1", [])
                     if region_idx.overlaps_any(h.chrom, h.start, h.end)
                 ]
-                sp = _tata_inr_spacing(
-                    t_hits, i_hits, tata_same_tx=tata_same, inr_same_tx=inr_same, max_spacing=80
+                ta_hits = [
+                    h
+                    for h in src.get("pos_pattern_27", [])
+                    if region_idx.overlaps_any(h.chrom, h.start, h.end)
+                ]
+                sp_ca = _tata_inr_spacing(
+                    t_hits, ca_hits, tata_same_tx=tata_same, inr_same_tx=ca_same, max_spacing=80
                 )
-                in_canon_sp = (sp >= 25) & (sp <= 35)
-                hist_sp, _ = np.histogram(sp, bins=np.arange(0, 82, dtype=np.int64))
-                profiles[f"profile__TATA_Inr__{m_name}__spacing_hist"] = hist_sp
-                canon_frac = float(np.mean(in_canon_sp)) if sp.size else float("nan")
-                spacing_rows.append(
-                    {
-                        "head": head,
-                        "pair": "TATA->Inr",
-                        "method": m_name,
-                        "n_pairs_le_80bp": int(sp.size),
-                        "n_pairs_canon_25_35bp": int(np.sum(in_canon_sp)),
-                        "canon_spacing_frac": canon_frac,
-                        "median_spacing_bp": float(np.median(sp)) if sp.size else float("nan"),
-                    }
+                sp_ta = _tata_inr_spacing(
+                    t_hits, ta_hits, tata_same_tx=tata_same, inr_same_tx=ta_same, max_spacing=80
                 )
-                pct = 100.0 * canon_frac if sp.size else 0.0
-                print(
-                    f"  TATA->Inr [{m_name:15s}]: pairs<=80bp={sp.size:5d}, "
-                    f"canon[25,35]={int(np.sum(in_canon_sp)):5d} ({pct:.1f}%)",
-                    flush=True,
-                )
+                sp_all = np.concatenate([sp_ca, sp_ta])
+                for pair_label, sp in (
+                    ("TATA->CA_Inr", sp_ca),
+                    ("TATA->TA_Inr", sp_ta),
+                    ("TATA->Inr", sp_all),
+                ):
+                    in_canon_sp = (sp >= 25) & (sp <= 35)
+                    hist_sp, _ = np.histogram(sp, bins=np.arange(0, 82, dtype=np.int64))
+                    key_tag = pair_label.replace("->", "_")
+                    profiles[f"profile__{key_tag}__{m_name}__spacing_hist"] = hist_sp
+                    canon_frac = float(np.mean(in_canon_sp)) if sp.size else float("nan")
+                    spacing_rows.append(
+                        {
+                            "head": head,
+                            "pair": pair_label,
+                            "method": m_name,
+                            "n_pairs_le_80bp": int(sp.size),
+                            "n_pairs_canon_25_35bp": int(np.sum(in_canon_sp)),
+                            "canon_spacing_frac": canon_frac,
+                            "median_spacing_bp": float(np.median(sp)) if sp.size else float("nan"),
+                        }
+                    )
+                    pct = 100.0 * canon_frac if sp.size else 0.0
+                    print(
+                        f"  {pair_label:12s} [{m_name:15s}]: pairs<=80bp={sp.size:5d}, "
+                        f"canon[25,35]={int(np.sum(in_canon_sp)):5d} ({pct:.1f}%)",
+                        flush=True,
+                    )
 
     def _write_tsv(path: Path, rows: list[dict[str, object]]) -> None:
         if not rows:
