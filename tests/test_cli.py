@@ -352,9 +352,14 @@ class TestParser:
         assert args.attr_mode == "projected"
         assert args.background_model == "two_state"
         assert args.prior_mode == "seqlet"
+        assert args.seqlet_exponent == 1.0
+        assert args.alpha_prior == "half_normal"
+        assert args.decode_mode == "viterbi"
+        assert args.posterior_mode == "occupancy"
+        assert args.posterior_threshold == 0.4
         assert args.active_bg_quantile == 85.0
         assert args.active_bg_floor_frac == 0.25
-        assert args.seq_weight == 0.25
+        assert args.seq_weight == 0.4
         assert args.seq_weight_cap_len == 10.0
         assert args.length_neutral_transitions is True
         assert args.pwm_pseudocount == 1.0
@@ -393,6 +398,37 @@ class TestParser:
         assert args.seq_weight == 0.25
         assert args.pwm_pseudocount == 2.5
         assert args.uniform_bg_freqs is True
+
+    def test_v02_cli_flags(self):
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                "m.h5",
+                "--attr",
+                "a.npz",
+                "--ohe",
+                "o.npz",
+                "--output",
+                "out.tsv",
+                "--seqlet-exponent",
+                "0.5",
+                "--alpha-prior",
+                "seqlet",
+                "--decode-mode",
+                "posterior",
+                "--posterior-mode",
+                "segment",
+                "--posterior-threshold",
+                "0.5",
+            ]
+        )
+        assert args.seqlet_exponent == 0.5
+        assert args.alpha_prior == "seqlet"
+        assert args.decode_mode == "posterior"
+        assert args.posterior_mode == "segment"
+        assert args.posterior_threshold == 0.5
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()

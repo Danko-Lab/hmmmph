@@ -4,6 +4,14 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
+## Shipped in `v0.2.0`
+
+- **Exact semi-Markov MEA posterior decoding (`--decode-mode posterior`)**: exact non-overlapping Maximum Expected Accuracy decoding over Forward–Backward posteriors in both `--posterior-mode occupancy` (rescuing split-mass palindrome/paralog sites) and `--posterior-mode segment` (maximizing precision, AUPRC, and null-FPR suppression), accelerated via two-pass active-halo logit-seed pruning in `fused_gb.py`.
+- **Improved default accuracy (`--seq-weight 0.4`, `--alpha-prior half_normal`, `--seqlet-exponent`)**: zero-centered RMS-scaled half-normal amplitude prior and upgraded sequence weighting improving recall, projected $R^2$, and orthogonal K562 ChIP-seq F1 across ATAC-seq, PRO-cap, and TF ChIP-seq with `0.00/kb` zero-attribution FPR and zero runtime overhead, plus CLI `--seqlet-exponent` for optional sublinear multi-TF rebalancing.
+- **Out-of-core streaming annotation (`--stream-batch-size`)** ([#16](https://github.com/Danko-Lab/hmmmph/pull/16)): zero-drift streaming from `.npz` or contribution BigWig + FASTA into the decoder with incremental TSV writing and exact calibration sampling (`5.17×` lower peak RSS on 270k ATAC peaks, byte-identical output).
+
+---
+
 ## Shipped in `v0.1.0`
 
 - **PyPI release (`v0.1.0`) & CI/CD**: published on [PyPI](https://pypi.org/project/hmmmph/) (`uv tool install hmmmph` / `pip install hmmmph`) with GitHub Actions CI across Python 3.11–3.14 and OIDC Trusted Publishing.
@@ -16,16 +24,7 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
-## Near-Term (`v0.2.0`)
-
-- **Out-of-core streaming annotation (`--stream-batch-size`)** *(shipped on `main`, PR #16)*
-  - Zero-drift streaming from `.npz` or contribution BigWig + FASTA into the decoder with incremental TSV writing and exact calibration sampling (`5.17×` lower peak RSS on 270k ATAC peaks, byte-identical output).
-- **Per-sequence / local-window noise scaling**
-  - Estimate active-background variance adaptively per sequence (with empirical-Bayes shrinkage toward the dataset-level scale and a quiet-flank floor) so moderate-amplitude binding sites (e.g., `NRF1`, `CREB1`, `YY1`) in quieter peaks are not suppressed by a single global `q85` scale dominated by the highest-attribution `CTCF`/`GATA1` peaks.
-- **Posterior-decoded calling**
-  - Emit non-overlapping motif calls directly from exact semi-Markov Forward–Backward segment and occupancy posteriors (`P(any)` / `P(m, i)`) in addition to hard MAP Viterbi, rescuing genuine sites where posterior mass splits across palindromes, 1-bp shifts, or paralogs (`ETS`/`GABPA`, `SP1`/`KLF`) while preserving zero overlapping hits.
-- **Transition-prior EM & assay-class tuning guidance**
-  - Building on `ViterbiDecoder.forward_backward`, add optional 1–2 round empirical-Bayes EM (Baum–Welch) refinement of motif entry probabilities (`expected_gap`, `trans_motif`) and quiet/active background run lengths so hit density adapts automatically across sparse TF ChIP-seq, intermediate ATAC/DNase, and dense PRO-cap promoters (alongside documented assay-class presets/guidance).
+## Near-Term (`v0.3`)
 - **Broader assay & model coverage**
   - Extend cross-assay and orthogonal biological validation to additional architectures and modalities beyond PRO-cap, ATAC-seq, DNase-seq, and TF ChIP-seq — including ProCapNet, ReporterNet, Cherimoya, ChIP-nexus, and RNA-binding / splicing models.
 - **Python 3.15 support**

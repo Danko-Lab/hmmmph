@@ -7,8 +7,8 @@
 Given a TF-MoDISco HDF5 motif library and sequence attribution maps (either `(n, 4, N)` DeepLIFT/SHAP `.npz` arrays + one-hot DNA, or a scalar contribution BigWig + indexed reference FASTA + peak BED), `hmmmph` segments each sequence into **non-overlapping motif instances** plus background by running exact semi-Markov Viterbi decoding over the joint `(sequence, attribution)` signal:
 
 - **Zero overlapping or self-fragmented hits** by construction — especially helpful for short and self-similar motifs (e.g., 4–5 bp Inr, TATA).
-- **Shared-variance Bayesian emission (`gaussian_bayes`, default)** with an empirical positive-amplitude prior fitted from TF-MoDISco seqlets, sticky **two-state background** (`bg_quiet` + `bg_active`, calibrated with `--active-bg-quantile 85.0 --active-bg-floor-frac 0.25` across PRO-cap, ATAC, DNase, and TF ChIP-seq), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**.
-- **Exact semi-Markov Forward–Backward posteriors (`--posteriors`)** — opt-in calibrated `[0, 1]` per-hit `posterior_prob` (`P(hit)`) and `motif_occupancy` (`P(any)`) confidence scores separating motif-family/shift ambiguity from background noise, with optional `--min-posterior` and `--min-occupancy` filtering.
+- **Shared-variance Bayesian emission (`gaussian_bayes`, default)** with an empirical zero-centered half-normal positive-amplitude prior (`--alpha-prior half_normal`, default) fitted from TF-MoDISco seqlets, sticky **two-state background** (`bg_quiet` + `bg_active`, calibrated with `--active-bg-quantile 85.0 --active-bg-floor-frac 0.25` across PRO-cap, ATAC, DNase, and TF ChIP-seq), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, `--seq-weight 0.4`, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**.
+- **Exact semi-Markov Forward–Backward posteriors & MEA decoding (`--posteriors`, `--decode-mode posterior`)** — calibrated `[0, 1]` per-hit `posterior_prob` (`P(hit)`) and `motif_occupancy` (`P(any)`) confidence scores with `--min-posterior`/`--min-occupancy` filtering, plus exact non-overlapping Maximum Expected Accuracy posterior decoding (`--posterior-mode segment` for peak precision/AUPRC or `occupancy` to rescue split-mass palindrome/paralog loci) and opt-in out-of-core streaming (`--stream-batch-size`).
 - **Self-contained Fi-NeMo-style HTML QC reports** with vector SVG logos, seqlet recall, projected & hypothetical R², empirical Hit–Seqlet CWM similarity, posterior summaries, and multi-threaded **`figwig` BigWig metaplots** (stranded and unstranded).
 
 ## Installation
@@ -54,12 +54,22 @@ hmmmph annotate \
   --output-genomic hits_unique.tsv.gz --output-bed hits_unique.bed.gz \
   --workers 8 --verbose
 
-# With exact Forward-Backward posterior probabilities (and optional filtering)
+# With exact Forward-Backward posterior probabilities on Viterbi calls (and optional filtering)
 hmmmph annotate \
   --motifs motifs.h5 \
   --attr-bw contrib.bigWig --fasta hg38.fa --regions-bed regions.bed.gz \
   --posteriors --min-occupancy 0.8 \
   --output annotations_post.tsv \
+  --workers 8 --verbose
+
+# Exact posterior MEA decoding alternatives (automatically outputs posterior columns):
+#   - segment @ 0.5: highest precision, lowest shuffled-null FPR, cleanest single-motif IDs
+#   - occupancy @ 0.4: maximum recall/F1, rescues split-mass palindromes & paralogs (add --seqlet-exponent 0.5 for multi-TF rebalancing)
+hmmmph annotate \
+  --motifs motifs.h5 \
+  --attr-bw contrib.bigWig --fasta hg38.fa --regions-bed regions.bed.gz \
+  --decode-mode posterior --posterior-mode segment --posterior-threshold 0.5 \
+  --output annotations_mea_seg.tsv \
   --workers 8 --verbose
 
 # Optional hybrid mode (projected + 4-channel hypothetical; requires dense hypothetical .npz)
@@ -73,7 +83,7 @@ hmmmph annotate \
   --workers 8 --verbose
 ```
 
-Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score` (plus `posterior_prob`, `motif_occupancy` when `--posteriors`, `--min-posterior`, or `--min-occupancy` is enabled). See [docs/cli.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/cli.md) for all flags (including `--min-snr 0.25` to exclude low-SNR repeat elements).
+Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score` (plus `posterior_prob`, `motif_occupancy` when `--posteriors`, `--min-posterior`, `--min-occupancy`, or `--decode-mode posterior` is enabled). See [docs/cli.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/cli.md) for a guide to choosing between default Viterbi, `segment`/`occupancy` posterior decoding, `--seqlet-exponent`, and `--stream-batch-size` (plus `--min-snr 0.25` to exclude low-SNR repeat elements).
 
 ### 2. Generate an HTML QC report (`hmmmph report`)
 

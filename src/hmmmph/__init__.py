@@ -76,6 +76,8 @@ from hmmmph.types import (
     unpack_bases_2bit,
 )
 from hmmmph.viterbi import (
+    VALID_DECODE_MODES,
+    VALID_POSTERIOR_MODES,
     ForwardBackwardResult,
     ViterbiDecoder,
     annotate,
@@ -95,7 +97,9 @@ __all__ = [
     "Motif",
     "MotifMetaplot",
     "SeqletInterval",
+    "VALID_DECODE_MODES",
     "VALID_DEDUP_MODES",
+    "VALID_POSTERIOR_MODES",
     "ViterbiDecoder",
     "annotate",
     "apply_sigma2_floor",

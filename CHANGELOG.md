@@ -7,11 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
 ### Added
-- **Out-of-core streaming annotation (`--stream-batch-size`)**:
+- **Exact semi-Markov MEA posterior decoding (`--decode-mode posterior`)**:
+  - Added `ViterbiDecoder.decode_posterior`, `VALID_DECODE_MODES`, `VALID_POSTERIOR_MODES`, and `decode_mode` / `posterior_mode` / `posterior_threshold` / `posterior_min_segment_prob` parameters across `ViterbiDecoder.annotate`, `annotate_batch`, `annotate_batches`, `annotate()`, and `hmmmph annotate`.
+  - Implemented compiled dense (`_mea_occupancy_dp_dense`, `_mea_segment_dp_dense`) and sparse (`_mea_dp_sparse_into`) semi-Markov Maximum Expected Accuracy DP kernels in `src/hmmmph/viterbi/forward_backward.py`, supporting both `--posterior-mode occupancy` (rescuing split-mass palindrome/paralog loci) and `--posterior-mode segment` (maximizing $\sum (P(m, s) - \tau)$ for peak precision, AUPRC, and lowest shuffled-null FPR).
+  - Implemented exact two-pass active-halo MEA decoding (`_find_posterior_seeds_proj_fast`, `_find_posterior_seeds_general`, `_fill_halo_lse_and_collect`, `_posterior_minibatch_gb`) in `src/hmmmph/viterbi/fused_gb.py` using the exact logit seed bound $P(m, s) \ge p_{\min} \implies \Delta(m, s) \ge \operatorname{logit}(p_{\min})$, matching dense `decode_posterior` hit-for-hit at `1.03–1.9×` the cost of `viterbi + --posteriors`.
+- **Zero-centered half-normal amplitude prior (`--alpha-prior half_normal`)**:
+  - Added `mode="half_normal"` to `fit_alpha_priors` (`src/hmmmph/params.py`) using zero-centered RMS scale $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$, and exposed `--alpha-prior {half_normal,seqlet}` in `hmmmph annotate`.
+- **Sublinear seqlet-prior exponent (`--seqlet-exponent`)**:
+  - Exposed `--seqlet-exponent EXP` (default `1.0`) in `hmmmph annotate`, enabling optional sublinear weighting (e.g., `--seqlet-exponent 0.5`) to rebalance high-count vs. moderate-count TFs on multi-TF chromatin assays.
+- **Out-of-core streaming annotation (`--stream-batch-size`)** ([#16](https://github.com/Danko-Lab/hmmmph/pull/16)):
   - Added streaming batch iterators `iter_attribution_batches` (`.npz`) and `iter_attribution_batches_from_bigwig` (reusing open FASTA index and `figwig.BigWigReader` handles), plus exact 0-ULP out-of-core calibration samplers `sample_calibration_from_npz` and `sample_calibration_from_bigwig`.
   - Added incremental TSV writer `AnnotationWriter`, streaming genomic projection/deduplication collector `GenomicHitCollector`, and `ViterbiDecoder.annotate_batches`.
   - Wired opt-in out-of-core streaming into `hmmmph annotate` via `--stream-batch-size N` (default `0`: single-pass in-memory for minimum runtime), cutting peak RSS up to 5.2× on 270k-peak ATAC-seq (`3,175 MiB → 614 MiB` at `16,384`) and 1.5× on 56k-peak `hybrid` `.npz` with **byte-for-byte identical outputs** (zero drift).
+
+### Changed
+- **Upgraded `hmmmph annotate` accuracy defaults** (validated across K562 ATAC-seq, PRO-cap, and CTCF ChIP-seq with 11 orthogonal ENCODE K562 TF ChIP-seq IDR benchmarks):
+  - Raised default `--seq-weight` from `0.25` to `0.4`, improving seqlet recall, projected $R^2$, ChIP recall, and ChIP F1 across all three assay classes while lowering shuffled-null FPR and maintaining `0.00/kb` zero-attribution FPR.
+  - Switched default `--alpha-prior` from `seqlet` to `half_normal` (`--alpha-prior seqlet` remains available to reproduce v0.1.0 behavior), improving moderate-amplitude TF recall (`NRF1`, `CREB1`, `YY1`, `CTCF`) with zero runtime overhead.
 
 ## [0.1.0] - 2026-12-23
 
@@ -69,5 +84,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed unreachable pure-NumPy fallback paths and `try: import numba` shims now that `numba>=0.59` is a required dependency ([#2](https://github.com/Danko-Lab/hmmmph/pull/2), [#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
 - Removed unused pre-release helpers `template_from_pwm` and `reverse_complement_motif` (use `Motif.reverse_complement()`) ([#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
 
-[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Danko-Lab/hmmmph/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Danko-Lab/hmmmph/releases/tag/v0.1.0

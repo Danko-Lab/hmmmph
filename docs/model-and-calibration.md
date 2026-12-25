@@ -12,11 +12,14 @@
 - **Inference:** exact length-grouped semi-Markov Viterbi decoding finds the maximum-a-posteriori non-overlapping segmentation:
   - Every motif call pays an explicit entry transition cost ($\log \pi_m$, analogous to an $L_0$ penalty), preventing self-fragmentation and overlapping duplicate hits (`0%` overlap by construction).
   - Reverse-complement motifs share the parent motif's transition mass equally (`pi_m / 2` per strand).
-- **Forward–Backward Posterior Inference (`--posteriors` / `ViterbiDecoder.forward_backward`):**
+- **Forward–Backward Posterior Inference & MEA Decoding (`--posteriors` / `--decode-mode posterior`):**
   - Computes the exact length-grouped log partition function $\log Z$ and per-hit posterior probabilities under the same semi-Markov scoring distribution whose MAP segmentation is the Viterbi path, reporting two complementary `[0, 1]` confidence metrics per hit:
     - **`posterior_prob`**: exact segment posterior $P(\text{motif } m \text{ at } [s, e) \mid X, S)$ summed over all valid segmentations containing that exact call.
     - **`motif_occupancy`**: mean per-position any-motif posterior occupancy across $[s, e)$, i.e., $1 - P(\text{bg\_quiet at } t) - P(\text{bg\_active at } t) \ge \text{posterior\_prob}$.
   - Together, the pair distinguishes **motif-family / shift ambiguity** (moderate `posterior_prob`, high `motif_occupancy`, e.g., competing paralogs) from **borderline background noise** (both moderate). Optional `--min-posterior PROB` and `--min-occupancy PROB` filter calls directly on `posterior_prob` and `motif_occupancy`, respectively.
+  - **Maximum Expected Accuracy (MEA) Posterior Decoding (`--decode-mode posterior`):** replaces MAP Viterbi with an exact non-overlapping semi-Markov DP over the Forward–Backward posteriors:
+    - **`--posterior-mode occupancy` (default):** maximizes $\sum_{(m,s)} \left[\sum_{t=s}^{s+L_m-1}(P(\text{any}_t \mid X, S) - \tau) + \epsilon \log P(m, s \mid X, S)\right]$ over placements with $P(m, s) \ge 0.05$, rescuing loci where posterior mass is split across competing paralogs, palindromes, or 1-bp shifts so MAP defaults to background.
+    - **`--posterior-mode segment`:** maximizes $\sum_{(m,s)} (P(m, s \mid X, S) - \tau)$, providing a calibrated precision–recall knob (`--posterior-threshold`) with `0%` overlap and `0.00/kb` zero-attribution FPR.
 
 ---
 
@@ -26,7 +29,7 @@ Each candidate motif placement $(m, i)$ covering `[i, i + L_m)` scores both sequ
 
 ### 1. Sequence Term (Dirichlet-Smoothed PWM)
 - Motif PWMs are smoothed toward empirical background nucleotide frequencies estimated from `--ohe` (`--pwm-pseudocount 1.0`, weighted by each motif's TF-MoDISco seqlet count).
-- Sequence log-probabilities are weighted by `--seq-weight 0.25` (suppressing sequence-only false positives on zero-attribution windows while retaining ~22–32% lower shuffled-null FPR than pure-attribution scoring).
+- Sequence log-probabilities are weighted by `--seq-weight 0.4` (suppressing sequence-only false positives on zero-attribution windows while improving recall, ChIP F1, and shuffled-null FPR over attribution-only or lower-weight scoring).
 - **Length-capped sequence LLR (`--seq-weight-cap-len 10.0`):** for motifs longer than $L_\text{cap} = 10$ bp, smoothed log-PWMs are interpolated toward `bg_log_freqs` with weight $L_\text{cap} / L_m$. This bounds the sequence bonus of 40–50 bp repeats/composites while preserving $\log p_m \le 0$ for exact branch-and-bound lazy PWM scoring.
 
 ### 2. Attribution Modes (`--attr-mode`)
@@ -37,7 +40,7 @@ Each candidate motif placement $(m, i)$ covering `[i, i + L_m)` scores both sequ
 ### 3. Emission Likelihood Models (`--emission-model`)
 - **`gaussian_bayes` (default):**
   - Uses a **shared variance** $\sigma^2$ between motif states and `bg_active`, eliminating the per-motif variance arbitrage that caused degenerate patterns to win on quiet windows or high-variance motifs to act as "garbage collectors" on strong peaks.
-  - Analytically marginalizes positive motif amplitude $\alpha > 0$ under an empirical truncated-normal prior $\mathcal{N}_+(\mu_m, \tau_m^2)$ fitted per motif from TF-MoDISco seqlet windows via `fit_alpha_priors` (using robust `max(IQR / 1.349, 1.483 * MAD)` scaling so right-skewed outlier seqlets cannot inflate $\tau_m$).
+  - Analytically marginalizes positive motif amplitude $\alpha > 0$ under an empirical positive-amplitude prior fitted per motif from TF-MoDISco seqlet windows via `fit_alpha_priors` (using robust `max(IQR / 1.349, 1.483 * MAD)` scaling). By default (`--alpha-prior half_normal`), `hmmmph annotate` uses a zero-centered half-normal prior $\mathcal{N}_+(0, \tau_{\text{rms},m}^2)$ with $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$, avoiding the discovery-threshold penalty on moderate-amplitude true binding sites while preserving `0.00/kb` zero-attribution FPR via the marginal Occam factor; pass `--alpha-prior seqlet` for the seqlet-centered truncated-normal prior $\mathcal{N}_+(\mu_m, \tau_m^2)$.
   - Weak-amplitude and negative-$\alpha$ placements are penalized directly inside Viterbi DP rather than post-filtered after traceback.
 - **`student_t`:** heavy-tailed per-position Student-t likelihood (`--student-t-df 4.0`) with a Log-Normal prior on $\alpha > 0$ (Laplace approximation). Useful when attribution maps have extreme heavy-tailed outliers (~6–7× slower than `gaussian_bayes`).
 - **`gaussian` (legacy):** plug-in MLE Gaussian with `apply_sigma2_floor` (`--sigma2-floor-frac 1.0`), retained for backwards compatibility and benchmarking.
@@ -59,8 +62,8 @@ Real attribution maps are strongly heteroscedastic: flanks are near zero while p
    - `--min-seqlet-cosine 0.4` (`fit_seqlet_coherence`) removes incoherent clusters whose member seqlets do not consistently resemble the cluster mean CWM.
 4. **Length-neutral transitions (`--length-neutral-transitions`, default enabled):**
    - In a standard semi-Markov chain, a length-$L$ motif skips $L$ background self-transitions (`log_stay < 0`), giving 50 bp patterns a `+3` nat structural discount over 8 bp motifs. Compensating `(L - 8) * log_stay` restores length fairness across 4–50 bp motifs.
-5. **Seqlet-weighted transition priors (`--prior-mode seqlet`):**
-   - Weights motif entry probabilities by smoothed TF-MoDISco seqlet counts (total mass `1 / expected_gap`), preventing rare 20-seqlet patterns from stealing hits from abundant core motifs.
+5. **Seqlet-weighted transition priors (`--prior-mode seqlet`, `--seqlet-exponent`):**
+   - Weights motif entry probabilities by smoothed TF-MoDISco seqlet counts `(n_m + 10) ** seqlet_exponent` (total mass `1 / expected_gap`, default `--seqlet-exponent 1.0`), preventing rare 20-seqlet patterns from stealing hits from abundant core motifs. Pass `--seqlet-exponent 0.5` for sublinear weighting on multi-TF chromatin assays where moderate-count TFs (`NRF1`, `CREB1`, `YY1`) otherwise pay a multi-nat penalty relative to dominant `GATA1`/`SP1` patterns.
 
 ---
 

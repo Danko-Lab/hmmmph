@@ -362,29 +362,37 @@ def fit_alpha_priors(
         cropped to the same calibration/decode span as *motifs*).
     mode : str
         ``"log_normal"`` (default, for Student-t emission: returns ``mu_u`` and
-        ``sigma_u`` of ``log(alpha) ~ N(mu_u, sigma_u^2)``) or ``"normal"``
+        ``sigma_u`` of ``log(alpha) ~ N(mu_u, sigma_u^2)``), ``"normal"``
         (for ``gaussian_bayes``: returns ``mu_m`` and ``tau_m`` of
-        ``alpha ~ N_+(mu_m, tau_m^2)``).
+        ``alpha ~ N_+(mu_m, tau_m^2)``), or ``"half_normal"`` (for
+        ``gaussian_bayes``: zero-centered half-normal ``alpha ~ N_+(0, tau_m^2)``
+        with RMS scale ``tau_m = sqrt(mu_m^2 + sigma_m^2)``, avoiding the
+        discovery-threshold penalty on moderate-amplitude true binding sites).
     min_sigma, max_sigma : float or None
         Optional bounds on the estimated prior standard deviation. Defaults to
-        ``(0.4, 1.0)`` for ``"log_normal"`` and ``(0.25, 1.5)`` for ``"normal"``.
+        ``(0.4, 1.0)`` for ``"log_normal"``, ``(0.25, 1.5)`` for ``"normal"``,
+        and ``(0.75, 2.0)`` for ``"half_normal"``.
 
     Returns
     -------
     (alpha_mu, alpha_sigma) : tuple[np.ndarray, np.ndarray]
         Both shaped ``(K,)``.
     """
-    if mode not in ("log_normal", "normal"):
-        raise ValueError(f"mode must be 'log_normal' or 'normal'; got {mode!r}")
+    if mode not in ("log_normal", "normal", "half_normal"):
+        raise ValueError(f"mode must be 'log_normal', 'normal', or 'half_normal'; got {mode!r}")
 
     if mode == "log_normal":
         lo_sig = 0.4 if min_sigma is None else float(min_sigma)
         hi_sig = 1.0 if max_sigma is None else float(max_sigma)
         default_mu, default_sig = 0.0, 0.6
-    else:
+    elif mode == "normal":
         lo_sig = 0.25 if min_sigma is None else float(min_sigma)
         hi_sig = 1.5 if max_sigma is None else float(max_sigma)
         default_mu, default_sig = 1.0, 0.5
+    else:
+        lo_sig = 0.75 if min_sigma is None else float(min_sigma)
+        hi_sig = 2.0 if max_sigma is None else float(max_sigma)
+        default_mu, default_sig = 0.0, 1.0
 
     name_to_idx = {m.name: i for i, m in enumerate(motifs)}
     K = len(motifs)
@@ -428,7 +436,8 @@ def fit_alpha_priors(
                 alpha_sigma[i] = float(np.clip(sig_est, lo_sig, hi_sig))
         else:
             med = float(np.median(arr))
-            alpha_mu[i] = max(0.2, med)
+            mu_est = max(0.2, med)
+            sig_est = 0.5
             if arr.size >= 2:
                 q25, q75 = np.percentile(arr, [25.0, 75.0])
                 iqr_sig = float((q75 - q25) / 1.3489795)
@@ -436,7 +445,15 @@ def fit_alpha_priors(
                 sig_est = max(iqr_sig, mad_sig)
                 if sig_est <= 0.0:
                     sig_est = float(np.std(arr, ddof=1))
-                alpha_sigma[i] = float(np.clip(sig_est, lo_sig, hi_sig))
+            if mode == "normal":
+                alpha_mu[i] = mu_est
+                if arr.size >= 2:
+                    alpha_sigma[i] = float(np.clip(sig_est, lo_sig, hi_sig))
+            else:
+                alpha_mu[i] = 0.0
+                norm_sig = float(np.clip(sig_est, 0.25, 1.5)) if arr.size >= 2 else 0.5
+                rms = float(np.hypot(mu_est, norm_sig))
+                alpha_sigma[i] = float(np.clip(rms, lo_sig, hi_sig))
 
     return alpha_mu, alpha_sigma
 

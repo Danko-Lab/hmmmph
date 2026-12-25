@@ -60,7 +60,12 @@ from hmmmph.params import (
     sample_projected_bg_windows,
 )
 from hmmmph.types import AttributionBatch, Motif, expand_revcomp_motifs
-from hmmmph.viterbi import VALID_BACKGROUND_MODELS, ViterbiDecoder
+from hmmmph.viterbi import (
+    VALID_BACKGROUND_MODELS,
+    VALID_DECODE_MODES,
+    VALID_POSTERIOR_MODES,
+    ViterbiDecoder,
+)
 
 
 def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
@@ -198,12 +203,13 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--seq-weight",
         type=float,
-        default=0.25,
+        default=0.4,
         metavar="W",
         help=(
             "Weight applied to both motif and background sequence log-probabilities. "
-            "Default 0.25 prevents long low-complexity motifs from firing on sequence "
-            "alone; set to 0.0 for attribution-only scoring or 1.0 for full PWM weight."
+            "Default 0.4 balances recall, ChIP F1, and low shuffled-null FPR while "
+            "preventing sequence-only false positives; set to 0.0 for attribution-only "
+            "scoring or 1.0 for full PWM weight."
         ),
     )
     ann.add_argument(
@@ -369,6 +375,17 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         ),
     )
     ann.add_argument(
+        "--seqlet-exponent",
+        type=float,
+        default=1.0,
+        metavar="EXP",
+        help=(
+            "Power exponent applied to smoothed TF-MoDISco seqlet counts under "
+            "--prior-mode seqlet (default: 1.0; use e.g. 0.5 for sublinear weighting "
+            "that rebalances dominant vs. moderate-count motifs across multi-TF assays)."
+        ),
+    )
+    ann.add_argument(
         "--expected-quiet-len",
         type=float,
         default=200.0,
@@ -471,6 +488,47 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
             "automatically enable --posteriors."
         ),
     )
+    ann.add_argument(
+        "--decode-mode",
+        choices=VALID_DECODE_MODES,
+        default="viterbi",
+        help=(
+            "Decoding algorithm: 'viterbi' (default: exact semi-Markov MAP Viterbi) "
+            "or 'posterior' (exact semi-Markov Maximum Expected Accuracy decoding over "
+            "Forward–Backward posteriors, automatically enabling posterior columns)."
+        ),
+    )
+    ann.add_argument(
+        "--posterior-mode",
+        choices=VALID_POSTERIOR_MODES,
+        default="occupancy",
+        help=(
+            "MEA objective when --decode-mode posterior is enabled: 'occupancy' "
+            "(default: occupancy-guided MEA rescuing split-mass palindrome/paralog sites) "
+            "or 'segment' (exact segment-MEA maximizing sum(P(m, s) - threshold))."
+        ),
+    )
+    ann.add_argument(
+        "--posterior-threshold",
+        type=float,
+        default=0.4,
+        metavar="TAU",
+        help=(
+            "Posterior probability threshold in (0, 1) for --decode-mode posterior "
+            "(default: 0.4; lower values increase recall, higher values increase precision)."
+        ),
+    )
+    ann.add_argument(
+        "--alpha-prior",
+        choices=("seqlet", "half_normal"),
+        default="half_normal",
+        help=(
+            "Amplitude prior family for --emission-model gaussian_bayes: 'half_normal' "
+            "(default: zero-centered half-normal with seqlet RMS scale, improving recall "
+            "on moderate-amplitude true binding sites while preserving 0/kb zero-attr FPR) "
+            "or 'seqlet' (truncated normal centered at seqlet median alpha_mu)."
+        ),
+    )
 
 
 def _filter_motifs(
@@ -552,7 +610,13 @@ def _calibrate_emission_params(
         )
         return sigma2_floored, sigma2_bg_floored, None, sigma2_bg_quiet, None, None, None
 
-    prior_fit_mode = "log_normal" if args.emission_model == "student_t" else "normal"
+    alpha_prior = getattr(args, "alpha_prior", "half_normal")
+    if args.emission_model == "student_t":
+        prior_fit_mode = "log_normal"
+    elif alpha_prior == "half_normal":
+        prior_fit_mode = "half_normal"
+    else:
+        prior_fit_mode = "normal"
     alpha_mu, alpha_sigma = fit_alpha_priors(calib_motifs, calib_windows, mode=prior_fit_mode)
     sigma2_dof3 = sigma2_raw * (4.0 / 3.0)
 
@@ -627,8 +691,20 @@ def _run_annotate(args: argparse.Namespace) -> None:
     min_occupancy = float(getattr(args, "min_occupancy", 0.0))
     if not (0.0 <= min_occupancy <= 1.0):
         raise ValueError(f"--min-occupancy must be in [0, 1]; got {min_occupancy}")
+    decode_mode = getattr(args, "decode_mode", "viterbi")
+    posterior_mode = getattr(args, "posterior_mode", "occupancy")
+    posterior_threshold = float(getattr(args, "posterior_threshold", 0.4))
+    if not (0.0 < posterior_threshold < 1.0):
+        raise ValueError(f"--posterior-threshold must be in (0, 1); got {posterior_threshold}")
+    seqlet_exponent = float(getattr(args, "seqlet_exponent", 1.0))
+    if seqlet_exponent < 0.0:
+        raise ValueError(f"--seqlet-exponent must be non-negative; got {seqlet_exponent}")
+
     compute_posteriors = (
-        bool(getattr(args, "posteriors", False)) or min_posterior > 0.0 or min_occupancy > 0.0
+        bool(getattr(args, "posteriors", False))
+        or min_posterior > 0.0
+        or min_occupancy > 0.0
+        or decode_mode == "posterior"
     )
 
     has_npz = args.attr is not None or args.ohe is not None
@@ -922,7 +998,10 @@ def _run_annotate(args: argparse.Namespace) -> None:
     del windows, calib_windows, bg_windows, bg_proj_windows
 
     trans_motif = make_trans_motif(
-        decode_motifs, expected_gap=args.expected_gap, prior_mode=args.prior_mode
+        decode_motifs,
+        expected_gap=args.expected_gap,
+        prior_mode=args.prior_mode,
+        seqlet_exponent=seqlet_exponent,
     )
     params = HMMParams(sigma2=sigma2, sigma2_bg=sigma2_bg, trans_motif=trans_motif)
     params.validate(K=len(decode_motifs))
@@ -1063,6 +1142,9 @@ def _run_annotate(args: argparse.Namespace) -> None:
                 chunk_size=chunk_size,
                 progress_cb=pbar.update,
                 compute_posteriors=compute_posteriors,
+                decode_mode=decode_mode,
+                posterior_mode=posterior_mode,
+                posterior_threshold=posterior_threshold,
             )
             del batch
             if min_posterior > 0.0 or min_occupancy > 0.0:
