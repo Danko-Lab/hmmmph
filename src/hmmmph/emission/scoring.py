@@ -15,6 +15,7 @@ from hmmmph.emission.models import (
     _prep_seq_stats,
     _score_matrix_gaussian_bayes,
     _score_matrix_student_t,
+    _score_matrix_window_t,
 )
 from hmmmph.emission.params import (
     _LOG2PI,
@@ -62,7 +63,7 @@ def _fill_background_rows(
             scores[row] = background_score_track(
                 attr_f64, base_idx, bg_log_freqs, sh, seq_weight=seq_weight
             )
-        elif emission_model == "gaussian_bayes":
+        elif emission_model in ("gaussian_bayes", "window_t"):
             assert hyp_sq is not None and obs_sq is not None
             scores[row] = _background_track_gaussian_bayes(
                 hyp_sq, obs_sq, base_idx, bg_log_freqs, sh, sp, w_proj, w_hyp, seq_weight
@@ -102,6 +103,7 @@ def score_matrix_arrays(
     alpha_mu: float | np.ndarray | None = None,
     alpha_sigma: float | np.ndarray | None = None,
     student_t_df: float = 4.0,
+    window_t_df: float = 12.0,
     hybrid_proj_weight: float = 0.5,
     sigma2_bg_proj: float | None = None,
     two_state_bg: bool = False,
@@ -121,6 +123,8 @@ def score_matrix_arrays(
         )
     if student_t_df <= 0.0:
         raise ValueError(f"student_t_df must be positive; got {student_t_df}")
+    if window_t_df <= 0.0:
+        raise ValueError(f"window_t_df must be positive; got {window_t_df}")
 
     w_proj, w_hyp = _resolve_attr_weights(attr_mode, hybrid_proj_weight)
 
@@ -132,14 +136,14 @@ def score_matrix_arrays(
     n_bg_rows = 2 if two_state_bg else 1
     if out_scores is not None:
         scores = out_scores
-        if emission_model != "gaussian_bayes":
+        if emission_model not in ("gaussian_bayes", "window_t"):
             scores.fill(-np.inf)
     else:
         scores = np.full((K + n_bg_rows, N), -np.inf, dtype=np.float64)
 
     if out_alphas is not None:
         alphas = out_alphas
-        if emission_model != "gaussian_bayes":
+        if emission_model not in ("gaussian_bayes", "window_t"):
             alphas.fill(0.0)
     else:
         alphas = np.zeros((K, N), dtype=np.float64)
@@ -254,6 +258,32 @@ def score_matrix_arrays(
             scores,
             alphas,
         )
+    elif emission_model == "window_t":
+        _score_matrix_window_t(
+            attr,
+            obs_attr,
+            hyp_sq,
+            obs_sq,
+            base_idx,
+            params.lengths,
+            params.templates,
+            params.contrib_templates,
+            params.log_pwms,
+            params.f_sq_norms,
+            params.c_sq_norms,
+            mu_arr,
+            sig_arr,
+            s2_hyp,
+            s2_proj,
+            float(window_t_df),
+            w_proj,
+            w_hyp,
+            float(seq_weight),
+            bool(allow_negative_alpha),
+            float(min_alpha),
+            scores,
+            alphas,
+        )
     else:
         _score_matrix_student_t(
             attr,
@@ -304,6 +334,7 @@ def score_matrix(
     alpha_mu: float | np.ndarray | None = None,
     alpha_sigma: float | np.ndarray | None = None,
     student_t_df: float = 4.0,
+    window_t_df: float = 12.0,
     hybrid_proj_weight: float = 0.5,
     sigma2_bg_proj: float | None = None,
     two_state_bg: bool = False,
@@ -331,6 +362,7 @@ def score_matrix(
         alpha_mu=alpha_mu,
         alpha_sigma=alpha_sigma,
         student_t_df=student_t_df,
+        window_t_df=window_t_df,
         hybrid_proj_weight=hybrid_proj_weight,
         sigma2_bg_proj=sigma2_bg_proj,
         two_state_bg=two_state_bg,

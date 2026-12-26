@@ -203,7 +203,7 @@ class TestParser:
         assert args.attr == "a.npz"
         assert args.ohe == "o.npz"
         assert args.output == "out.tsv"
-        assert args.expected_gap == 20.0
+        assert args.expected_gap == 10.0
         assert not args.keep_negative_alpha
         assert not args.verbose
         assert args.workers == 1
@@ -348,16 +348,17 @@ class TestParser:
             ]
         )
         assert args.revcomp is True
-        assert args.emission_model == "gaussian_bayes"
+        assert args.emission_model == "window_t"
+        assert args.window_t_df == 12.0
         assert args.attr_mode == "projected"
         assert args.background_model == "two_state"
         assert args.prior_mode == "seqlet"
-        assert args.seqlet_exponent == 1.0
-        assert args.alpha_prior == "seqlet"
+        assert args.seqlet_exponent == 0.5
+        assert args.alpha_prior == "half_normal"
         assert args.posteriors is True
         assert args.min_posterior == 0.0
         assert args.min_occupancy == 0.0
-        assert args.active_bg_quantile == 85.0
+        assert args.active_bg_quantile == 65.0
         assert args.active_bg_floor_frac == 0.25
         assert args.seq_weight == 0.4
         assert args.seq_weight_cap_len == 10.0
@@ -608,7 +609,7 @@ class TestRunAnnotate:
         lines = out.read_text().splitlines()
         assert (
             lines[0] == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
-            "\tposterior_prob\tmotif_occupancy"
+            "\tllr\thit_cosine\tposterior_prob\tmotif_occupancy"
         )
 
         out_vit = tmp_path / "out_vit.tsv"
@@ -629,7 +630,7 @@ class TestRunAnnotate:
         _run_annotate(args_vit)
         assert (
             out_vit.read_text().splitlines()[0]
-            == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
+            == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\tllr\thit_cosine"
         )
 
     def test_annotations_are_valid(self, tmp_path):
@@ -656,14 +657,16 @@ class TestRunAnnotate:
         expected_names = {m.name for m in load_motifs(h5)}
         for line in lines:
             parts = line.split("\t")
-            assert len(parts) == 9
+            assert len(parts) == 11
             assert parts[1] in expected_names
             assert parts[2] in ("+", "-")
             assert int(parts[3]) >= 0
             assert int(parts[4]) > int(parts[3])
             assert float(parts[5]) > 0  # alpha > 0 (negative alpha filtered)
-            p_hit = float(parts[7])
-            p_occ = float(parts[8])
+            assert np.isfinite(float(parts[7]))  # llr
+            assert -1.0 - 1e-6 <= float(parts[8]) <= 1.0 + 1e-6  # hit_cosine
+            p_hit = float(parts[9])
+            p_occ = float(parts[10])
             assert 0.0 <= p_hit <= p_occ + 1e-6 <= 1.0 + 1e-6
 
     def test_indices_subset(self, tmp_path):
@@ -1471,7 +1474,7 @@ class TestRunAnnotate:
             )
 
         # BigWig with legacy gaussian emission model
-        with pytest.raises(ValueError, match="gaussian_bayes or student_t"):
+        with pytest.raises(ValueError, match="window_t, gaussian_bayes, or student_t"):
             _run_annotate(
                 parser.parse_args(
                     [

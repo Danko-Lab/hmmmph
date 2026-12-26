@@ -45,14 +45,18 @@ def _parse_optional_prob(raw: str | None) -> float | None:
     return None if np.isnan(val) else val
 
 
-def _write_annotation_header(fh: TextIO, *, include_posteriors: bool) -> None:
+def _write_annotation_header(
+    fh: TextIO,
+    *,
+    include_posteriors: bool,
+    include_metrics: bool = False,
+) -> None:
+    cols = ["sequence_id", "motif_name", "strand", "start", "end", "alpha", "log_score"]
+    if include_metrics:
+        cols.extend(["llr", "hit_cosine"])
     if include_posteriors:
-        fh.write(
-            "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
-            "\tposterior_prob\tmotif_occupancy\n"
-        )
-    else:
-        fh.write("sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score\n")
+        cols.extend(["posterior_prob", "motif_occupancy"])
+    fh.write("\t".join(cols) + "\n")
 
 
 def _write_annotation_rows(
@@ -60,9 +64,32 @@ def _write_annotation_rows(
     results: Iterable[tuple[str, list[Annotation]]],
     *,
     include_posteriors: bool,
+    include_metrics: bool = False,
 ) -> int:
     n_written = 0
-    if include_posteriors:
+    if include_metrics and include_posteriors:
+        for seq_id, seq_anns in results:
+            for ann in seq_anns:
+                fh.write(
+                    f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
+                    f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}"
+                    f"\t{_fmt_optional_float(ann.llr)}"
+                    f"\t{_fmt_optional_float(ann.hit_cosine)}"
+                    f"\t{_fmt_optional_float(ann.posterior_prob)}"
+                    f"\t{_fmt_optional_float(ann.motif_occupancy)}\n"
+                )
+                n_written += 1
+    elif include_metrics:
+        for seq_id, seq_anns in results:
+            for ann in seq_anns:
+                fh.write(
+                    f"{seq_id}\t{ann.motif_name}\t{ann.strand}\t{ann.start}\t{ann.end}"
+                    f"\t{ann.alpha:.6g}\t{ann.log_score:.6g}"
+                    f"\t{_fmt_optional_float(ann.llr)}"
+                    f"\t{_fmt_optional_float(ann.hit_cosine)}\n"
+                )
+                n_written += 1
+    elif include_posteriors:
         for seq_id, seq_anns in results:
             for ann in seq_anns:
                 fh.write(
@@ -86,21 +113,37 @@ def _write_annotation_rows(
 class AnnotationWriter:
     """Streaming TSV (plain or ``.gz``) writer for batch-by-batch annotation output."""
 
-    def __init__(self, path: str | Path, *, include_posteriors: bool = False) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        include_posteriors: bool = False,
+        include_metrics: bool = False,
+    ) -> None:
         self.path = Path(path)
         self.include_posteriors = bool(include_posteriors)
+        self.include_metrics = bool(include_metrics)
         self._fh: TextIO | None = None
         self.n_written = 0
 
     def __enter__(self) -> AnnotationWriter:
         self._fh = _open_write_text(self.path)
-        _write_annotation_header(self._fh, include_posteriors=self.include_posteriors)
+        _write_annotation_header(
+            self._fh,
+            include_posteriors=self.include_posteriors,
+            include_metrics=self.include_metrics,
+        )
         return self
 
     def write_batch(self, results: Iterable[tuple[str, list[Annotation]]]) -> int:
         if self._fh is None:
             raise RuntimeError("AnnotationWriter must be used as a context manager")
-        n = _write_annotation_rows(self._fh, results, include_posteriors=self.include_posteriors)
+        n = _write_annotation_rows(
+            self._fh,
+            results,
+            include_posteriors=self.include_posteriors,
+            include_metrics=self.include_metrics,
+        )
         self.n_written += n
         return n
 
@@ -115,35 +158,46 @@ def write_annotations(
     results: Iterable[tuple[str, list[Annotation]]],
     *,
     include_posteriors: bool | None = None,
+    include_metrics: bool | None = None,
 ) -> None:
     """Write annotations to a tab-separated file (plain or ``.gz``).
 
     Sequences with no annotations are silently omitted.
     Output columns: ``sequence_id, motif_name, strand, start, end, alpha, log_score``
-    (plus ``posterior_prob, motif_occupancy`` when posteriors are present or
+    (plus ``llr, hit_cosine`` when hit metrics are present or ``include_metrics=True``,
+    and ``posterior_prob, motif_occupancy`` when posteriors are present or
     ``include_posteriors=True``).
     """
     it = iter(results)
     buffered: list[tuple[str, list[Annotation]]] = []
     has_post = include_posteriors
-    if has_post is None:
-        has_post = False
+    has_metrics = include_metrics
+    if has_post is None or has_metrics is None:
+        auto_post = False
+        auto_metrics = False
         for item in it:
             buffered.append(item)
             seq_anns = item[1]
             if seq_anns:
-                has_post = any(
+                auto_post = any(
                     a.posterior_prob is not None or a.motif_occupancy is not None for a in seq_anns
                 )
+                auto_metrics = any(a.llr is not None or a.hit_cosine is not None for a in seq_anns)
                 break
+        if has_post is None:
+            has_post = auto_post
+        if has_metrics is None:
+            has_metrics = auto_metrics
 
     def _iter_all() -> Iterable[tuple[str, list[Annotation]]]:
         yield from buffered
         yield from it
 
     with _open_write_text(path) as fh:
-        _write_annotation_header(fh, include_posteriors=has_post)
-        _write_annotation_rows(fh, _iter_all(), include_posteriors=has_post)
+        _write_annotation_header(fh, include_posteriors=has_post, include_metrics=has_metrics)
+        _write_annotation_rows(
+            fh, _iter_all(), include_posteriors=has_post, include_metrics=has_metrics
+        )
 
 
 def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
@@ -156,6 +210,8 @@ def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
         end_col = "rel_end" if "rel_end" in fields else "end"
         has_post_col = "posterior_prob" in fields
         has_occ_col = "motif_occupancy" in fields
+        has_llr_col = "llr" in fields
+        has_cos_col = "hit_cosine" in fields
         for row in reader:
             seq_id = row.get("sequence_id")
             motif_name = row.get("motif_name")
@@ -175,6 +231,8 @@ def load_annotations(path: str | Path) -> dict[str, list[Annotation]]:
                     motif_occupancy=(
                         _parse_optional_prob(row.get("motif_occupancy")) if has_occ_col else None
                     ),
+                    llr=_parse_optional_prob(row.get("llr")) if has_llr_col else None,
+                    hit_cosine=_parse_optional_prob(row.get("hit_cosine")) if has_cos_col else None,
                 )
             )
     return dict(by_seq)
@@ -540,6 +598,8 @@ def _project_annotations_unsorted(
                     peak_name=pname,
                     posterior_prob=ann.posterior_prob,
                     motif_occupancy=ann.motif_occupancy,
+                    llr=ann.llr,
+                    hit_cosine=ann.hit_cosine,
                 )
             )
     return hits
@@ -666,6 +726,7 @@ def write_genomic_hits_tsv(
     hits: Iterable[GenomicHit],
     *,
     include_posteriors: bool | None = None,
+    include_metrics: bool | None = None,
 ) -> None:
     """Write genomic motif hits to a tab-separated file (plain or ``.gz``)."""
     hit_list = list(hits)
@@ -674,13 +735,51 @@ def write_genomic_hits_tsv(
         if include_posteriors is not None
         else any(h.posterior_prob is not None or h.motif_occupancy is not None for h in hit_list)
     )
+    has_metrics = (
+        include_metrics
+        if include_metrics is not None
+        else any(h.llr is not None or h.hit_cosine is not None for h in hit_list)
+    )
+    cols = [
+        "chr",
+        "start",
+        "end",
+        "motif_name",
+        "strand",
+        "alpha",
+        "log_score",
+        "sequence_id",
+        "rel_start",
+        "rel_end",
+        "peak_name",
+    ]
+    if has_metrics:
+        cols.extend(["llr", "hit_cosine"])
+    if has_post:
+        cols.extend(["posterior_prob", "motif_occupancy"])
     with _open_write_text(path) as fh:
-        if has_post:
-            fh.write(
-                "chr\tstart\tend\tmotif_name\tstrand\talpha\tlog_score"
-                "\tsequence_id\trel_start\trel_end\tpeak_name"
-                "\tposterior_prob\tmotif_occupancy\n"
-            )
+        fh.write("\t".join(cols) + "\n")
+        if has_metrics and has_post:
+            for h in hit_list:
+                fh.write(
+                    f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{h.strand}"
+                    f"\t{h.alpha:.6g}\t{h.log_score:.6g}\t{h.sequence_id}"
+                    f"\t{h.rel_start}\t{h.rel_end}\t{h.peak_name}"
+                    f"\t{_fmt_optional_float(h.llr)}"
+                    f"\t{_fmt_optional_float(h.hit_cosine)}"
+                    f"\t{_fmt_optional_float(h.posterior_prob)}"
+                    f"\t{_fmt_optional_float(h.motif_occupancy)}\n"
+                )
+        elif has_metrics:
+            for h in hit_list:
+                fh.write(
+                    f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{h.strand}"
+                    f"\t{h.alpha:.6g}\t{h.log_score:.6g}\t{h.sequence_id}"
+                    f"\t{h.rel_start}\t{h.rel_end}\t{h.peak_name}"
+                    f"\t{_fmt_optional_float(h.llr)}"
+                    f"\t{_fmt_optional_float(h.hit_cosine)}\n"
+                )
+        elif has_post:
             for h in hit_list:
                 fh.write(
                     f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{h.strand}"
@@ -690,10 +789,6 @@ def write_genomic_hits_tsv(
                     f"\t{_fmt_optional_float(h.motif_occupancy)}\n"
                 )
         else:
-            fh.write(
-                "chr\tstart\tend\tmotif_name\tstrand\talpha\tlog_score"
-                "\tsequence_id\trel_start\trel_end\tpeak_name\n"
-            )
             for h in hit_list:
                 fh.write(
                     f"{h.chrom}\t{h.start}\t{h.end}\t{h.motif_name}\t{h.strand}"

@@ -28,24 +28,24 @@ hmmmph annotate \
   --workers 8 --verbose
 ```
 
-> **Tip — Posterior Filtering:** By default, `hmmmph annotate` outputs **all** Viterbi hits (`--min-posterior 0.0`, `--min-occupancy 0.0`) with exact `posterior_prob` (`P(hit)`) and `motif_occupancy` (`P(any)`) columns so you can filter post-hoc without re-running. For most downstream analyses, filtering at **`posterior_prob >= 0.5`** (or `--min-posterior 0.5` for sharpest single-motif identity and lowest null FPR) or **`motif_occupancy >= 0.8`** (or `--min-occupancy 0.8` for highest ChIP F1 while preserving split-mass palindromes/paralogs) is recommended.
+> **Tip — Post-Hoc Filtering & Ranking:** By default, `hmmmph annotate` outputs **all** Viterbi hits (`--min-posterior 0.0`, `--min-occupancy 0.0`) with exact `llr` (net log-likelihood ratio over active background), `hit_cosine` (window-to-CWM cosine similarity), `posterior_prob` (`P(hit)`), and `motif_occupancy` (`P(any)`) columns so you can filter or rank post-hoc without re-running. For stricter calls, filter post-hoc (or inline) at **`posterior_prob >= 0.5`** (`--min-posterior 0.5`) or **`motif_occupancy >= 0.8`** (`--min-occupancy 0.8`), or rank by `llr` / `alpha`.
 
 > **Tip (`--attr-bw` vs. `.npz`):** On non-overlapping peaks, `--attr-bw` matches `.npz` in `projected` mode bit-for-bit and loads ~3.6× faster. On overlap-averaged BigWigs built from wide overlapping windows, prefer `.npz` if maximum recall on dense peaks is critical.
 
 ### Common Options & Alternatives
 
-| Goal | Flags to Add | Tradeoff vs. `v0.2.0` Default |
+| Goal | Flags to Add | Tradeoff vs. `v0.3.0` Default |
 | --- | --- | --- |
-| **Default (Viterbi + exact FB posteriors)** | *(none: `--posteriors --min-posterior 0.0 --seq-weight 0.4 --alpha-prior seqlet`)* | Emits all non-overlapping Viterbi hits with `posterior_prob` and `motif_occupancy` for flexible post-hoc filtering. |
-| **Filter for precision / clean motif ID** | `--min-posterior 0.5` *(or filter post-hoc)* | Drops ambiguous/weak hits; sharpens ChIP precision (`+0.5–1.7%`) and TATA/Inr positioning (`261× → 302×`). |
-| **Filter while keeping palindromes/paralogs** | `--min-occupancy 0.8` *(or filter post-hoc)* | Highest ChIP F1 on ATAC/DNase; retains split-mass sites (`NRF1`, `CREB1`, `ELF1`/`GABPA`) while dropping background noise. |
-| **Fastest Viterbi only** | `--no-posteriors` | Skips Forward–Backward (`~2×` faster end-to-end; omits posterior columns). |
-| **High-sensitivity amplitude prior** | `--alpha-prior half_normal` | Boosts moderate-amplitude recall (e.g., single-TF ChIP-seq); trades lower ChIP precision and higher shuffled FPR. |
-| **Rebalance multi-TF priors** | `--seqlet-exponent 0.5` | Dampens dominant motifs (`GATA1`/`SP1`) relative to moderate-count TFs (`NRF1`/`CREB1`/`YY1`) at zero runtime cost. |
+| **Default (Balanced Sweet Spot)** | *(none: `--emission-model window_t --window-t-df 12 --active-bg-quantile 65 --expected-gap 10 --seqlet-exponent 0.5 --alpha-prior half_normal --seq-weight 0.4 --posteriors`)* | Calls `+50%` more hits than `v0.2.0` (`+5.0%` ChIP recall) while staying strictly above Fi-NeMo's Pareto frontier and slashing shuffled-null FPR `2.3×` (`0.000/kb` zero FPR). |
+| **Precision-First alternative (Option B)** | `--active-bg-quantile 75 --expected-gap 20` | Highest ChIP F1, widest Pareto margin over Fi-NeMo, `4.1×` lower shuffled-null FPR than `v0.2.0`, and sharpest `TATA → Inr` canonical spacing (`61.8%`); calls fewer weak/short hits. |
+| **High-Recall / Fi-NeMo-Scale alternative (Option C)** | `--active-bg-quantile 60 --expected-gap 5` | Calls `~1.9×` `v0.2.0` hit count (`+7.7%` ChIP recall, highest seqlet recall `92.6%`) while remaining strictly above Fi-NeMo's Pareto frontier and below `v0.2.0` shuffled FPR; pair with post-hoc `posterior_prob`/`llr` filtering when strict precision is needed. |
+| **Filter for precision / clean motif ID** | `--min-posterior 0.5` *(or filter post-hoc)* | Drops ambiguous/weak hits; sharpens ChIP precision and canonical promoter positioning. |
+| **Filter while keeping palindromes/paralogs** | `--min-occupancy 0.8` *(or filter post-hoc)* | Retains split-mass sites (`NRF1`, `CREB1`, `ELF1`/`GABPA`) while dropping background noise. |
+| **Fastest Viterbi only** | `--no-posteriors` | Skips Forward–Backward (`~2×` faster end-to-end; omits posterior columns while keeping `llr` and `hit_cosine`). |
 | **Dense hypothetical `.npz`** | `--attr-mode hybrid` | Combines projected + 4-channel hypothetical attributions to maximize hypothetical $R^2$ (requires dense `.npz`). |
 | **Low-RAM genome-scale runs** | `--stream-batch-size 16384` | Byte-identical output with up to 5.2× lower peak RSS (~614 MiB on 270k × 1 kb ATAC-seq). |
 | **Drop low-SNR repeats** | `--min-snr 0.25` | Excludes weak repeat elements (e.g., Alu) while keeping core TFs. |
-| **Reproduce `v0.1.0` calls** | `--seq-weight 0.25 --no-posteriors` | Matches `v0.1.0` default MAP Viterbi behavior. |
+| **Reproduce `v0.2.0` calls** | `--emission-model gaussian_bayes --active-bg-quantile 85 --expected-gap 20 --seqlet-exponent 1.0 --alpha-prior seqlet` | Matches `v0.2.0` shared-variance Gaussian Bayes defaults. |
 
 ### Required Inputs & Output
 
@@ -84,7 +84,7 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--regions-bed PATH` | `None` | BED or `narrowPeak(.gz)` anchors (uses col 4 as `peak_name`). |
 | `--region-width W` | `None` | Width (e.g. `2114`) to center summit-based `--regions-bed` intervals on peak summits. |
 | `--crop-offset BP` | auto | Offset from region start to annotation window start. |
-| `--output-genomic PATH` | `None` | Genomic TSV (`.tsv` / `.tsv.gz`): `chr, start, end, motif_name, strand, alpha, log_score, sequence_id, rel_start, rel_end, peak_name[, posterior_prob, motif_occupancy]`. |
+| `--output-genomic PATH` | `None` | Genomic TSV (`.tsv` / `.tsv.gz`): `chr, start, end, motif_name, strand, alpha, log_score, sequence_id, rel_start, rel_end, peak_name, llr, hit_cosine[, posterior_prob, motif_occupancy]`. |
 | `--output-bed PATH` | `None` | UCSC BED6 (`.bed` / `.bed.gz`): `chr, start, end, motif_name, score (0..1000), strand`. |
 | `--deduplicate MODE` | `exact` | Cross-peak dedup: `exact` (unique `(chr, start, end, motif, strand)`), `same_motif`, `any_overlap`, or `none`. |
 
@@ -93,17 +93,18 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--emission-model` | `gaussian_bayes` | `gaussian_bayes` (shared-variance marginalized $\alpha > 0$), `student_t`, or `gaussian` (legacy). |
+| `--emission-model` | `window_t` | `window_t` (multivariate window Student-$t$ marginalizing $\alpha > 0$ and window noise scale), `gaussian_bayes`, `student_t`, or `gaussian` (legacy). |
+| `--window-t-df NU` | `12.0` | Degrees of freedom ($\nu > 0$) for `--emission-model window_t` (lower penalizes low-cosine outliers harder; $\nu \to \infty$ approaches `gaussian_bayes`). |
 | `--attr-mode` | `projected` | `projected` (observed-base `contrib_scores`), `hybrid` (`--hybrid-proj-weight 0.5`), or `hypothetical`. |
-| `--alpha-prior` | `seqlet` | `seqlet` (truncated normal at seqlet median $\mu_m$) or `half_normal` (zero-centered RMS scale). |
+| `--alpha-prior` | `half_normal` | `half_normal` (zero-centered half-normal with seqlet RMS scale) or `seqlet` (truncated normal at seqlet median $\mu_m$). |
 | `--background-model` | `two_state` | `two_state` (`bg_quiet` + sticky `bg_active`) or `single`. |
-| `--active-bg-quantile Q` | `85.0` | Background variance quantile calibrating `bg_active` (raise for sparser calls). |
+| `--active-bg-quantile Q` | `65.0` | Background variance quantile calibrating `bg_active` (raise e.g. `75` for precision-first; lower e.g. `60` for high-recall). |
 | `--active-bg-floor-frac F` | `0.25` | Minimum `bg_active` variance floor relative to median seqlet residual variance. |
 | `--student-t-df NU` | `4.0` | Degrees of freedom for `--emission-model student_t`. |
 | `--revcomp` / `--no-revcomp` | `--revcomp` | Include reverse-complement motif states. |
 | `--prior-mode` | `seqlet` | Transition prior weighting: `seqlet` or `uniform`. |
-| `--seqlet-exponent EXP` | `1.0` | Exponent on smoothed seqlet counts under `--prior-mode seqlet`. |
-| `--expected-gap BP` | `20.0` | Expected background bp between motif hits (sets transition mass `1 / expected_gap`). |
+| `--seqlet-exponent EXP` | `0.5` | Exponent on smoothed seqlet counts under `--prior-mode seqlet` (`0.5` sublinear rebalancing; `1.0` linear). |
+| `--expected-gap BP` | `10.0` | Expected background bp between motif hits (sets transition mass `1 / expected_gap`; `20` for precision-first, `5` for high-recall). |
 | `--length-neutral-transitions` | enabled | Compensate background self-transition cost across motif lengths (`--no-...` disables). |
 | `--seq-weight W` | `0.4` | Weight on sequence log-likelihood ratio vs. attribution log-likelihood. |
 | `--seq-weight-cap-len BP` | `10.0` | Cap sequence LLR scaling above `BP` (`0` disables). |
@@ -126,12 +127,14 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 Tab-separated (`.tsv` or `.tsv.gz`), one row per hit (0-hit sequences omitted):
 
 ```text
-sequence_id	motif_name	strand	start	end	alpha	log_score	posterior_prob	motif_occupancy
+sequence_id	motif_name	strand	start	end	alpha	log_score	llr	hit_cosine	posterior_prob	motif_occupancy
 ```
 
 - `start`, `end`: 0-based half-open `[start, end)` within the decoded window.
 - `alpha`: estimated positive motif amplitude ($\alpha > 0$).
 - `log_score`: motif emission log-likelihood.
+- `llr`: net log-likelihood ratio over the active background state across $[s, e)$ (nats).
+- `hit_cosine`: cosine similarity in $[-1, 1]$ between the observed attribution window and the motif CWM template.
 - `posterior_prob`: exact semi-Markov segment posterior $P(m \text{ at } [s, e) \mid X, S) \in [0, 1]$ *(omitted with `--no-posteriors`)*.
 - `motif_occupancy`: mean per-position any-motif posterior occupancy across $[s, e)$ *(omitted with `--no-posteriors`)*.
 

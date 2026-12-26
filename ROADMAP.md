@@ -4,6 +4,14 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
+## Shipped in `v0.3.0`
+
+- **Multivariate window Student-$t$ emission (`--emission-model window_t`, default)**: exact closed-form Normal–Inverse-Gamma marginal likelihood over both positive amplitude $\alpha > 0$ and per-window noise scale (`--window-t-df 12.0`), with exact `float32` Stage-0 pruning and active-halo Forward–Backward posteriors in `fused_gb.py`. Boosts hit counts `+50%` over `v0.2.0` (`+5.0%` ChIP recall) while staying strictly above Fi-NeMo's Precision–Recall Pareto frontier and cutting shuffled-null FPR `2.3×` (`0.000/kb` zero FPR).
+- **Per-hit `llr` & `hit_cosine` TSV columns**: emits net log-likelihood ratio over `bg_active` (`llr`) and window-to-CWM cosine similarity (`hit_cosine`) alongside `posterior_prob` and `motif_occupancy` for flexible post-hoc ranking and filtering.
+- **Pareto-validated operating points**: default Balanced Sweet Spot (`--active-bg-quantile 65 --expected-gap 10 --seqlet-exponent 0.5 --alpha-prior half_normal`), Precision-First alternative (`--active-bg-quantile 75 --expected-gap 20`), and High-Recall / Fi-NeMo-Scale alternative (`--active-bg-quantile 60 --expected-gap 5`).
+
+---
+
 ## Shipped in `v0.2.0`
 
 - **Exact Forward–Backward posteriors enabled by default (`--posteriors`)**: `hmmmph annotate` now computes exact semi-Markov `posterior_prob` and `motif_occupancy` on every Viterbi call by default (unfiltered `--min-posterior 0.0` so users can filter post-hoc at e.g. `P(hit) >= 0.5` or `P(any) >= 0.8`, with `--no-posteriors` for fastest Viterbi-only runs).

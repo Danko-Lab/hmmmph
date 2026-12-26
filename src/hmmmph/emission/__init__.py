@@ -13,7 +13,9 @@ from hmmmph.emission.models import (
     _log_norm_cdf,
     _score_matrix_gaussian_bayes,
     _score_matrix_student_t,
+    _score_matrix_window_t,
     precompute_gaussian_bayes_constants,
+    precompute_window_t_constants,
 )
 from hmmmph.emission.params import (
     _LOG2PI,
@@ -41,6 +43,7 @@ __all__ = [
     "_resolve_attr_weights",
     "_score_matrix_gaussian_bayes",
     "_score_matrix_student_t",
+    "_score_matrix_window_t",
     "_sliding_inner",
     "_sliding_sq_sum",
     "_sliding_sq_sums_by_length",
@@ -53,6 +56,7 @@ __all__ = [
     "motif_score_track",
     "normalize_bg_freqs",
     "precompute_gaussian_bayes_constants",
+    "precompute_window_t_constants",
     "resolve_alpha_priors",
     "resolve_emission_params",
     "resolve_sigma2_scales",

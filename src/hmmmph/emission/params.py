@@ -12,7 +12,7 @@ from hmmmph.types import Motif
 _LOG2PI = float(np.log(2.0 * np.pi))
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 
-VALID_EMISSION_MODELS = ("gaussian", "gaussian_bayes", "student_t")
+VALID_EMISSION_MODELS = ("gaussian", "gaussian_bayes", "window_t", "student_t")
 VALID_ATTR_MODES = ("hypothetical", "projected", "hybrid")
 
 
@@ -95,7 +95,9 @@ def resolve_alpha_priors(
     alpha_sigma: float | np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Broadcast and validate per-motif ``(alpha_mu, alpha_sigma)`` prior arrays."""
-    mu_default, sig_default = (1.0, 0.5) if emission_model == "gaussian_bayes" else (0.0, 0.6)
+    mu_default, sig_default = (
+        (1.0, 0.5) if emission_model in ("gaussian_bayes", "window_t") else (0.0, 0.6)
+    )
     mu_arr = np.broadcast_to(
         np.asarray(mu_default if alpha_mu is None else alpha_mu, dtype=np.float64),
         (K,),

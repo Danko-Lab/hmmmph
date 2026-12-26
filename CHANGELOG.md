@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+### Added
+- **Multivariate window Student-$t$ emission model (`--emission-model window_t`, `--window-t-df`)**:
+  - Added exact closed-form Normal–Inverse-Gamma marginal likelihood (`_score_matrix_window_t`, `precompute_window_t_constants`) marginalizing both positive amplitude $\alpha > 0$ and per-window noise scale $\lambda \sim \mathrm{Gamma}(\nu/2, \nu/2)$ across `projected`, `hybrid`, and `hypothetical` attribution modes (reducing bit-for-bit to `gaussian_bayes` as $\nu \to \infty$ while suppressing high-energy, low-cosine outlier spikes).
+  - Integrated `window_t` into the fused zero-GIL minibatch SGEMM engine (`src/hmmmph/viterbi/fused_gb.py`) with a provably zero-false-prune `float32` Stage-0 screen (`_score_viterbi_proj_fast_wint`) and exact two-pass active-halo Forward–Backward posteriors (`7.8k–59.5k seq/s` Viterbi-only and `2.4k–29.8k seq/s` with `--posteriors` on 16 CPUs).
+- **Per-hit `llr` and `hit_cosine` output metrics**:
+  - Added optional `llr` (net log-likelihood ratio over the active background state) and `hit_cosine` (observed attribution window to motif CWM cosine similarity in `[-1, 1]`) fields to `Annotation` and `GenomicHit`, emitted automatically by `hmmmph annotate` in both peak-local and `--output-genomic` TSVs and round-tripped by `load_annotations` / `AnnotationWriter` / `write_annotations` / `write_genomic_hits_tsv`.
+
+### Changed
+- **Upgraded `hmmmph annotate` defaults to `window_t` Balanced Sweet Spot (validated on 100% of peaks across 5 K562 datasets — `638,456` peaks total, 35 orthogonal ENCODE TF ChIP-seq pairs, and GENCODE v49 promoter grammar)**:
+  - Default emission & calibration flags are now `--emission-model window_t --window-t-df 12.0 --active-bg-quantile 65.0 --expected-gap 10.0 --seqlet-exponent 0.5 --alpha-prior half_normal --seq-weight 0.4 --posteriors`.
+  - Boosts hit counts **`+50%`** over `v0.2.0` (`1.87M` vs. `1.25M` across 35 TF pairs, `+5.0%` ChIP recall), improves `TATA → Inr` canonical spacing (`31.3% → 50.3%`), stays strictly above Fi-NeMo's Pareto frontier (`+1.38%` vs. `hit_coefficient`, `+0.73%` vs. `hit_correlation`), and cuts shuffled-null FPR **`2.3×`** (`2.32 → 1.02 /kb`, `0.000/kb` zero-attribution FPR; `4.4×` lower with post-hoc `motif_occupancy >= 0.8`).
+  - Documented two Pareto-validated alternatives in `docs/cli.md` and `docs/benchmarks.md`: **Precision-First** (`--active-bg-quantile 75 --expected-gap 20`, `4.1×` lower shuffled FPR, `61.8%` `TATA → Inr`) and **High-Recall / Fi-NeMo-Scale** (`--active-bg-quantile 60 --expected-gap 5`, `1.91×` `v0.2.0` hit count, `92.6%` mean seqlet recall while staying above Fi-NeMo's Pareto frontier). Pass `--emission-model gaussian_bayes --active-bg-quantile 85 --expected-gap 20 --seqlet-exponent 1.0 --alpha-prior seqlet` to reproduce `v0.2.0` defaults.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
@@ -80,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed unreachable pure-NumPy fallback paths and `try: import numba` shims now that `numba>=0.59` is a required dependency ([#2](https://github.com/Danko-Lab/hmmmph/pull/2), [#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
 - Removed unused pre-release helpers `template_from_pwm` and `reverse_complement_motif` (use `Motif.reverse_complement()`) ([#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
 
-[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Danko-Lab/hmmmph/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Danko-Lab/hmmmph/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Danko-Lab/hmmmph/releases/tag/v0.1.0
