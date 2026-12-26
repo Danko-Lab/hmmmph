@@ -27,7 +27,7 @@ src/hmmmph/
 ├── viterbi/
 │   ├── params.py             # ViterbiDecoderParams, two-state transitions, _run_chunked
 │   ├── dp.py                 # Single- & two-state length-grouped Numba DP and traceback
-│   ├── forward_backward.py   # Compiled semi-Markov Forward–Backward and MEA DP kernels
+│   ├── forward_backward.py   # Compiled length-grouped semi-Markov Forward–Backward kernels
 │   ├── fused_gb.py           # Zero-GIL SGEMM + branch-and-bound + active-halo gaussian_bayes
 │   └── decoder.py            # ViterbiDecoder, viterbi(), and annotate() public API
 ├── eval/
@@ -82,10 +82,10 @@ For the default `gaussian_bayes` emission model, `ViterbiDecoder.annotate_batch`
 - **PWM-before-CDF bound:** because smoothed motif log-PWMs satisfy $\log p_m \le 0$ and $\log \Phi(z) \le 0$, evaluating the cheap PWM sum before transcendental `_log_norm_cdf` (`erfc`) skips ~70% of remaining CDF evaluations with exact Viterbi parity (within `float32` rounding).
 - **Sparsity-guarded DP:** 1-byte `has_motif_end` guards in `_dp_single_grouped` and `_dp_two_state_grouped` skip length-group scans on >95% of positions with zero ending motifs.
 
-### Active-Halo Forward–Backward & MEA Posterior Decoding (`forward_backward.py`)
+### Active-Halo Forward–Backward (`forward_backward.py`)
 
-- **Viterbi + `--posteriors`:** Pass 1 runs Viterbi and skips Forward–Backward on 0-hit sequences. Pass 2 populates `group_lse` inside merged `max_L + 40` bp hit halos (20-nat margin), then runs guarded `_fb_*_grouped` with an exact `-37.0`-nat `_logaddexp` shortcut (0 ULP error in `float64`), achieving $\max |\Delta P| \le 1.7 \times 10^{-5}$ vs. unpruned Forward–Backward.
-- **MEA posterior decoding (`--decode-mode posterior`):** Pass 1 finds candidate seeds using the exact bound $P(m, s \mid X, S) \ge p_{\min} \implies \Delta(m, s) \ge \operatorname{logit}(p_{\min})$ (`_find_posterior_seeds_proj_fast`), skipping 0-seed sequences and quiet flanks via `float32` Stage-0 pruning. Pass 2 fills `group_lse` inside merged seed halos and collects surviving candidates in a single pass (`_fill_halo_lse_and_collect`), then executes `_fb_*_grouped` and $O(N + n_{\text{cand}})$ sparse MEA DP (`_mea_dp_sparse_into`), matching dense `decode_posterior` hit-for-hit.
+- Pass 1 runs the pruned Viterbi DP and skips Forward–Backward completely on 0-hit sequences.
+- Pass 2 populates `group_lse` inside merged `max_L + 40` bp hit halos (20-nat margin, preserving all non-halo Viterbi cells), then runs 1-byte-guarded `_fb_single_grouped` / `_fb_two_state_grouped` with an exact `-37.0`-nat `_logaddexp` shortcut (0 ULP error in `float64`), achieving $\max |\Delta P| \le 1.7 \times 10^{-5}$ vs. unpruned Forward–Backward.
 
 ### Single-Pass QC & Vector SVG Reporting (`eval/`, `metaplot.py`, `report/`)
 

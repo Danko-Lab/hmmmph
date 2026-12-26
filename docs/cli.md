@@ -2,7 +2,7 @@
 
 `hmmmph` provides two subcommands:
 
-- `hmmmph annotate` — calibrate the semi-Markov HMM and call non-overlapping motif instances with exact posterior probabilities.
+- `hmmmph annotate` — calibrate the semi-Markov HMM, decode non-overlapping Viterbi motif instances, and attach exact Forward–Backward posterior probabilities.
 - `hmmmph report` — generate a self-contained HTML QC report with SVG logos, companion TSVs, and optional BigWig/`.npz` metaplots.
 
 ---
@@ -12,7 +12,7 @@
 ### Quick Start
 
 ```bash
-# From .npz attributions + one-hot DNA
+# From .npz attributions + one-hot DNA (emits posterior_prob & motif_occupancy by default)
 hmmmph annotate \
   --motifs motifs.h5 \
   --attr attr.npz --ohe ohe.npz --crop-width 1000 \
@@ -28,21 +28,24 @@ hmmmph annotate \
   --workers 8 --verbose
 ```
 
+> **Tip — Posterior Filtering:** By default, `hmmmph annotate` outputs **all** Viterbi hits (`--min-posterior 0.0`, `--min-occupancy 0.0`) with exact `posterior_prob` (`P(hit)`) and `motif_occupancy` (`P(any)`) columns so you can filter post-hoc without re-running. For most downstream analyses, filtering at **`posterior_prob >= 0.5`** (or `--min-posterior 0.5` for sharpest single-motif identity and lowest null FPR) or **`motif_occupancy >= 0.8`** (or `--min-occupancy 0.8` for highest ChIP F1 while preserving split-mass palindromes/paralogs) is recommended.
+
 > **Tip (`--attr-bw` vs. `.npz`):** On non-overlapping peaks, `--attr-bw` matches `.npz` in `projected` mode bit-for-bit and loads ~3.6× faster. On overlap-averaged BigWigs built from wide overlapping windows, prefer `.npz` if maximum recall on dense peaks is critical.
 
-### Decoding Modes & Common Alternatives
+### Common Options & Alternatives
 
 | Goal | Flags to Add | Tradeoff vs. `v0.2.0` Default |
 | --- | --- | --- |
-| **Default (Segment MEA)** | *(none: `--decode-mode posterior --posterior-mode segment --posterior-threshold 0.5 --seq-weight 0.4 --alpha-prior seqlet`)* | Best precision, AUPRC, core promoter grammar, and lowest shuffled-null FPR (`0.000/kb` zero FPR); emits `posterior_prob` and `motif_occupancy`. |
-| **Fast MAP Viterbi** | `--decode-mode viterbi` | ~2× faster end-to-end (skips Forward–Backward unless `--posteriors` is passed); slightly higher raw recall, slightly lower precision. |
-| **High-recall Occupancy MEA** | `--posterior-mode occupancy --posterior-threshold 0.4` | Rescues split-mass palindromes and paralogs (`NRF1`, `CREB1`, `ELF1`/`GABPA`); highest recall and $R^2$, slightly higher shuffled FPR. |
+| **Default (Viterbi + exact FB posteriors)** | *(none: `--posteriors --min-posterior 0.0 --seq-weight 0.4 --alpha-prior seqlet`)* | Emits all non-overlapping Viterbi hits with `posterior_prob` and `motif_occupancy` for flexible post-hoc filtering. |
+| **Filter for precision / clean motif ID** | `--min-posterior 0.5` *(or filter post-hoc)* | Drops ambiguous/weak hits; sharpens ChIP precision (`+0.5–1.7%`) and TATA/Inr positioning (`261× → 302×`). |
+| **Filter while keeping palindromes/paralogs** | `--min-occupancy 0.8` *(or filter post-hoc)* | Highest ChIP F1 on ATAC/DNase; retains split-mass sites (`NRF1`, `CREB1`, `ELF1`/`GABPA`) while dropping background noise. |
+| **Fastest Viterbi only** | `--no-posteriors` | Skips Forward–Backward (`~2×` faster end-to-end; omits posterior columns). |
 | **High-sensitivity amplitude prior** | `--alpha-prior half_normal` | Boosts moderate-amplitude recall (e.g., single-TF ChIP-seq); trades lower ChIP precision and higher shuffled FPR. |
 | **Rebalance multi-TF priors** | `--seqlet-exponent 0.5` | Dampens dominant motifs (`GATA1`/`SP1`) relative to moderate-count TFs (`NRF1`/`CREB1`/`YY1`) at zero runtime cost. |
 | **Dense hypothetical `.npz`** | `--attr-mode hybrid` | Combines projected + 4-channel hypothetical attributions to maximize hypothetical $R^2$ (requires dense `.npz`). |
 | **Low-RAM genome-scale runs** | `--stream-batch-size 16384` | Byte-identical output with up to 5.2× lower peak RSS (~614 MiB on 270k × 1 kb ATAC-seq). |
 | **Drop low-SNR repeats** | `--min-snr 0.25` | Excludes weak repeat elements (e.g., Alu) while keeping core TFs. |
-| **Reproduce `v0.1.0` calls** | `--decode-mode viterbi --seq-weight 0.25` | Matches `v0.1.0` default MAP Viterbi behavior. |
+| **Reproduce `v0.1.0` calls** | `--seq-weight 0.25 --no-posteriors` | Matches `v0.1.0` default MAP Viterbi behavior. |
 
 ### Required Inputs & Output
 
@@ -57,16 +60,13 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--fasta GENOME_FA` | Reference genome FASTA (uses `<fasta>.fai` when present). |
 | `--output OUT_TSV` | Output annotation TSV (plain or `.tsv.gz`). |
 
-### Decoding, Posteriors & Performance
+### Posteriors, Filtering & Performance
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--decode-mode MODE` | `posterior` | `posterior` (exact semi-Markov MEA; emits posterior columns) or `viterbi` (MAP). |
-| `--posterior-mode MODE` | `segment` | MEA objective: `segment` ($\sum (P(m,s) - \tau)$) or `occupancy` (any-motif occupancy). |
-| `--posterior-threshold TAU` | `0.5` | Posterior cutoff in `(0, 1)` for `--decode-mode posterior` (lower = higher recall). |
-| `--posteriors` / `--no-posteriors` | `--no-posteriors` | Compute `posterior_prob` & `motif_occupancy` when using `--decode-mode viterbi`. |
-| `--min-posterior PROB` | `0.0` | Filter hits with `posterior_prob < PROB` (auto-enables posteriors). |
-| `--min-occupancy PROB` | `0.0` | Filter hits with `motif_occupancy < PROB` (auto-enables posteriors). |
+| `--posteriors` / `--no-posteriors` | `--posteriors` | Compute exact Forward–Backward `posterior_prob` & `motif_occupancy` (pass `--no-posteriors` to skip). |
+| `--min-posterior PROB` | `0.0` | Retain hits with `posterior_prob >= PROB` (filter post-hoc or pass e.g. `0.5`; auto-enables `--posteriors`). |
+| `--min-occupancy PROB` | `0.0` | Retain hits with `motif_occupancy >= PROB` (filter post-hoc or pass e.g. `0.8`; auto-enables `--posteriors`). |
 | `--workers N` | `1` | Shared-memory worker threads (GIL-free Numba + 1-thread BLAS per worker). |
 | `--chunk-size N` | auto | Sequences per worker task (`32–256` auto-sized when `--workers > 1`). |
 | `--stream-batch-size N` | `0` | Out-of-core I/O batch size (`0` loads all in RAM; e.g. `16384`–`65536` for low RSS). |
@@ -132,8 +132,8 @@ sequence_id	motif_name	strand	start	end	alpha	log_score	posterior_prob	motif_occ
 - `start`, `end`: 0-based half-open `[start, end)` within the decoded window.
 - `alpha`: estimated positive motif amplitude ($\alpha > 0$).
 - `log_score`: motif emission log-likelihood.
-- `posterior_prob`: exact semi-Markov segment posterior $P(m \text{ at } [s, e) \mid X, S) \in [0, 1]$ *(omitted under `--decode-mode viterbi` without `--posteriors`)*.
-- `motif_occupancy`: mean per-position any-motif posterior occupancy across $[s, e)$ *(omitted under `--decode-mode viterbi` without `--posteriors`)*.
+- `posterior_prob`: exact semi-Markov segment posterior $P(m \text{ at } [s, e) \mid X, S) \in [0, 1]$ *(omitted with `--no-posteriors`)*.
+- `motif_occupancy`: mean per-position any-motif posterior occupancy across $[s, e)$ *(omitted with `--no-posteriors`)*.
 
 ---
 

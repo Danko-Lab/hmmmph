@@ -30,13 +30,9 @@ from hmmmph.viterbi.dp import (
     _viterbi_dp_two_state_grouped,
 )
 from hmmmph.viterbi.forward_backward import (
-    VALID_DECODE_MODES,
-    VALID_POSTERIOR_MODES,
     ForwardBackwardResult,
     _fb_single_grouped,
     _fb_two_state_grouped,
-    _mea_occupancy_dp_dense,
-    _mea_segment_dp_dense,
     _precompute_group_lse,
     _score_hits_posteriors,
     _segment_posteriors_matrix,
@@ -231,93 +227,6 @@ class ViterbiDecoder:
             fb_res.log_z,
         )
 
-    def decode_posterior(
-        self,
-        scores: np.ndarray,
-        alphas: np.ndarray,
-        *,
-        fb: ForwardBackwardResult | None = None,
-        mode: str = "occupancy",
-        threshold: float = 0.4,
-        min_segment_prob: float = 0.05,
-    ) -> list[Annotation]:
-        """Decode one precomputed score matrix via exact semi-Markov MEA posterior decoding.
-
-        Parameters
-        ----------
-        scores : np.ndarray
-            Emission log-score matrix of shape ``(K + 1, N)`` or ``(K + 2, N)``.
-        alphas : np.ndarray
-            Estimated per-placement amplitudes, shape ``(K, N)``.
-        fb : ForwardBackwardResult or None
-            Optional precomputed Forward–Backward result (computed if omitted).
-        mode : str
-            ``"occupancy"`` (default: occupancy-guided MEA rescuing split-mass
-            sites with high ``P(any_motif)``) or ``"segment"`` (exact segment-MEA
-            maximizing ``sum(P(m, s) - threshold)``).
-        threshold : float
-            Posterior probability cutoff in ``(0, 1)``. Default: ``0.4``.
-        min_segment_prob : float
-            Minimum individual segment posterior ``P(m, s)`` required for a
-            candidate placement in ``mode="occupancy"``. Default: ``0.05``.
-        """
-        if mode not in VALID_POSTERIOR_MODES:
-            raise ValueError(f"posterior_mode must be one of {VALID_POSTERIOR_MODES}; got {mode!r}")
-        if not (0.0 < threshold < 1.0):
-            raise ValueError(f"posterior_threshold must be in (0, 1); got {threshold}")
-        if not (0.0 <= min_segment_prob <= 1.0):
-            raise ValueError(f"min_segment_prob must be in [0, 1]; got {min_segment_prob}")
-
-        K = len(self.motifs)
-        if K == 0:
-            return []
-        scores_arr = np.asarray(scores, dtype=np.float64)
-        alphas_arr = np.asarray(alphas, dtype=np.float64)
-        if scores_arr.shape[1] == 0:
-            return []
-
-        fb_res = self.forward_backward(scores_arr) if fb is None else fb
-        seg_post = self.segment_posteriors(scores_arr, fb=fb_res)
-        if mode == "occupancy":
-            starts, ends, mot_idx, n = _mea_occupancy_dp_dense(
-                seg_post,
-                fb_res.any_motif_posterior,
-                self.params.lengths,
-                float(threshold),
-                float(min_segment_prob),
-            )
-        else:
-            starts, ends, mot_idx, n = _mea_segment_dp_dense(
-                seg_post,
-                self.params.lengths,
-                float(threshold),
-            )
-
-        names = self._motif_names
-        strands = self._motif_strands
-        any_post = fb_res.any_motif_posterior
-        anns: list[Annotation] = []
-        for k in range(n):
-            s = int(starts[k])
-            e = int(ends[k])
-            m = int(mot_idx[k])
-            p_hit = float(seg_post[m, s])
-            occ_mean = float(np.mean(any_post[s:e]))
-            occ_mean = min(1.0, max(p_hit, occ_mean))
-            anns.append(
-                Annotation(
-                    motif_name=names[m],
-                    start=s,
-                    end=e,
-                    alpha=float(alphas_arr[m, s]),
-                    log_score=float(scores_arr[m, s]),
-                    strand=strands[m],
-                    posterior_prob=p_hit,
-                    motif_occupancy=occ_mean,
-                )
-            )
-        return anns
-
     def decode(
         self,
         scores: np.ndarray,
@@ -472,27 +381,8 @@ class ViterbiDecoder:
         chunk_size: int = 250,
         progress_cb: Callable[[int], None] | None = None,
         compute_posteriors: bool = False,
-        decode_mode: str = "viterbi",
-        posterior_mode: str = "occupancy",
-        posterior_threshold: float = 0.4,
-        posterior_min_segment_prob: float = 0.05,
     ) -> list[tuple[str, list[Annotation]]]:
         """Score and decode a contiguous :class:`AttributionBatch` using reusable buffers."""
-        if decode_mode not in VALID_DECODE_MODES:
-            raise ValueError(
-                f"decode_mode must be one of {VALID_DECODE_MODES}; got {decode_mode!r}"
-            )
-        if posterior_mode not in VALID_POSTERIOR_MODES:
-            raise ValueError(
-                f"posterior_mode must be one of {VALID_POSTERIOR_MODES}; got {posterior_mode!r}"
-            )
-        if not (0.0 < posterior_threshold < 1.0):
-            raise ValueError(f"posterior_threshold must be in (0, 1); got {posterior_threshold}")
-        if not (0.0 <= posterior_min_segment_prob <= 1.0):
-            raise ValueError(
-                f"posterior_min_segment_prob must be in [0, 1]; got {posterior_min_segment_prob}"
-            )
-
         cap_len = (
             self.seq_weight_cap_len
             if seq_weight_cap_len is None
@@ -545,10 +435,6 @@ class ViterbiDecoder:
                 chunk_size=chunk_size,
                 progress_cb=progress_cb,
                 compute_posteriors=compute_posteriors,
-                decode_mode=decode_mode,
-                posterior_mode=posterior_mode,
-                posterior_threshold=posterior_threshold,
-                posterior_min_segment_prob=posterior_min_segment_prob,
             )
 
         N = batch.seq_len
@@ -601,18 +487,7 @@ class ViterbiDecoder:
                     out_alphas=alphas_buf,
                     scratch=scratch,
                 )
-                if decode_mode == "posterior":
-                    anns = self.decode_posterior(
-                        scores_buf,
-                        alphas_buf,
-                        mode=posterior_mode,
-                        threshold=posterior_threshold,
-                        min_segment_prob=posterior_min_segment_prob,
-                    )
-                else:
-                    anns = self.decode(
-                        scores_buf, alphas_buf, compute_posteriors=compute_posteriors
-                    )
+                anns = self.decode(scores_buf, alphas_buf, compute_posteriors=compute_posteriors)
                 if filter_negative_alpha:
                     anns = [a for a in anns if a.alpha > 0]
                 if min_alpha > 0.0:
@@ -647,10 +522,6 @@ class ViterbiDecoder:
         chunk_size: int = 250,
         progress_cb: Callable[[int], None] | None = None,
         compute_posteriors: bool = False,
-        decode_mode: str = "viterbi",
-        posterior_mode: str = "occupancy",
-        posterior_threshold: float = 0.4,
-        posterior_min_segment_prob: float = 0.05,
     ) -> Iterator[tuple[str, list[Annotation]]]:
         """Stream-decode an iterable of :class:`AttributionBatch` chunks out-of-core."""
         for batch in batches:
@@ -677,10 +548,6 @@ class ViterbiDecoder:
                 chunk_size=chunk_size,
                 progress_cb=progress_cb,
                 compute_posteriors=compute_posteriors,
-                decode_mode=decode_mode,
-                posterior_mode=posterior_mode,
-                posterior_threshold=posterior_threshold,
-                posterior_min_segment_prob=posterior_min_segment_prob,
             )
             del batch
             yield from batch_results
@@ -708,16 +575,8 @@ class ViterbiDecoder:
         sigma2_bg_quiet: float | None = None,
         sigma2_bg_quiet_proj: float | None = None,
         compute_posteriors: bool = False,
-        decode_mode: str = "viterbi",
-        posterior_mode: str = "occupancy",
-        posterior_threshold: float = 0.4,
-        posterior_min_segment_prob: float = 0.05,
     ) -> list[Annotation]:
         """Score and decode one attribution map using the cached decoder params."""
-        if decode_mode not in VALID_DECODE_MODES:
-            raise ValueError(
-                f"decode_mode must be one of {VALID_DECODE_MODES}; got {decode_mode!r}"
-            )
         cap_len = (
             self.seq_weight_cap_len
             if seq_weight_cap_len is None
@@ -747,16 +606,7 @@ class ViterbiDecoder:
             sigma2_bg_quiet=sigma2_bg_quiet,
             sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
         )
-        if decode_mode == "posterior":
-            anns = self.decode_posterior(
-                scores,
-                alphas,
-                mode=posterior_mode,
-                threshold=posterior_threshold,
-                min_segment_prob=posterior_min_segment_prob,
-            )
-        else:
-            anns = self.decode(scores, alphas, compute_posteriors=compute_posteriors)
+        anns = self.decode(scores, alphas, compute_posteriors=compute_posteriors)
         if filter_negative_alpha:
             anns = [a for a in anns if a.alpha > 0]
         if min_alpha > 0.0:
@@ -808,10 +658,6 @@ def annotate(
     length_neutral_transitions: bool = False,
     transition_ref_len: float = 8.0,
     compute_posteriors: bool = False,
-    decode_mode: str = "viterbi",
-    posterior_mode: str = "occupancy",
-    posterior_threshold: float = 0.4,
-    posterior_min_segment_prob: float = 0.05,
 ) -> list[Annotation]:
     """Score and decode an attribution map in one call."""
     decoder = ViterbiDecoder(
@@ -846,8 +692,4 @@ def annotate(
         sigma2_bg_quiet=sigma2_bg_quiet,
         sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
         compute_posteriors=compute_posteriors,
-        decode_mode=decode_mode,
-        posterior_mode=posterior_mode,
-        posterior_threshold=posterior_threshold,
-        posterior_min_segment_prob=posterior_min_segment_prob,
     )

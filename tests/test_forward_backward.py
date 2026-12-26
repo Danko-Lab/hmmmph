@@ -539,6 +539,7 @@ class TestPosteriorIOCliAndReport:
                 str(ohe_path),
                 "--output",
                 str(out_occ_tsv),
+                "--no-posteriors",
                 "--min-occupancy",
                 "0.8",
                 "--no-revcomp",
