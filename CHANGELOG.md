@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.0] - 2026-12-26
 
 ### Added
-- **Multivariate window Student-$t$ emission model (`--emission-model window_t`, `--window-t-df`)**:
+- **Multivariate window Student-t emission model (`--emission-model window_t`, `--window-t-df`)**:
   - Added exact closed-form Normal–Inverse-Gamma marginal likelihood (`_score_matrix_window_t`, `precompute_window_t_constants`) marginalizing both positive amplitude $\alpha > 0$ and per-window noise scale $\lambda \sim \mathrm{Gamma}(\nu/2, \nu/2)$ across `projected`, `hybrid`, and `hypothetical` attribution modes (reducing bit-for-bit to `gaussian_bayes` as $\nu \to \infty$ while suppressing high-energy, low-cosine outlier spikes).
   - Integrated `window_t` into the fused zero-GIL minibatch SGEMM engine (`src/hmmmph/viterbi/fused_gb.py`) with a provably zero-false-prune `float32` Stage-0 screen (`_score_viterbi_proj_fast_wint`) and exact two-pass active-halo Forward–Backward posteriors (`7.8k–59.5k seq/s` Viterbi-only and `2.4k–29.8k seq/s` with `--posteriors` on 16 CPUs).
 - **Per-hit `llr` and `hit_cosine` output metrics**:

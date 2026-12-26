@@ -1,5 +1,11 @@
 # hmmmph 😤
 
+[![CI](https://github.com/Danko-Lab/hmmmph/actions/workflows/ci.yml/badge.svg)](https://github.com/Danko-Lab/hmmmph/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/hmmmph.svg)](https://pypi.org/project/hmmmph/)
+[![Python versions](https://img.shields.io/pypi/pyversions/hmmmph.svg)](https://pypi.org/project/hmmmph/)
+[![Downloads](https://static.pepy.tech/badge/hmmmph)](https://pepy.tech/projects/hmmmph)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Danko-Lab/hmmmph/blob/main/LICENSE)
+
 **Hidden Markov Model Motif Phinder** — a fast Python library and CLI for annotating deep learning attribution maps (e.g., DeepLIFT/SHAP on BPNet, ChromBPNet, ProCapNet, ReporterNet, Cherimoya) with curated transcription factor (TF) binding motifs using an exact semi-Markov HMM.
 
 ## Overview
@@ -7,7 +13,7 @@
 Given a TF-MoDISco HDF5 motif library and sequence attribution maps (either `(n, 4, N)` DeepLIFT/SHAP `.npz` arrays + one-hot DNA, or a scalar contribution BigWig + indexed reference FASTA + peak BED), `hmmmph` segments each sequence into **non-overlapping motif instances** plus background by running exact semi-Markov Viterbi decoding over the joint `(sequence, attribution)` signal and attaches exact Forward–Backward posterior probabilities to every hit:
 
 - **Zero overlapping or self-fragmented hits** by construction — especially helpful for short and self-similar motifs (e.g., 4–5 bp Inr, TATA).
-- **Multivariate window Student-$t$ emission (`window_t`, default)** with `--window-t-df 12`, zero-centered `--alpha-prior half_normal`, sublinear `--seqlet-exponent 0.5`, sticky **two-state background** (`bg_quiet` + `bg_active`, calibrated with `--active-bg-quantile 65.0 --expected-gap 10.0 --active-bg-floor-frac 0.25`), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, `--seq-weight 0.4`, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**. Calls `+50%` more hits than `v0.2.0` while staying strictly above Fi-NeMo's Precision–Recall Pareto frontier and cutting shuffled-null FPR `2.3×` (`0.000/kb` zero FPR).
+- **Multivariate window Student-t emission (`window_t`, default)** with `--window-t-df 12`, zero-centered `--alpha-prior half_normal`, sublinear `--seqlet-exponent 0.5`, sticky **two-state background** (`bg_quiet` + `bg_active`, calibrated with `--active-bg-quantile 65.0 --expected-gap 10.0 --active-bg-floor-frac 0.25`), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, `--seq-weight 0.4`, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**. Calls `+50%` more hits than `v0.2.0` while staying strictly above Fi-NeMo's Precision–Recall Pareto frontier and cutting shuffled-null FPR `2.3×` (`0.000/kb` zero FPR).
 - **Exact semi-Markov Forward–Backward posteriors & per-hit scores by default (`--posteriors`)** — emits `llr` (net log-likelihood ratio over active background), `hit_cosine` (window-to-CWM cosine similarity), `posterior_prob` (`P(hit)`), and `motif_occupancy` (`P(any)`) on every Viterbi call so you can rank or filter post-hoc without re-running (or pass `--min-posterior 0.5` / `--min-occupancy 0.8`). Pass `--no-posteriors` for maximum raw Viterbi throughput, and `--stream-batch-size` for low-RAM out-of-core streaming.
 - **Self-contained Fi-NeMo-style HTML QC reports** with vector SVG logos, seqlet recall, projected & hypothetical R², empirical Hit–Seqlet CWM similarity, posterior summaries, and multi-threaded **`figwig` BigWig metaplots** (stranded and unstranded).
 
@@ -136,3 +142,17 @@ Full-dataset `hmmmph report` (QC evaluation + empirical Hit CWMs + `figwig` BigW
 | [ROADMAP.md](https://github.com/Danko-Lab/hmmmph/blob/main/ROADMAP.md) | Planned features and future directions |
 | [CHANGELOG.md](https://github.com/Danko-Lab/hmmmph/blob/main/CHANGELOG.md) | Release history and notable changes |
 | [historical_notes/](https://github.com/Danko-Lab/hmmmph/blob/main/historical_notes/README.md) | Archived pre-redesign audits and early design logs |
+
+## Citation
+
+If you use **hmmmph** in your research, please cite it using the [CITATION.cff](https://github.com/Danko-Lab/hmmmph/blob/main/CITATION.cff) metadata (also available via GitHub's **Cite this repository** button):
+
+```bibtex
+@software{he2026hmmmph,
+  author       = {He, Adam Youlin},
+  title        = {{hmmmph}: Hidden Markov Model Motif Phinder},
+  year         = {2026},
+  version      = {0.3.0},
+  url          = {https://github.com/Danko-Lab/hmmmph}
+}
+```

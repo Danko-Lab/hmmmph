@@ -93,7 +93,7 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--emission-model` | `window_t` | `window_t` (multivariate window Student-$t$ marginalizing $\alpha > 0$ and window noise scale), `gaussian_bayes`, `student_t`, or `gaussian` (legacy). |
+| `--emission-model` | `window_t` | `window_t` (multivariate window Student-t marginalizing $\alpha > 0$ and window noise scale), `gaussian_bayes`, `student_t`, or `gaussian` (legacy). |
 | `--window-t-df NU` | `12.0` | Degrees of freedom ($\nu > 0$) for `--emission-model window_t` (lower penalizes low-cosine outliers harder; $\nu \to \infty$ approaches `gaussian_bayes`). |
 | `--attr-mode` | `projected` | `projected` (observed-base `contrib_scores`), `hybrid` (`--hybrid-proj-weight 0.5`), or `hypothetical`. |
 | `--alpha-prior` | `half_normal` | `half_normal` (zero-centered half-normal with seqlet RMS scale) or `seqlet` (truncated normal at seqlet median $\mu_m$). |

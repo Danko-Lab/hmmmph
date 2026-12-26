@@ -36,7 +36,7 @@ Each candidate motif placement $(m, i)$ covering `[i, i + L_m)` scores both sequ
 
 ### 3. Emission Likelihood Models (`--emission-model`)
 - **`window_t` (default):**
-  - Exact closed-form **multivariate window Student-$t$** marginal likelihood (Normal–Inverse-Gamma conjugate model over both positive motif amplitude $\alpha > 0$ and per-window noise scale $\lambda \sim \mathrm{Gamma}(\nu/2, \nu/2)$, default `--window-t-df 12.0`).
+  - Exact closed-form **multivariate window Student-t** marginal likelihood (Normal–Inverse-Gamma conjugate model over both positive motif amplitude $\alpha > 0$ and per-window noise scale $\lambda \sim \mathrm{Gamma}(\nu/2, \nu/2)$, default `--window-t-df 12.0`).
   - Unlike shared-variance `gaussian_bayes` (where window energy $\|X\|_2^2$ cancels between motif and `bg_active`, letting high-energy low-cosine spikes score high), `window_t` yields a cosine-aware log-likelihood ratio:
     $$\mathrm{LLR}_{\text{attr}}(m, s) = \frac{1}{2}\log\!\left(\frac{v_{\text{post}}}{\tau_m^2}\right) - \log\Phi\!\left(\frac{\mu_m}{\tau_m}\right) - \frac{\nu + D}{2}\log\!\left(\frac{\nu + Q_1}{\nu + Q_0}\right) + \log\Phi\!\left(\frac{\alpha_{\text{MAP}}}{s_{\text{post}}}\right)$$
     where $Q_0$ is the standardized window attribution energy, $Q_1 = \max(0, Q_0 + \mu_m^2/\tau_m^2 - \alpha_{\text{MAP}}^2 v_{\text{post}}^{-1})$ is the residual energy, $D$ is the window degrees of freedom ($L$ in `projected`, $3L$ in `hypothetical`), and $s_{\text{post}}^2 = \frac{\nu + Q_1}{\nu + D} v_{\text{post}}$.
@@ -44,7 +44,7 @@ Each candidate motif placement $(m, i)$ covering `[i, i + L_m)` scores both sequ
   - By default (`--alpha-prior half_normal`), `hmmmph annotate` uses a zero-centered half-normal prior $\mathcal{N}_+(0, \tau_{\text{rms},m}^2)$ with $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$ fitted from TF-MoDISco seqlet windows via `fit_alpha_priors` (using robust `max(IQR / 1.349, 1.483 * MAD)` scaling); pass `--alpha-prior seqlet` for a seqlet-centered truncated-normal prior $\mathcal{N}_+(\mu_m, \tau_m^2)$.
 - **`gaussian_bayes`:**
   - Shared-variance Gaussian marginal likelihood over $\alpha > 0$ (the $\nu \to \infty$ limit of `window_t`, `v0.1.0–v0.2.0` default).
-- **`student_t`:** heavy-tailed per-position Student-$t$ likelihood (`--student-t-df 4.0`) with a Log-Normal prior on $\alpha > 0$ (Laplace approximation). Useful when single-base attribution outliers dominate (~6–7× slower than `window_t` / `gaussian_bayes`).
+- **`student_t`:** heavy-tailed per-position Student-t likelihood (`--student-t-df 4.0`) with a Log-Normal prior on $\alpha > 0$ (Laplace approximation). Useful when single-base attribution outliers dominate (~6–7× slower than `window_t` / `gaussian_bayes`).
 - **`gaussian` (legacy):** plug-in MLE Gaussian with `apply_sigma2_floor` (`--sigma2-floor-frac 1.0`), retained for backwards compatibility and benchmarking.
 
 ---
@@ -63,7 +63,7 @@ Real attribution maps are strongly heteroscedastic: flanks are near zero while p
    - `--min-mean-ic 0.4` removes flat, low-information-content background-composition clusters.
    - `--min-seqlet-cosine 0.4` (`fit_seqlet_coherence`) removes incoherent clusters whose member seqlets do not consistently resemble the cluster mean CWM.
 4. **Length-neutral transitions (`--length-neutral-transitions`, default enabled):**
-   - In a standard semi-Markov chain, a length-$L$ motif skips $L$ background self-transitions (`log_stay < 0`), giving 50 bp patterns a `+3` nat structural discount over 8 bp motifs. Compensating `(L - 8) * log_stay` restores length fairness across 4–50 bp motifs.
+   - In a standard semi-Markov chain, a motif of length $L$ skips $L$ background self-transitions (`log_stay < 0`), giving 50 bp patterns a `+3` nat structural discount over 8 bp motifs. Compensating `(L - 8) * log_stay` restores length fairness across 4–50 bp motifs.
 5. **Sublinear seqlet-weighted transition priors (`--prior-mode seqlet`, `--seqlet-exponent 0.5`, `--expected-gap 10.0`):**
    - Weights motif entry probabilities by `(n_m + 10) ** seqlet_exponent` (total mass `1 / expected_gap`). Default `--seqlet-exponent 0.5` rebalances dominant motifs (`GATA1`/`SP1`) relative to moderate-count TFs (`NRF1`/`CREB1`/`YY1`) on multi-TF chromatin assays while preventing rare 20-seqlet noise clusters from overtaking core TFs; pass `--seqlet-exponent 1.0` for linear seqlet counts.
 
@@ -73,7 +73,7 @@ Real attribution maps are strongly heteroscedastic: flanks are near zero while p
 
 Short core-promoter and initiator motifs (4–5 bp Inr, CA, TA) are a primary motivation for HMMMPH:
 
-- **Zero self-fragmentation & zero overlaps:** unlike $L_1$-regularized linear reconstruction (Fi-NeMo), semi-Markov Viterbi cannot split a single TATA box into overlapping TA copies or double-call shifted copies of self-similar motifs.
+- **Zero self-fragmentation & zero overlaps:** unlike L1-regularized linear reconstruction (Fi-NeMo), semi-Markov Viterbi cannot split a single TATA box into overlapping TA copies or double-call shifted copies of self-similar motifs.
 - **Preserved through trimming:** CWM-core trimming keeps 4–5 bp motifs compact and sharp during both calibration and decoding.
 - **High precision:** combining `--prior-mode seqlet`, `--seq-weight 0.4`, `projected`, and posterior confidence filtering (`posterior_prob >= 0.5` post-hoc or via `--min-posterior 0.5`) maintains high short-motif recall and sharp canonical promoter positioning without firing on quiet flanks.
 
