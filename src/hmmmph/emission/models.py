@@ -1,4 +1,4 @@
-"""Redesigned emission models: shared-variance Gaussian Bayes and heavy-tailed Student-t."""
+"""Redesigned emission models: window Student-t, shared-variance Gaussian Bayes, and Student-t."""
 
 from __future__ import annotations
 
@@ -226,6 +226,221 @@ def precompute_gaussian_bayes_constants(
         mu_inv_tau2_arr,
         motif_valid_arr,
     )
+
+
+def precompute_window_t_constants(
+    params: EmissionParams,
+    mu_arr: np.ndarray,
+    sig_arr: np.ndarray,
+    w_hyp_inv_s2: float,
+    w_proj_inv_s2: float,
+    use_hyp: bool,
+    use_proj: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute per-motif Normal-Inverse-Gamma posterior constants for ``window_t``."""
+    K = int(params.lengths.shape[0])
+    v_post_arr = np.zeros(K, dtype=np.float64)
+    inv_v_post_arr = np.zeros(K, dtype=np.float64)
+    prior_const_arr = np.zeros(K, dtype=np.float64)
+    mu_inv_tau2_arr = np.zeros(K, dtype=np.float64)
+    mu2_inv_tau2_arr = np.zeros(K, dtype=np.float64)
+    motif_valid_arr = np.zeros(K, dtype=np.uint8)
+
+    for m in range(K):
+        f_sq = float(params.f_sq_norms[m])
+        c_sq = float(params.c_sq_norms[m])
+        if (use_hyp and f_sq <= 0.0) or (use_proj and c_sq <= 0.0):
+            continue
+        e_prec = w_hyp_inv_s2 * f_sq + w_proj_inv_s2 * c_sq
+        if e_prec <= 0.0:
+            continue
+        mu_m = float(mu_arr[m])
+        tau_m = float(sig_arr[m])
+        inv_tau2 = 1.0 / (tau_m * tau_m)
+        inv_v_post = e_prec + inv_tau2
+        v_post = 1.0 / inv_v_post
+        v_post_arr[m] = v_post
+        inv_v_post_arr[m] = inv_v_post
+        prior_const_arr[m] = 0.5 * math.log(v_post * inv_tau2) - float(_log_norm_cdf(mu_m / tau_m))
+        mu_inv_tau2_arr[m] = mu_m * inv_tau2
+        mu2_inv_tau2_arr[m] = mu_m * mu_m * inv_tau2
+        motif_valid_arr[m] = 1
+
+    return (
+        v_post_arr,
+        inv_v_post_arr,
+        prior_const_arr,
+        mu_inv_tau2_arr,
+        mu2_inv_tau2_arr,
+        motif_valid_arr,
+    )
+
+
+@numba.njit(cache=True, nogil=True)
+def _score_matrix_window_t(
+    attr: np.ndarray,
+    obs_attr: np.ndarray,
+    hyp_sq: np.ndarray,
+    obs_sq: np.ndarray,
+    base_idx: np.ndarray,
+    lengths: np.ndarray,
+    templates: np.ndarray,
+    contrib_templates: np.ndarray,
+    log_pwms: np.ndarray,
+    f_sq_norms: np.ndarray,
+    c_sq_norms: np.ndarray,
+    alpha_mu: np.ndarray,
+    alpha_sigma: np.ndarray,
+    sigma2_hyp: float,
+    sigma2_proj: float,
+    nu: float,
+    w_proj: float,
+    w_hyp: float,
+    seq_weight: float,
+    allow_negative_alpha: bool,
+    min_alpha: float,
+    scores: np.ndarray,
+    alphas: np.ndarray,
+) -> None:
+    """Exact multivariate window Student-t marginal log-emission over (alpha > 0, window scale)."""
+    K = lengths.shape[0]
+    N = attr.shape[1]
+    inv_s2_hyp = 1.0 / sigma2_hyp
+    inv_s2_proj = 1.0 / sigma2_proj
+    norm_hyp_1 = -1.5 * (_LOG2PI + math.log(sigma2_hyp))
+    norm_proj_1 = -0.5 * (_LOG2PI + math.log(sigma2_proj))
+    dof_per_pos = 3.0 * w_hyp + 1.0 * w_proj
+    neg_inf = -np.inf
+
+    cs_hyp = np.empty(N + 1, dtype=np.float64)
+    cs_proj = np.empty(N + 1, dtype=np.float64)
+    cs_hyp[0] = 0.0
+    cs_proj[0] = 0.0
+    for i in range(N):
+        cs_hyp[i + 1] = cs_hyp[i] + hyp_sq[i]
+        cs_proj[i + 1] = cs_proj[i] + obs_sq[i]
+
+    a0 = attr[0]
+    a1 = attr[1]
+    a2 = attr[2]
+    a3 = attr[3]
+
+    p0 = np.zeros(N, dtype=np.float64)
+    p1 = np.zeros(N, dtype=np.float64)
+    p2 = np.zeros(N, dtype=np.float64)
+    p3 = np.zeros(N, dtype=np.float64)
+    if w_proj > 0.0:
+        for i in range(N):
+            b = base_idx[i]
+            v = obs_attr[i]
+            if b == 0:
+                p0[i] = v
+            elif b == 1:
+                p1[i] = v
+            elif b == 2:
+                p2[i] = v
+            else:
+                p3[i] = v
+
+    inner_hyp_buf = np.empty(N, dtype=np.float64)
+    inner_proj_buf = np.empty(N, dtype=np.float64)
+    log_seq_buf = np.empty(N, dtype=np.float64)
+    use_hyp = w_hyp > 0.0
+    use_proj = w_proj > 0.0
+    use_seq = seq_weight > 0.0
+
+    for m in range(K):
+        L = lengths[m]
+        if L > N:
+            continue
+
+        f_sq = f_sq_norms[m]
+        c_sq = c_sq_norms[m]
+        if (use_hyp and f_sq <= 0.0) or (use_proj and c_sq <= 0.0):
+            for start in range(N - L + 1):
+                scores[m, start] = neg_inf
+                alphas[m, start] = 0.0
+            continue
+
+        e_prec = w_hyp * f_sq * inv_s2_hyp + w_proj * c_sq * inv_s2_proj
+        if e_prec <= 0.0:
+            for start in range(N - L + 1):
+                scores[m, start] = neg_inf
+                alphas[m, start] = 0.0
+            continue
+
+        mu_m = alpha_mu[m]
+        tau_m = alpha_sigma[m]
+        inv_tau2 = 1.0 / (tau_m * tau_m)
+        inv_v_post = e_prec + inv_tau2
+        v_post = 1.0 / inv_v_post
+        prior_const = 0.5 * math.log(v_post * inv_tau2) - _log_norm_cdf(mu_m / tau_m)
+        bg_norm_window = L * (w_hyp * norm_hyp_1 + w_proj * norm_proj_1)
+        mu_inv_tau2 = mu_m * inv_tau2
+        mu2_inv_tau2 = mu_m * mu_m * inv_tau2
+        w_hyp_inv_s2 = w_hyp * inv_s2_hyp
+        w_proj_inv_s2 = w_proj * inv_s2_proj
+        d_win = dof_per_pos * L
+        half_nu_d = 0.5 * (nu + d_win)
+        inv_nu_d = 1.0 / (nu + d_win)
+        n_valid = N - L + 1
+
+        if use_hyp:
+            _sliding_dot4_f64(a0, a1, a2, a3, templates[m], L, n_valid, inner_hyp_buf)
+        if use_proj:
+            _sliding_dot4_f64(p0, p1, p2, p3, contrib_templates[m], L, n_valid, inner_proj_buf)
+
+        if use_seq:
+            for start in range(n_valid):
+                log_seq_buf[start] = 0.0
+            for pos in range(L):
+                lp0 = log_pwms[m, 0, pos]
+                lp1 = log_pwms[m, 1, pos]
+                lp2 = log_pwms[m, 2, pos]
+                lp3 = log_pwms[m, 3, pos]
+                for start in range(n_valid):
+                    b = base_idx[start + pos]
+                    if b == 0:
+                        log_seq_buf[start] += lp0
+                    elif b == 1:
+                        log_seq_buf[start] += lp1
+                    elif b == 2:
+                        log_seq_buf[start] += lp2
+                    else:
+                        log_seq_buf[start] += lp3
+
+        for start in range(n_valid):
+            ih = inner_hyp_buf[start] if use_hyp else 0.0
+            ip = inner_proj_buf[start] if use_proj else 0.0
+            s_prec = w_hyp_inv_s2 * ih + w_proj_inv_s2 * ip
+            alpha_map = v_post * (s_prec + mu_inv_tau2)
+            alphas[m, start] = alpha_map
+
+            if not allow_negative_alpha:
+                if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0) or alpha_map <= 0.0:
+                    scores[m, start] = neg_inf
+                    continue
+            if min_alpha > 0.0 and alpha_map < min_alpha:
+                scores[m, start] = neg_inf
+                continue
+
+            sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if use_hyp else 0.0
+            sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if use_proj else 0.0
+            q0 = w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win
+            if q0 < 0.0:
+                q0 = 0.0
+            q1 = q0 + mu2_inv_tau2 - alpha_map * alpha_map * inv_v_post
+            if q1 < 0.0:
+                q1 = 0.0
+            s_post = math.sqrt((nu + q1) * inv_nu_d * v_post)
+            bg_attr_win = bg_norm_window - 0.5 * q0
+            llr_attr = (
+                prior_const
+                - half_nu_d * math.log((nu + q1) / (nu + q0))
+                + _log_norm_cdf(alpha_map / s_post)
+            )
+            ls = log_seq_buf[start] if use_seq else 0.0
+            scores[m, start] = seq_weight * ls + bg_attr_win + llr_attr
 
 
 @numba.njit(cache=True, nogil=True)

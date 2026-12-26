@@ -35,11 +35,16 @@ Each candidate motif placement $(m, i)$ covering `[i, i + L_m)` scores both sequ
 - **`hypothetical`:** 4-channel hypothetical contributions only. Maximizes hypothetical $R^2$ at higher shuffled-null FPR.
 
 ### 3. Emission Likelihood Models (`--emission-model`)
-- **`gaussian_bayes` (default):**
-  - Uses a **shared variance** $\sigma^2$ between motif states and `bg_active`, eliminating the per-motif variance arbitrage that caused degenerate patterns to win on quiet windows or high-variance motifs to act as "garbage collectors" on strong peaks.
-  - Analytically marginalizes positive motif amplitude $\alpha > 0$ under an empirical positive-amplitude prior fitted per motif from TF-MoDISco seqlet windows via `fit_alpha_priors` (using robust `max(IQR / 1.349, 1.483 * MAD)` scaling). By default (`--alpha-prior seqlet`), `hmmmph annotate` uses a seqlet-centered truncated-normal prior $\mathcal{N}_+(\mu_m, \tau_m^2)$; pass `--alpha-prior half_normal` for a zero-centered half-normal prior $\mathcal{N}_+(0, \tau_{\text{rms},m}^2)$ with $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$ to boost sensitivity on moderate-amplitude sites while preserving `0.00/kb` zero-attribution FPR.
-  - Weak-amplitude and negative-$\alpha$ placements are penalized directly inside Viterbi DP rather than post-filtered after traceback.
-- **`student_t`:** heavy-tailed per-position Student-t likelihood (`--student-t-df 4.0`) with a Log-Normal prior on $\alpha > 0$ (Laplace approximation). Useful when attribution maps have extreme heavy-tailed outliers (~6–7× slower than `gaussian_bayes`).
+- **`window_t` (default):**
+  - Exact closed-form **multivariate window Student-$t$** marginal likelihood (Normal–Inverse-Gamma conjugate model over both positive motif amplitude $\alpha > 0$ and per-window noise scale $\lambda \sim \mathrm{Gamma}(\nu/2, \nu/2)$, default `--window-t-df 12.0`).
+  - Unlike shared-variance `gaussian_bayes` (where window energy $\|X\|_2^2$ cancels between motif and `bg_active`, letting high-energy low-cosine spikes score high), `window_t` yields a cosine-aware log-likelihood ratio:
+    $$\mathrm{LLR}_{\text{attr}}(m, s) = \frac{1}{2}\log\!\left(\frac{v_{\text{post}}}{\tau_m^2}\right) - \log\Phi\!\left(\frac{\mu_m}{\tau_m}\right) - \frac{\nu + D}{2}\log\!\left(\frac{\nu + Q_1}{\nu + Q_0}\right) + \log\Phi\!\left(\frac{\alpha_{\text{MAP}}}{s_{\text{post}}}\right)$$
+    where $Q_0$ is the standardized window attribution energy, $Q_1 = \max(0, Q_0 + \mu_m^2/\tau_m^2 - \alpha_{\text{MAP}}^2 v_{\text{post}}^{-1})$ is the residual energy, $D$ is the window degrees of freedom ($L$ in `projected`, $3L$ in `hypothetical`), and $s_{\text{post}}^2 = \frac{\nu + Q_1}{\nu + D} v_{\text{post}}$.
+  - Reduces bit-for-bit to `gaussian_bayes` as $\nu \to \infty$, guarantees `0.000/kb` zero-attribution FPR, slashes shuffled-null FPR `2–4×` while increasing recall `+50%` over `v0.2.0`, and uses the same $O(1)$ inner-product and prefix-sum primitives with exact Stage-0 `float32` pruning in `fused_gb.py` (no Newton–Raphson).
+  - By default (`--alpha-prior half_normal`), `hmmmph annotate` uses a zero-centered half-normal prior $\mathcal{N}_+(0, \tau_{\text{rms},m}^2)$ with $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$ fitted from TF-MoDISco seqlet windows via `fit_alpha_priors` (using robust `max(IQR / 1.349, 1.483 * MAD)` scaling); pass `--alpha-prior seqlet` for a seqlet-centered truncated-normal prior $\mathcal{N}_+(\mu_m, \tau_m^2)$.
+- **`gaussian_bayes`:**
+  - Shared-variance Gaussian marginal likelihood over $\alpha > 0$ (the $\nu \to \infty$ limit of `window_t`, `v0.1.0–v0.2.0` default).
+- **`student_t`:** heavy-tailed per-position Student-$t$ likelihood (`--student-t-df 4.0`) with a Log-Normal prior on $\alpha > 0$ (Laplace approximation). Useful when single-base attribution outliers dominate (~6–7× slower than `window_t` / `gaussian_bayes`).
 - **`gaussian` (legacy):** plug-in MLE Gaussian with `apply_sigma2_floor` (`--sigma2-floor-frac 1.0`), retained for backwards compatibility and benchmarking.
 
 ---
@@ -50,7 +55,7 @@ Real attribution maps are strongly heteroscedastic: flanks are near zero while p
 
 1. **Two-state background calibration (`--background-model two_state`):**
    - `bg_quiet` scale is estimated from the robust median background scale (`fit_student_t_scale`).
-   - `bg_active` scale is estimated from the empirical upper quantile of background attribution variance (`fit_active_bg_scale`, default `--active-bg-quantile 85.0`), floored at `--active-bg-floor-frac 0.25` × median seqlet residual variance so sparse single-TF ChIP-seq peaks (whose flanks are >90% near-zero) do not collapse the active noise scale. Raise `--active-bg-quantile` (e.g., `90`) to call fewer, stronger hits; lower it to increase sensitivity.
+   - `bg_active` scale is estimated from the empirical upper quantile of background attribution variance (`fit_active_bg_scale`, default `--active-bg-quantile 65.0`), floored at `--active-bg-floor-frac 0.25` × median seqlet residual variance so sparse single-TF ChIP-seq peaks (whose flanks are >90% near-zero) do not collapse the active noise scale. Raise `--active-bg-quantile` and `--expected-gap` (e.g., `--active-bg-quantile 75 --expected-gap 20`, **Precision-First alternative**) for stricter calls; lower them (e.g., `--active-bg-quantile 60 --expected-gap 5`, **High-Recall alternative**) for Fi-NeMo-scale hit counts.
 2. **Trim-before-filter (`--decode-cwm-trim-threshold 0.3`):**
    - Padded TF-MoDISco flanks are cropped to each motif's `contrib_scores` support span *before* computing SNR, mean IC, and seqlet coherence. This preserves genuine short motifs (4–5 bp Inr / TATA) without letting 40+ empty flank bases dilute their metrics.
 3. **Diffuse & incoherent motif filtering:**
@@ -59,8 +64,8 @@ Real attribution maps are strongly heteroscedastic: flanks are near zero while p
    - `--min-seqlet-cosine 0.4` (`fit_seqlet_coherence`) removes incoherent clusters whose member seqlets do not consistently resemble the cluster mean CWM.
 4. **Length-neutral transitions (`--length-neutral-transitions`, default enabled):**
    - In a standard semi-Markov chain, a length-$L$ motif skips $L$ background self-transitions (`log_stay < 0`), giving 50 bp patterns a `+3` nat structural discount over 8 bp motifs. Compensating `(L - 8) * log_stay` restores length fairness across 4–50 bp motifs.
-5. **Seqlet-weighted transition priors (`--prior-mode seqlet`, `--seqlet-exponent`):**
-   - Weights motif entry probabilities by smoothed TF-MoDISco seqlet counts `(n_m + 10) ** seqlet_exponent` (total mass `1 / expected_gap`, default `--seqlet-exponent 1.0`), preventing rare 20-seqlet patterns from stealing hits from abundant core motifs. Pass `--seqlet-exponent 0.5` for sublinear weighting on multi-TF chromatin assays where moderate-count TFs (`NRF1`, `CREB1`, `YY1`) otherwise pay a multi-nat penalty relative to dominant `GATA1`/`SP1` patterns.
+5. **Sublinear seqlet-weighted transition priors (`--prior-mode seqlet`, `--seqlet-exponent 0.5`, `--expected-gap 10.0`):**
+   - Weights motif entry probabilities by `(n_m + 10) ** seqlet_exponent` (total mass `1 / expected_gap`). Default `--seqlet-exponent 0.5` rebalances dominant motifs (`GATA1`/`SP1`) relative to moderate-count TFs (`NRF1`/`CREB1`/`YY1`) on multi-TF chromatin assays while preventing rare 20-seqlet noise clusters from overtaking core TFs; pass `--seqlet-exponent 1.0` for linear seqlet counts.
 
 ---
 

@@ -176,7 +176,7 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--expected-gap",
         type=float,
-        default=20.0,
+        default=10.0,
         metavar="BP",
         help="Expected background base pairs between consecutive motif instances.",
     )
@@ -321,12 +321,13 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--emission-model",
         choices=VALID_EMISSION_MODELS,
-        default="gaussian_bayes",
+        default="window_t",
         help=(
-            "Emission likelihood model: 'gaussian_bayes' (default: fast shared-variance "
-            "marginal likelihood with truncated-normal alpha prior), 'student_t' "
-            "(heavy-tailed per-position Student-t with Log-Normal prior on alpha > 0), "
-            "or 'gaussian' (legacy plug-in MLE)."
+            "Emission likelihood model: 'window_t' (default: exact closed-form "
+            "multivariate window Student-t marginalizing both positive amplitude and "
+            "window noise scale), 'gaussian_bayes' (shared-variance Gaussian marginal "
+            "likelihood), 'student_t' (per-position Student-t with Log-Normal prior "
+            "on alpha > 0), or 'gaussian' (legacy plug-in MLE)."
         ),
     )
     ann.add_argument(
@@ -347,6 +348,17 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         help=(
             "Background HMM structure: 'two_state' (default: quiet flank background + "
             "sticky active-peak background) or 'single' (one background state)."
+        ),
+    )
+    ann.add_argument(
+        "--window-t-df",
+        type=float,
+        default=12.0,
+        metavar="NU",
+        help=(
+            "Degrees of freedom (nu > 0) for --emission-model window_t "
+            "(default: 12.0; lower values penalize low-cosine outliers more strongly, "
+            "larger values approach gaussian_bayes)."
         ),
     )
     ann.add_argument(
@@ -375,12 +387,13 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--seqlet-exponent",
         type=float,
-        default=1.0,
+        default=0.5,
         metavar="EXP",
         help=(
             "Power exponent applied to smoothed TF-MoDISco seqlet counts under "
-            "--prior-mode seqlet (default: 1.0; use e.g. 0.5 for sublinear weighting "
-            "that rebalances dominant vs. moderate-count motifs across multi-TF assays)."
+            "--prior-mode seqlet (default: 0.5; sublinear weighting rebalances "
+            "dominant vs. moderate-count motifs across multi-TF assays; use 1.0 "
+            "for linear seqlet counts)."
         ),
     )
     ann.add_argument(
@@ -400,12 +413,12 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--active-bg-quantile",
         type=float,
-        default=85.0,
+        default=65.0,
         metavar="Q",
         help=(
             "Empirical background quantile in (0, 100) used to calibrate active-region "
-            "noise scale for gaussian_bayes and two_state background (default: 85.0; "
-            "higher values call fewer, stronger hits)."
+            "noise scale for window_t, gaussian_bayes, and two_state background "
+            "(default: 65.0; higher values call fewer, stricter hits)."
         ),
     )
     ann.add_argument(
@@ -490,11 +503,11 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--alpha-prior",
         choices=("seqlet", "half_normal"),
-        default="seqlet",
+        default="half_normal",
         help=(
-            "Amplitude prior family for --emission-model gaussian_bayes: 'seqlet' "
-            "(default: truncated normal centered at seqlet median alpha_mu) or "
-            "'half_normal' (zero-centered half-normal with seqlet RMS scale for higher recall)."
+            "Amplitude prior family for --emission-model window_t and gaussian_bayes: "
+            "'half_normal' (default: zero-centered half-normal with seqlet RMS scale) "
+            "or 'seqlet' (truncated normal centered at seqlet median alpha_mu)."
         ),
     )
 
@@ -578,7 +591,7 @@ def _calibrate_emission_params(
         )
         return sigma2_floored, sigma2_bg_floored, None, sigma2_bg_quiet, None, None, None
 
-    alpha_prior = getattr(args, "alpha_prior", "seqlet")
+    alpha_prior = getattr(args, "alpha_prior", "half_normal")
     if args.emission_model == "student_t":
         prior_fit_mode = "log_normal"
     elif alpha_prior == "half_normal":
@@ -659,9 +672,12 @@ def _run_annotate(args: argparse.Namespace) -> None:
     min_occupancy = float(getattr(args, "min_occupancy", 0.0))
     if not (0.0 <= min_occupancy <= 1.0):
         raise ValueError(f"--min-occupancy must be in [0, 1]; got {min_occupancy}")
-    seqlet_exponent = float(getattr(args, "seqlet_exponent", 1.0))
+    seqlet_exponent = float(getattr(args, "seqlet_exponent", 0.5))
     if seqlet_exponent < 0.0:
         raise ValueError(f"--seqlet-exponent must be non-negative; got {seqlet_exponent}")
+    window_t_df = float(getattr(args, "window_t_df", 12.0))
+    if window_t_df <= 0.0:
+        raise ValueError(f"--window-t-df must be positive; got {window_t_df}")
 
     compute_posteriors = (
         bool(getattr(args, "posteriors", True)) or min_posterior > 0.0 or min_occupancy > 0.0
@@ -685,7 +701,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
             )
         if args.emission_model == "gaussian":
             raise ValueError(
-                "--attr-bw requires --emission-model gaussian_bayes or student_t "
+                "--attr-bw requires --emission-model window_t, gaussian_bayes, or student_t "
                 "(legacy 'gaussian' requires dense 4-channel hypothetical .npz inputs)"
             )
 
@@ -966,9 +982,14 @@ def _run_annotate(args: argparse.Namespace) -> None:
     params = HMMParams(sigma2=sigma2, sigma2_bg=sigma2_bg, trans_motif=trans_motif)
     params.validate(K=len(decode_motifs))
     proj_scale_str = f"  sigma2_bg_proj={sigma2_bg_proj:.4g}" if sigma2_bg_proj is not None else ""
+    model_str = (
+        f"{args.emission_model}(nu={window_t_df:g})"
+        if args.emission_model == "window_t"
+        else args.emission_model
+    )
     _log_step(
         verbose,
-        f"  model={args.emission_model} attr_mode={args.attr_mode} "
+        f"  model={model_str} attr_mode={args.attr_mode} "
         f"bg={args.background_model} prior={args.prior_mode} "
         f"states={len(decode_motifs)} (revcomp={args.revcomp})  "
         f"sigma2 range [{float(np.min(sigma2)):.4g}, {float(np.max(sigma2)):.4g}]  "
@@ -1066,7 +1087,11 @@ def _run_annotate(args: argparse.Namespace) -> None:
     t_decode = time.perf_counter()
     n_batches = 0
     with (
-        AnnotationWriter(args.output, include_posteriors=compute_posteriors) as writer,
+        AnnotationWriter(
+            args.output,
+            include_posteriors=compute_posteriors,
+            include_metrics=True,
+        ) as writer,
         tqdm(total=n_total, desc="Annotating", unit="seq", disable=not verbose) as pbar,
     ):
         for batch in batch_iter:
@@ -1094,6 +1119,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
                 alpha_mu=alpha_mu,
                 alpha_sigma=alpha_sigma,
                 student_t_df=args.student_t_df,
+                window_t_df=window_t_df,
                 hybrid_proj_weight=args.hybrid_proj_weight,
                 sigma2_bg_proj=sigma2_bg_proj,
                 sigma2_bg_quiet=sigma2_bg_quiet,
@@ -1158,7 +1184,10 @@ def _run_annotate(args: argparse.Namespace) -> None:
         if output_genomic is not None:
             _log_step(verbose, f"Writing {output_genomic} ...")
             write_genomic_hits_tsv(
-                output_genomic, genomic_hits, include_posteriors=compute_posteriors
+                output_genomic,
+                genomic_hits,
+                include_posteriors=compute_posteriors,
+                include_metrics=True,
             )
         if output_bed is not None:
             _log_step(verbose, f"Writing {output_bed} ...")

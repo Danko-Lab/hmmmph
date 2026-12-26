@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Iterable, Iterator
 from dataclasses import replace as _dc_replace
@@ -10,7 +11,9 @@ from typing import Callable
 import numpy as np
 
 from hmmmph.emission import (
+    EmissionParams,
     _normalize_cap_len,
+    _resolve_attr_weights,
     make_emission_params,
     score_matrix,
     score_matrix_arrays,
@@ -95,6 +98,7 @@ class ViterbiDecoder:
         self._two_state_trans = two_state_trans
         self._motif_names = [m.name for m in motifs]
         self._motif_strands = [m.strand for m in motifs]
+        self._motif_index_by_key = {(m.name, m.strand): i for i, m in enumerate(motifs)}
 
         self.emission_params = make_emission_params(
             motifs,
@@ -340,6 +344,7 @@ class ViterbiDecoder:
                 ann_occ,
             )
 
+        bg_a_row = scores_arr[K + 1] if use_two_state else scores_arr[K]
         names = self._motif_names
         strands = self._motif_strands
         return [
@@ -352,9 +357,56 @@ class ViterbiDecoder:
                 strand=strands[int(mot_idx[k])],
                 posterior_prob=float(ann_post[k]) if ann_post is not None else None,
                 motif_occupancy=float(ann_occ[k]) if ann_occ is not None else None,
+                llr=float(ann_scores[k] - np.sum(bg_a_row[int(starts[k]) : int(ends[k])])),
             )
             for k in range(n - 1, -1, -1)
         ]
+
+    def _attach_hit_cosine(
+        self,
+        anns: list[Annotation],
+        attr_4ch: np.ndarray,
+        base_idx: np.ndarray,
+        ep: EmissionParams,
+        w_proj: float,
+        w_hyp: float,
+    ) -> list[Annotation]:
+        """Populate exact ``hit_cosine`` on each decoded annotation."""
+        if not anns:
+            return anns
+        use_proj = w_proj > 0.0
+        use_hyp = w_hyp > 0.0
+        idx_map = self._motif_index_by_key
+        for ann in anns:
+            m_i = idx_map.get((ann.motif_name, ann.strand))
+            if m_i is None:
+                continue
+            st = ann.start
+            en = ann.end
+            L = en - st
+            cos_val = 0.0
+            if use_proj:
+                b_win = base_idx[st:en]
+                pos_win = np.arange(L, dtype=np.intp)
+                obs_win = attr_4ch[b_win, st + pos_win].astype(np.float64, copy=False)
+                tmpl_win = ep.contrib_templates[m_i, b_win, pos_win]
+                sq_p = float(np.dot(obs_win, obs_win))
+                c_sq = float(ep.c_sq_norms[m_i])
+                denom_p = math.sqrt(sq_p * c_sq) if (sq_p > 0.0 and c_sq > 0.0) else 0.0
+                if denom_p > 0.0:
+                    cos_p = float(np.dot(obs_win, tmpl_win)) / denom_p
+                    cos_val += w_proj * max(-1.0, min(1.0, cos_p))
+            if use_hyp:
+                a_win = attr_4ch[:, st:en].astype(np.float64, copy=False)
+                t_win = ep.templates[m_i, :, :L]
+                sq_h = float(np.sum(a_win * a_win))
+                f_sq = float(ep.f_sq_norms[m_i])
+                denom_h = math.sqrt(sq_h * f_sq) if (sq_h > 0.0 and f_sq > 0.0) else 0.0
+                if denom_h > 0.0:
+                    cos_h = float(np.sum(a_win * t_win)) / denom_h
+                    cos_val += w_hyp * max(-1.0, min(1.0, cos_h))
+            ann.hit_cosine = cos_val
+        return anns
 
     def annotate_batch(
         self,
@@ -373,6 +425,7 @@ class ViterbiDecoder:
         alpha_mu: float | np.ndarray | None = None,
         alpha_sigma: float | np.ndarray | None = None,
         student_t_df: float = 4.0,
+        window_t_df: float = 12.0,
         hybrid_proj_weight: float = 0.5,
         sigma2_bg_proj: float | None = None,
         sigma2_bg_quiet: float | None = None,
@@ -402,11 +455,11 @@ class ViterbiDecoder:
         if batch.is_projected_scalar and (attr_mode != "projected" or emission_model == "gaussian"):
             raise ValueError(
                 "Compact 2-D scalar AttributionBatch only supports attr_mode='projected' "
-                "with emission_model='gaussian_bayes' or 'student_t'"
+                "with emission_model='window_t', 'gaussian_bayes', or 'student_t'"
             )
 
         two_state_bg = self.background_model == "two_state"
-        if emission_model == "gaussian_bayes":
+        if emission_model in ("gaussian_bayes", "window_t"):
             return annotate_batch_gaussian_bayes(
                 batch,
                 seq_ids,
@@ -435,11 +488,18 @@ class ViterbiDecoder:
                 chunk_size=chunk_size,
                 progress_cb=progress_cb,
                 compute_posteriors=compute_posteriors,
+                emission_model=emission_model,
+                window_t_df=window_t_df,
             )
 
         N = batch.seq_len
         n_bg_rows = 2 if two_state_bg else 1
         allow_neg = not filter_negative_alpha
+        w_proj, w_hyp = (
+            (0.0, 1.0)
+            if emission_model == "gaussian"
+            else _resolve_attr_weights(attr_mode, hybrid_proj_weight)
+        )
         tls = threading.local()
 
         def _decode_range(start_idx: int, end_idx: int) -> list[tuple[str, list[Annotation]]]:
@@ -460,8 +520,9 @@ class ViterbiDecoder:
             out: list[tuple[str, list[Annotation]]] = []
             for idx in range(start_idx, end_idx):
                 unpack_bases_2bit_1d(batch.packed_bases[idx], N, base_buf)
+                row_4ch = batch.row_4ch(idx, base_buf)
                 score_matrix_arrays(
-                    batch.row_4ch(idx, base_buf),
+                    row_4ch,
                     base_buf,
                     self.motifs,
                     sigma2,
@@ -478,6 +539,7 @@ class ViterbiDecoder:
                     alpha_mu=alpha_mu,
                     alpha_sigma=alpha_sigma,
                     student_t_df=student_t_df,
+                    window_t_df=window_t_df,
                     hybrid_proj_weight=hybrid_proj_weight,
                     sigma2_bg_proj=sigma2_bg_proj,
                     two_state_bg=two_state_bg,
@@ -492,6 +554,9 @@ class ViterbiDecoder:
                     anns = [a for a in anns if a.alpha > 0]
                 if min_alpha > 0.0:
                     anns = [a for a in anns if a.alpha >= min_alpha]
+                self._attach_hit_cosine(
+                    anns, row_4ch, base_buf, self.emission_params, w_proj, w_hyp
+                )
                 out.append((seq_ids[idx], anns))
             return out
 
@@ -514,6 +579,7 @@ class ViterbiDecoder:
         alpha_mu: float | np.ndarray | None = None,
         alpha_sigma: float | np.ndarray | None = None,
         student_t_df: float = 4.0,
+        window_t_df: float = 12.0,
         hybrid_proj_weight: float = 0.5,
         sigma2_bg_proj: float | None = None,
         sigma2_bg_quiet: float | None = None,
@@ -540,6 +606,7 @@ class ViterbiDecoder:
                 alpha_mu=alpha_mu,
                 alpha_sigma=alpha_sigma,
                 student_t_df=student_t_df,
+                window_t_df=window_t_df,
                 hybrid_proj_weight=hybrid_proj_weight,
                 sigma2_bg_proj=sigma2_bg_proj,
                 sigma2_bg_quiet=sigma2_bg_quiet,
@@ -570,6 +637,7 @@ class ViterbiDecoder:
         alpha_mu: float | np.ndarray | None = None,
         alpha_sigma: float | np.ndarray | None = None,
         student_t_df: float = 4.0,
+        window_t_df: float = 12.0,
         hybrid_proj_weight: float = 0.5,
         sigma2_bg_proj: float | None = None,
         sigma2_bg_quiet: float | None = None,
@@ -600,6 +668,7 @@ class ViterbiDecoder:
             alpha_mu=alpha_mu,
             alpha_sigma=alpha_sigma,
             student_t_df=student_t_df,
+            window_t_df=window_t_df,
             hybrid_proj_weight=hybrid_proj_weight,
             sigma2_bg_proj=sigma2_bg_proj,
             two_state_bg=(self.background_model == "two_state"),
@@ -611,6 +680,19 @@ class ViterbiDecoder:
             anns = [a for a in anns if a.alpha > 0]
         if min_alpha > 0.0:
             anns = [a for a in anns if a.alpha >= min_alpha]
+        w_proj, w_hyp = (
+            (0.0, 1.0)
+            if emission_model == "gaussian"
+            else _resolve_attr_weights(attr_mode, hybrid_proj_weight)
+        )
+        self._attach_hit_cosine(
+            anns,
+            attr_map.attributions,
+            attr_map.base_indices(),
+            self.emission_params,
+            w_proj,
+            w_hyp,
+        )
         return anns
 
 
@@ -649,6 +731,7 @@ def annotate(
     alpha_mu: float | np.ndarray | None = None,
     alpha_sigma: float | np.ndarray | None = None,
     student_t_df: float = 4.0,
+    window_t_df: float = 12.0,
     hybrid_proj_weight: float = 0.5,
     sigma2_bg_proj: float | None = None,
     sigma2_bg_quiet: float | None = None,
@@ -687,6 +770,7 @@ def annotate(
         alpha_mu=alpha_mu,
         alpha_sigma=alpha_sigma,
         student_t_df=student_t_df,
+        window_t_df=window_t_df,
         hybrid_proj_weight=hybrid_proj_weight,
         sigma2_bg_proj=sigma2_bg_proj,
         sigma2_bg_quiet=sigma2_bg_quiet,

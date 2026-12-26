@@ -22,13 +22,13 @@ src/hmmmph/
 ├── emission/
 │   ├── params.py             # EmissionParams, Dirichlet PWM smoothing, SGEMM bucket packing
 │   ├── gaussian.py           # Legacy plug-in MLE Gaussian emission
-│   ├── models.py             # Compiled gaussian_bayes and student_t Numba kernels
+│   ├── models.py             # Compiled window_t, gaussian_bayes, and student_t Numba kernels
 │   └── scoring.py            # Unified score_matrix / score_matrix_arrays dispatcher
 ├── viterbi/
 │   ├── params.py             # ViterbiDecoderParams, two-state transitions, _run_chunked
 │   ├── dp.py                 # Single- & two-state length-grouped Numba DP and traceback
 │   ├── forward_backward.py   # Compiled length-grouped semi-Markov Forward–Backward kernels
-│   ├── fused_gb.py           # Zero-GIL SGEMM + branch-and-bound + active-halo gaussian_bayes
+│   ├── fused_gb.py           # Zero-GIL SGEMM + branch-and-bound + active-halo window_t / GB
 │   └── decoder.py            # ViterbiDecoder, viterbi(), and annotate() public API
 ├── eval/
 │   ├── types.py              # EvalReport and per-motif / bucket / recall / R^2 dataclasses
@@ -56,13 +56,13 @@ src/hmmmph/
   - `packed_bases`: 2-bit byte-packed DNA (4 bases/byte; ~14 MiB for 56k × 1 kb).
   - `attributions`: `float32` array shaped `(M, N)` in compact scalar `projected` mode (default, including `--attr-bw`), or `(M, 4, N)` in dense `hybrid`/`hypothetical` mode.
   - Streamed directly from `.npz` or BigWigs without materializing uncropped arrays or Python strings.
-- **`Annotation` / `GenomicHit` / `SeqletInterval`**: half-open `[start, end)` motif hits (`motif_name`, `strand`, `alpha`, `log_score`, optional `posterior_prob` and `motif_occupancy`), genomic projections, and TF-MoDISco seqlet intervals.
+- **`Annotation` / `GenomicHit` / `SeqletInterval`**: half-open `[start, end)` motif hits (`motif_name`, `strand`, `alpha`, `log_score`, optional `llr`, `hit_cosine`, `posterior_prob`, and `motif_occupancy`), genomic projections, and TF-MoDISco seqlet intervals.
 
 ---
 
 ## High-Throughput Decoding Engine
 
-For the default `gaussian_bayes` emission model, `ViterbiDecoder.annotate_batch` dispatches into `viterbi/fused_gb.py:annotate_batch_gaussian_bayes`.
+For both the default `window_t` and `gaussian_bayes` emission models, `ViterbiDecoder.annotate_batch` dispatches into `viterbi/fused_gb.py:annotate_batch_gaussian_bayes`.
 
 ### Out-of-Core Streaming I/O (`io/npz.py`, `io/bigwig.py`, `io/annotations.py`)
 

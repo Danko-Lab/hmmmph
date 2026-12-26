@@ -405,6 +405,13 @@ class Annotation:
         ``[start, end)`` in ``[posterior_prob, 1]`` (``1 - P(bg_quiet) - P(bg_active)``).
         Distinguishes motif-family/shift ambiguity (high occupancy, moderate
         ``posterior_prob``) from noise-vs-background ambiguity (both moderate).
+    llr:
+        Optional net log-likelihood ratio of this motif emission over the
+        active background state across ``[start, end)`` (nats). Positive for
+        hits that explain the window better than background.
+    hit_cosine:
+        Optional cosine similarity in ``[-1, 1]`` between the observed
+        attribution window and the motif's CWM template.
     """
 
     motif_name: str
@@ -415,6 +422,8 @@ class Annotation:
     strand: str = "+"
     posterior_prob: float | None = None
     motif_occupancy: float | None = None
+    llr: float | None = None
+    hit_cosine: float | None = None
 
     def __post_init__(self) -> None:
         if self.end <= self.start:
@@ -425,6 +434,8 @@ class Annotation:
             raise ValueError(f"posterior_prob must be in [0, 1], got {self.posterior_prob}")
         if self.motif_occupancy is not None and not (0.0 <= self.motif_occupancy <= 1.0):
             raise ValueError(f"motif_occupancy must be in [0, 1], got {self.motif_occupancy}")
+        if self.hit_cosine is not None and not (-1.0001 <= self.hit_cosine <= 1.0001):
+            raise ValueError(f"hit_cosine must be in [-1, 1], got {self.hit_cosine}")
 
 
 @dataclass(frozen=True)
@@ -475,6 +486,8 @@ class GenomicHit:
     peak_name: str = ""
     posterior_prob: float | None = None
     motif_occupancy: float | None = None
+    llr: float | None = None
+    hit_cosine: float | None = None
 
     def __post_init__(self) -> None:
         if self.end <= self.start:
@@ -489,3 +502,5 @@ class GenomicHit:
             raise ValueError(f"posterior_prob must be in [0, 1], got {self.posterior_prob}")
         if self.motif_occupancy is not None and not (0.0 <= self.motif_occupancy <= 1.0):
             raise ValueError(f"motif_occupancy must be in [0, 1], got {self.motif_occupancy}")
+        if self.hit_cosine is not None and not (-1.0001 <= self.hit_cosine <= 1.0001):
+            raise ValueError(f"hit_cosine must be in [-1, 1], got {self.hit_cosine}")
