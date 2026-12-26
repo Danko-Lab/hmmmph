@@ -9,17 +9,18 @@
 - **States:**
   - **Background:** a sticky two-state chain (`--background-model two_state`, default) with `bg_quiet` (near-zero flanks) and `bg_active` (elevated diffuse signal inside regulatory peaks), or a single background state (`--background-model single`).
   - **Motifs:** for each curated motif $m$ of trimmed length $L_m$, both forward (`+`) and reverse-complement (`-`) states (`--revcomp`, default), each emitting exactly $L_m$ consecutive positions in one transition.
-- **Inference:** exact length-grouped semi-Markov Viterbi decoding finds the maximum-a-posteriori non-overlapping segmentation:
+- **Inference:** exact length-grouped semi-Markov inference finds a non-overlapping segmentation:
   - Every motif call pays an explicit entry transition cost ($\log \pi_m$, analogous to an $L_0$ penalty), preventing self-fragmentation and overlapping duplicate hits (`0%` overlap by construction).
   - Reverse-complement motifs share the parent motif's transition mass equally (`pi_m / 2` per strand).
-- **Forward–Backward Posterior Inference & MEA Decoding (`--posteriors` / `--decode-mode posterior`):**
+- **Forward–Backward Posterior Inference & MEA Decoding (`--decode-mode posterior`, default):**
   - Computes the exact length-grouped log partition function $\log Z$ and per-hit posterior probabilities under the same semi-Markov scoring distribution whose MAP segmentation is the Viterbi path, reporting two complementary `[0, 1]` confidence metrics per hit:
     - **`posterior_prob`**: exact segment posterior $P(\text{motif } m \text{ at } [s, e) \mid X, S)$ summed over all valid segmentations containing that exact call.
     - **`motif_occupancy`**: mean per-position any-motif posterior occupancy across $[s, e)$, i.e., $1 - P(\text{bg\_quiet at } t) - P(\text{bg\_active at } t) \ge \text{posterior\_prob}$.
-  - Together, the pair distinguishes **motif-family / shift ambiguity** (moderate `posterior_prob`, high `motif_occupancy`, e.g., competing paralogs) from **borderline background noise** (both moderate). Optional `--min-posterior PROB` and `--min-occupancy PROB` filter calls directly on `posterior_prob` and `motif_occupancy`, respectively.
-  - **Maximum Expected Accuracy (MEA) Posterior Decoding (`--decode-mode posterior`):** replaces MAP Viterbi with an exact non-overlapping semi-Markov DP over the Forward–Backward posteriors:
-    - **`--posterior-mode occupancy` (default):** maximizes $\sum_{(m,s)} \left[\sum_{t=s}^{s+L_m-1}(P(\text{any}_t \mid X, S) - \tau) + \epsilon \log P(m, s \mid X, S)\right]$ over placements with $P(m, s) \ge 0.05$, rescuing loci where posterior mass is split across competing paralogs, palindromes, or 1-bp shifts so MAP defaults to background.
-    - **`--posterior-mode segment`:** maximizes $\sum_{(m,s)} (P(m, s \mid X, S) - \tau)$, providing a calibrated precision–recall knob (`--posterior-threshold`) with `0%` overlap and `0.00/kb` zero-attribution FPR.
+  - Together, the pair distinguishes **motif-family / shift ambiguity** (moderate `posterior_prob`, high `motif_occupancy`, e.g., competing paralogs) from **borderline background noise** (both moderate). Optional `--min-posterior PROB` and `--min-occupancy PROB` filter calls directly on `posterior_prob` and `motif_occupancy`.
+  - **Maximum Expected Accuracy (MEA) Posterior Decoding (`--decode-mode posterior`, default in `hmmmph annotate`):** runs an exact non-overlapping semi-Markov DP over the Forward–Backward posteriors:
+    - **`--posterior-mode segment` (default, `--posterior-threshold 0.5`):** maximizes $\sum_{(m,s)} (P(m, s \mid X, S) - \tau)$, cutting shuffled-null FPR `-3.5%` to `-8.7%` and improving ChIP precision, AUPRC, and core promoter grammar while emitting exact `posterior_prob` and `motif_occupancy` on every hit.
+    - **`--posterior-mode occupancy` (e.g., `--posterior-threshold 0.4`):** maximizes $\sum_{(m,s)} \left[\sum_{t=s}^{s+L_m-1}(P(\text{any}_t \mid X, S) - \tau) + \epsilon \log P(m, s \mid X, S)\right]$ over placements with $P(m, s) \ge 0.05$, rescuing loci where posterior mass is split across competing paralogs, palindromes, or 1-bp shifts.
+  - Pass `--decode-mode viterbi` for maximum-throughput MAP Viterbi decoding (with optional `--posteriors` to score Viterbi hits).
 
 ---
 
@@ -40,7 +41,7 @@ Each candidate motif placement $(m, i)$ covering `[i, i + L_m)` scores both sequ
 ### 3. Emission Likelihood Models (`--emission-model`)
 - **`gaussian_bayes` (default):**
   - Uses a **shared variance** $\sigma^2$ between motif states and `bg_active`, eliminating the per-motif variance arbitrage that caused degenerate patterns to win on quiet windows or high-variance motifs to act as "garbage collectors" on strong peaks.
-  - Analytically marginalizes positive motif amplitude $\alpha > 0$ under an empirical positive-amplitude prior fitted per motif from TF-MoDISco seqlet windows via `fit_alpha_priors` (using robust `max(IQR / 1.349, 1.483 * MAD)` scaling). By default (`--alpha-prior half_normal`), `hmmmph annotate` uses a zero-centered half-normal prior $\mathcal{N}_+(0, \tau_{\text{rms},m}^2)$ with $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$, avoiding the discovery-threshold penalty on moderate-amplitude true binding sites while preserving `0.00/kb` zero-attribution FPR via the marginal Occam factor; pass `--alpha-prior seqlet` for the seqlet-centered truncated-normal prior $\mathcal{N}_+(\mu_m, \tau_m^2)$.
+  - Analytically marginalizes positive motif amplitude $\alpha > 0$ under an empirical positive-amplitude prior fitted per motif from TF-MoDISco seqlet windows via `fit_alpha_priors` (using robust `max(IQR / 1.349, 1.483 * MAD)` scaling). By default (`--alpha-prior seqlet`), `hmmmph annotate` uses a seqlet-centered truncated-normal prior $\mathcal{N}_+(\mu_m, \tau_m^2)$; pass `--alpha-prior half_normal` for a zero-centered half-normal prior $\mathcal{N}_+(0, \tau_{\text{rms},m}^2)$ with $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$ to boost sensitivity on moderate-amplitude sites while preserving `0.00/kb` zero-attribution FPR.
   - Weak-amplitude and negative-$\alpha$ placements are penalized directly inside Viterbi DP rather than post-filtered after traceback.
 - **`student_t`:** heavy-tailed per-position Student-t likelihood (`--student-t-df 4.0`) with a Log-Normal prior on $\alpha > 0$ (Laplace approximation). Useful when attribution maps have extreme heavy-tailed outliers (~6–7× slower than `gaussian_bayes`).
 - **`gaussian` (legacy):** plug-in MLE Gaussian with `apply_sigma2_floor` (`--sigma2-floor-frac 1.0`), retained for backwards compatibility and benchmarking.
@@ -73,6 +74,6 @@ Short core-promoter and initiator motifs (4–5 bp Inr, CA, TA) are a primary mo
 
 - **Zero self-fragmentation & zero overlaps:** unlike $L_1$-regularized linear reconstruction (Fi-NeMo), semi-Markov Viterbi cannot split a single TATA box into overlapping TA copies or double-call shifted copies of self-similar motifs.
 - **Preserved through trimming:** CWM-core trimming keeps 4–5 bp motifs compact and sharp during both calibration and decoding.
-- **High precision:** combining `--prior-mode seqlet`, `--seq-weight 0.25`, and `hybrid` (or `projected` for `<1/kb` shuffled-null FPR) maintains `~90–100%` short-motif seqlet recall without firing on quiet flanks.
+- **High precision:** combining `--prior-mode seqlet`, `--seq-weight 0.4`, `projected`, and segment-MEA posterior decoding (`--posterior-threshold 0.5`) maintains high short-motif recall and sharp canonical promoter positioning without firing on quiet flanks.
 
 For the complete pre-redesign mathematical audit and rationale behind each modeling decision, see [historical_notes/architecture_review_and_redesign.md](../historical_notes/architecture_review_and_redesign.md).

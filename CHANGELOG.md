@@ -24,9 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Wired opt-in out-of-core streaming into `hmmmph annotate` via `--stream-batch-size N` (default `0`: single-pass in-memory for minimum runtime), cutting peak RSS up to 5.2× on 270k-peak ATAC-seq (`3,175 MiB → 614 MiB` at `16,384`) and 1.5× on 56k-peak `hybrid` `.npz` with **byte-for-byte identical outputs** (zero drift).
 
 ### Changed
-- **Upgraded `hmmmph annotate` accuracy defaults** (validated across K562 ATAC-seq, PRO-cap, and CTCF ChIP-seq with 11 orthogonal ENCODE K562 TF ChIP-seq IDR benchmarks):
-  - Raised default `--seq-weight` from `0.25` to `0.4`, improving seqlet recall, projected $R^2$, ChIP recall, and ChIP F1 across all three assay classes while lowering shuffled-null FPR and maintaining `0.00/kb` zero-attribution FPR.
-  - Switched default `--alpha-prior` from `seqlet` to `half_normal` (`--alpha-prior seqlet` remains available to reproduce v0.1.0 behavior), improving moderate-amplitude TF recall (`NRF1`, `CREB1`, `YY1`, `CTCF`) with zero runtime overhead.
+- **Upgraded `hmmmph annotate` defaults to exact segment-MEA posterior decoding + `--seq-weight 0.4`** (validated on 100% of peaks across 5 K562 datasets — ATAC `269,718`, DNase `210,783`, PRO-cap count & profile `56,129` each, and CTCF `45,913` — with 35 orthogonal ENCODE TF ChIP-seq pairs and core promoter grammar):
+  - Switched default decoding to `--decode-mode posterior --posterior-mode segment --posterior-threshold 0.5` with `--seq-weight 0.4` (keeping `--alpha-prior seqlet` as default; pass `--decode-mode viterbi --seq-weight 0.25` to reproduce `v0.1.0` MAP calls).
+  - Automatically emits exact `posterior_prob` and `motif_occupancy` columns on every hit while cutting shuffled-null FPR `-3.5%` to `-8.7%` across all 5 full datasets (`0.000/kb` zero-attribution FPR), raising orthogonal ChIP-seq precision (`+0.9%` to `+1.4%` on ATAC, DNase, and PRO-cap profile) and AUPRC, and sharpening `TATA`/`Inr` positioning and `TATA → Inr` canonical spacing (`31.6% → 32.4%`).
 
 ## [0.1.0] - 2026-12-23
 

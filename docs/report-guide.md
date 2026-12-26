@@ -47,11 +47,11 @@ Computed by `evaluate_cwm_similarity`:
 - Values near `0.95–1.00` indicate that called instances closely match the motif's canonical attribution profile.
 
 ### 5. Overlapping Hits & Median Center Offset
-- **Overlapping hits:** fraction of called hits overlapping another hit on the same sequence (`0.0%` by construction for semi-Markov Viterbi; useful when comparing against Fi-NeMo or external hit sets).
+- **Overlapping hits:** fraction of called hits overlapping another hit on the same sequence (`0.0%` by construction for semi-Markov HMM decoding; useful when comparing against Fi-NeMo or external hit sets).
 - **Median offset:** median absolute distance (bp) between matched hit centers and TF-MoDISco seqlet centers (`0.0 bp` indicates exact centering).
 
-### 6. Posterior Confidence (`Mean P(hit)`, `Mean P(any)`) *(when `--posteriors` was enabled)*
-When the input `--annotations` TSV includes `posterior_prob` and `motif_occupancy` columns, the motif summary table and per-motif headers automatically display:
+### 6. Posterior Confidence (`Mean P(hit)`, `Mean P(any)`)
+Included automatically for default `hmmmph annotate` outputs (or `--decode-mode viterbi --posteriors`), whenever the input TSV contains `posterior_prob` and `motif_occupancy`:
 - **`Mean P(hit)`:** average exact segment posterior $P(\text{motif } m \text{ at } [start, end) \mid X, S)$ across all calls of motif $m$ (highlighted green at `>= 0.80`, amber at `< 0.50`).
 - **`Mean P(any)`:** average per-position any-motif posterior occupancy across $[start, end)$. A motif with moderate `Mean P(hit)` but high `Mean P(any)` (e.g. `0.55` vs `0.97`) indicates strong genuine binding with paralog or shift ambiguity; low values on both indicate borderline background calls.
 

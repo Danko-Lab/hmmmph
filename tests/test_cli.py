@@ -353,10 +353,10 @@ class TestParser:
         assert args.background_model == "two_state"
         assert args.prior_mode == "seqlet"
         assert args.seqlet_exponent == 1.0
-        assert args.alpha_prior == "half_normal"
-        assert args.decode_mode == "viterbi"
-        assert args.posterior_mode == "occupancy"
-        assert args.posterior_threshold == 0.4
+        assert args.alpha_prior == "seqlet"
+        assert args.decode_mode == "posterior"
+        assert args.posterior_mode == "segment"
+        assert args.posterior_threshold == 0.5
         assert args.active_bg_quantile == 85.0
         assert args.active_bg_floor_frac == 0.25
         assert args.seq_weight == 0.4
@@ -415,20 +415,20 @@ class TestParser:
                 "--seqlet-exponent",
                 "0.5",
                 "--alpha-prior",
-                "seqlet",
+                "half_normal",
                 "--decode-mode",
-                "posterior",
+                "viterbi",
                 "--posterior-mode",
-                "segment",
+                "occupancy",
                 "--posterior-threshold",
-                "0.5",
+                "0.4",
             ]
         )
         assert args.seqlet_exponent == 0.5
-        assert args.alpha_prior == "seqlet"
-        assert args.decode_mode == "posterior"
-        assert args.posterior_mode == "segment"
-        assert args.posterior_threshold == 0.5
+        assert args.alpha_prior == "half_normal"
+        assert args.decode_mode == "viterbi"
+        assert args.posterior_mode == "occupancy"
+        assert args.posterior_threshold == 0.4
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
@@ -613,7 +613,32 @@ class TestRunAnnotate:
         )
         _run_annotate(args)
         lines = out.read_text().splitlines()
-        assert lines[0] == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
+        assert (
+            lines[0] == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
+            "\tposterior_prob\tmotif_occupancy"
+        )
+
+        out_vit = tmp_path / "out_vit.tsv"
+        args_vit = parser.parse_args(
+            [
+                "annotate",
+                "--motifs",
+                str(h5),
+                "--attr",
+                str(attr),
+                "--ohe",
+                str(ohe),
+                "--output",
+                str(out_vit),
+                "--decode-mode",
+                "viterbi",
+            ]
+        )
+        _run_annotate(args_vit)
+        assert (
+            out_vit.read_text().splitlines()[0]
+            == "sequence_id\tmotif_name\tstrand\tstart\tend\talpha\tlog_score"
+        )
 
     def test_annotations_are_valid(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path)
@@ -639,12 +664,15 @@ class TestRunAnnotate:
         expected_names = {m.name for m in load_motifs(h5)}
         for line in lines:
             parts = line.split("\t")
-            assert len(parts) == 7
+            assert len(parts) == 9
             assert parts[1] in expected_names
             assert parts[2] in ("+", "-")
             assert int(parts[3]) >= 0
             assert int(parts[4]) > int(parts[3])
             assert float(parts[5]) > 0  # alpha > 0 (negative alpha filtered)
+            p_hit = float(parts[7])
+            p_occ = float(parts[8])
+            assert 0.5 <= p_hit <= p_occ + 1e-6 <= 1.0 + 1e-6
 
     def test_indices_subset(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path, n=10)
