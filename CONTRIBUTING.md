@@ -53,9 +53,9 @@ src/hmmmph/
 ├── params.py         # HMMParams and calibration estimators (sigma2, alpha priors, coherence, transitions)
 ├── calibration.py    # CWM-supported sigma2 calibration spans
 ├── metaplot.py       # Stranded & unstranded hit-centered metaplots (figwig BigWig & .npz)
-├── io/               # TF-MoDISco HDF5, streaming 2-bit .npz, annotations & Fi-NeMo hit I/O
+├── io/               # TF-MoDISco HDF5, streaming 2-bit .npz & BigWig, annotations & genomic export
 ├── emission/         # EmissionParams, PWM smoothing, SGEMM packing, gaussian_bayes / student_t / gaussian
-├── viterbi/          # Semi-Markov Viterbi DP kernels, fused SGEMM+lazy-PWM decoder, ViterbiDecoder
+├── viterbi/          # Semi-Markov Viterbi & Forward–Backward/MEA kernels, fused SGEMM decoder, ViterbiDecoder
 ├── eval/             # Seqlet recall, compiled reconstruction R^2, Hit-Seqlet CWM similarity, null FPR
 ├── report/           # Vector SVG logos/hists/metaplots, global QC plots, HTML builder & template.html
 └── cli/              # `hmmmph annotate` and `hmmmph report` CLI subcommands

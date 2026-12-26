@@ -491,42 +491,41 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--decode-mode",
         choices=VALID_DECODE_MODES,
-        default="viterbi",
+        default="posterior",
         help=(
-            "Decoding algorithm: 'viterbi' (default: exact semi-Markov MAP Viterbi) "
-            "or 'posterior' (exact semi-Markov Maximum Expected Accuracy decoding over "
-            "Forward–Backward posteriors, automatically enabling posterior columns)."
+            "Decoding algorithm: 'posterior' (default: exact semi-Markov Maximum Expected "
+            "Accuracy decoding over Forward–Backward posteriors, automatically emitting "
+            "posterior_prob and motif_occupancy) or 'viterbi' (exact semi-Markov MAP Viterbi)."
         ),
     )
     ann.add_argument(
         "--posterior-mode",
         choices=VALID_POSTERIOR_MODES,
-        default="occupancy",
+        default="segment",
         help=(
-            "MEA objective when --decode-mode posterior is enabled: 'occupancy' "
-            "(default: occupancy-guided MEA rescuing split-mass palindrome/paralog sites) "
-            "or 'segment' (exact segment-MEA maximizing sum(P(m, s) - threshold))."
+            "MEA objective when --decode-mode posterior is enabled: 'segment' "
+            "(default: exact segment-MEA maximizing sum(P(m, s) - threshold)) or "
+            "'occupancy' (occupancy-guided MEA rescuing split-mass palindrome/paralog sites)."
         ),
     )
     ann.add_argument(
         "--posterior-threshold",
         type=float,
-        default=0.4,
+        default=0.5,
         metavar="TAU",
         help=(
             "Posterior probability threshold in (0, 1) for --decode-mode posterior "
-            "(default: 0.4; lower values increase recall, higher values increase precision)."
+            "(default: 0.5; lower values increase recall, higher values increase precision)."
         ),
     )
     ann.add_argument(
         "--alpha-prior",
         choices=("seqlet", "half_normal"),
-        default="half_normal",
+        default="seqlet",
         help=(
-            "Amplitude prior family for --emission-model gaussian_bayes: 'half_normal' "
-            "(default: zero-centered half-normal with seqlet RMS scale, improving recall "
-            "on moderate-amplitude true binding sites while preserving 0/kb zero-attr FPR) "
-            "or 'seqlet' (truncated normal centered at seqlet median alpha_mu)."
+            "Amplitude prior family for --emission-model gaussian_bayes: 'seqlet' "
+            "(default: truncated normal centered at seqlet median alpha_mu) or "
+            "'half_normal' (zero-centered half-normal with seqlet RMS scale for higher recall)."
         ),
     )
 
@@ -610,7 +609,7 @@ def _calibrate_emission_params(
         )
         return sigma2_floored, sigma2_bg_floored, None, sigma2_bg_quiet, None, None, None
 
-    alpha_prior = getattr(args, "alpha_prior", "half_normal")
+    alpha_prior = getattr(args, "alpha_prior", "seqlet")
     if args.emission_model == "student_t":
         prior_fit_mode = "log_normal"
     elif alpha_prior == "half_normal":
@@ -691,9 +690,9 @@ def _run_annotate(args: argparse.Namespace) -> None:
     min_occupancy = float(getattr(args, "min_occupancy", 0.0))
     if not (0.0 <= min_occupancy <= 1.0):
         raise ValueError(f"--min-occupancy must be in [0, 1]; got {min_occupancy}")
-    decode_mode = getattr(args, "decode_mode", "viterbi")
-    posterior_mode = getattr(args, "posterior_mode", "occupancy")
-    posterior_threshold = float(getattr(args, "posterior_threshold", 0.4))
+    decode_mode = getattr(args, "decode_mode", "posterior")
+    posterior_mode = getattr(args, "posterior_mode", "segment")
+    posterior_threshold = float(getattr(args, "posterior_threshold", 0.5))
     if not (0.0 < posterior_threshold < 1.0):
         raise ValueError(f"--posterior-threshold must be in (0, 1); got {posterior_threshold}")
     seqlet_exponent = float(getattr(args, "seqlet_exponent", 1.0))
