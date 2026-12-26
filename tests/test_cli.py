@@ -354,9 +354,9 @@ class TestParser:
         assert args.prior_mode == "seqlet"
         assert args.seqlet_exponent == 1.0
         assert args.alpha_prior == "seqlet"
-        assert args.decode_mode == "posterior"
-        assert args.posterior_mode == "segment"
-        assert args.posterior_threshold == 0.5
+        assert args.posteriors is True
+        assert args.min_posterior == 0.0
+        assert args.min_occupancy == 0.0
         assert args.active_bg_quantile == 85.0
         assert args.active_bg_floor_frac == 0.25
         assert args.seq_weight == 0.4
@@ -416,19 +416,12 @@ class TestParser:
                 "0.5",
                 "--alpha-prior",
                 "half_normal",
-                "--decode-mode",
-                "viterbi",
-                "--posterior-mode",
-                "occupancy",
-                "--posterior-threshold",
-                "0.4",
+                "--no-posteriors",
             ]
         )
         assert args.seqlet_exponent == 0.5
         assert args.alpha_prior == "half_normal"
-        assert args.decode_mode == "viterbi"
-        assert args.posterior_mode == "occupancy"
-        assert args.posterior_threshold == 0.4
+        assert args.posteriors is False
 
     def test_sigma2_floor_frac_flag(self):
         parser = _build_parser()
@@ -630,8 +623,7 @@ class TestRunAnnotate:
                 str(ohe),
                 "--output",
                 str(out_vit),
-                "--decode-mode",
-                "viterbi",
+                "--no-posteriors",
             ]
         )
         _run_annotate(args_vit)
@@ -672,7 +664,7 @@ class TestRunAnnotate:
             assert float(parts[5]) > 0  # alpha > 0 (negative alpha filtered)
             p_hit = float(parts[7])
             p_occ = float(parts[8])
-            assert 0.5 <= p_hit <= p_occ + 1e-6 <= 1.0 + 1e-6
+            assert 0.0 <= p_hit <= p_occ + 1e-6 <= 1.0 + 1e-6
 
     def test_indices_subset(self, tmp_path):
         h5, attr, ohe, out, _ = self._setup(tmp_path, n=10)

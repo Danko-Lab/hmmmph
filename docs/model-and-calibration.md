@@ -9,18 +9,14 @@
 - **States:**
   - **Background:** a sticky two-state chain (`--background-model two_state`, default) with `bg_quiet` (near-zero flanks) and `bg_active` (elevated diffuse signal inside regulatory peaks), or a single background state (`--background-model single`).
   - **Motifs:** for each curated motif $m$ of trimmed length $L_m$, both forward (`+`) and reverse-complement (`-`) states (`--revcomp`, default), each emitting exactly $L_m$ consecutive positions in one transition.
-- **Inference:** exact length-grouped semi-Markov inference finds a non-overlapping segmentation:
+- **Inference:** exact length-grouped semi-Markov Viterbi decoding finds the maximum-a-posteriori non-overlapping segmentation:
   - Every motif call pays an explicit entry transition cost ($\log \pi_m$, analogous to an $L_0$ penalty), preventing self-fragmentation and overlapping duplicate hits (`0%` overlap by construction).
   - Reverse-complement motifs share the parent motif's transition mass equally (`pi_m / 2` per strand).
-- **Forward–Backward Posterior Inference & MEA Decoding (`--decode-mode posterior`, default):**
+- **Exact Forward–Backward Posteriors (`--posteriors`, enabled by default):**
   - Computes the exact length-grouped log partition function $\log Z$ and per-hit posterior probabilities under the same semi-Markov scoring distribution whose MAP segmentation is the Viterbi path, reporting two complementary `[0, 1]` confidence metrics per hit:
     - **`posterior_prob`**: exact segment posterior $P(\text{motif } m \text{ at } [s, e) \mid X, S)$ summed over all valid segmentations containing that exact call.
     - **`motif_occupancy`**: mean per-position any-motif posterior occupancy across $[s, e)$, i.e., $1 - P(\text{bg\_quiet at } t) - P(\text{bg\_active at } t) \ge \text{posterior\_prob}$.
-  - Together, the pair distinguishes **motif-family / shift ambiguity** (moderate `posterior_prob`, high `motif_occupancy`, e.g., competing paralogs) from **borderline background noise** (both moderate). Optional `--min-posterior PROB` and `--min-occupancy PROB` filter calls directly on `posterior_prob` and `motif_occupancy`.
-  - **Maximum Expected Accuracy (MEA) Posterior Decoding (`--decode-mode posterior`, default in `hmmmph annotate`):** runs an exact non-overlapping semi-Markov DP over the Forward–Backward posteriors:
-    - **`--posterior-mode segment` (default, `--posterior-threshold 0.5`):** maximizes $\sum_{(m,s)} (P(m, s \mid X, S) - \tau)$, cutting shuffled-null FPR `-3.5%` to `-8.7%` and improving ChIP precision, AUPRC, and core promoter grammar while emitting exact `posterior_prob` and `motif_occupancy` on every hit.
-    - **`--posterior-mode occupancy` (e.g., `--posterior-threshold 0.4`):** maximizes $\sum_{(m,s)} \left[\sum_{t=s}^{s+L_m-1}(P(\text{any}_t \mid X, S) - \tau) + \epsilon \log P(m, s \mid X, S)\right]$ over placements with $P(m, s) \ge 0.05$, rescuing loci where posterior mass is split across competing paralogs, palindromes, or 1-bp shifts.
-  - Pass `--decode-mode viterbi` for maximum-throughput MAP Viterbi decoding (with optional `--posteriors` to score Viterbi hits).
+  - Together, the pair distinguishes **motif-family / shift ambiguity** (moderate `posterior_prob`, high `motif_occupancy`, e.g., competing paralogs or palindromes) from **borderline background noise** (both moderate). By default all Viterbi calls are emitted (`--min-posterior 0.0`, `--min-occupancy 0.0`) so users can filter post-hoc — or pass `--min-posterior 0.5` (sharpest single-motif identity / lowest null FPR) or `--min-occupancy 0.8` (highest ChIP F1 while preserving split-mass palindromes). Pass `--no-posteriors` to skip Forward–Backward for maximum raw Viterbi speed.
 
 ---
 
@@ -74,6 +70,6 @@ Short core-promoter and initiator motifs (4–5 bp Inr, CA, TA) are a primary mo
 
 - **Zero self-fragmentation & zero overlaps:** unlike $L_1$-regularized linear reconstruction (Fi-NeMo), semi-Markov Viterbi cannot split a single TATA box into overlapping TA copies or double-call shifted copies of self-similar motifs.
 - **Preserved through trimming:** CWM-core trimming keeps 4–5 bp motifs compact and sharp during both calibration and decoding.
-- **High precision:** combining `--prior-mode seqlet`, `--seq-weight 0.4`, `projected`, and segment-MEA posterior decoding (`--posterior-threshold 0.5`) maintains high short-motif recall and sharp canonical promoter positioning without firing on quiet flanks.
+- **High precision:** combining `--prior-mode seqlet`, `--seq-weight 0.4`, `projected`, and posterior confidence filtering (`posterior_prob >= 0.5` post-hoc or via `--min-posterior 0.5`) maintains high short-motif recall and sharp canonical promoter positioning without firing on quiet flanks.
 
 For the complete pre-redesign mathematical audit and rationale behind each modeling decision, see [historical_notes/architecture_review_and_redesign.md](../historical_notes/architecture_review_and_redesign.md).

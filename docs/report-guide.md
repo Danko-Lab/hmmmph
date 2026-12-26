@@ -51,7 +51,7 @@ Computed by `evaluate_cwm_similarity`:
 - **Median offset:** median absolute distance (bp) between matched hit centers and TF-MoDISco seqlet centers (`0.0 bp` indicates exact centering).
 
 ### 6. Posterior Confidence (`Mean P(hit)`, `Mean P(any)`)
-Included automatically for default `hmmmph annotate` outputs (or `--decode-mode viterbi --posteriors`), whenever the input TSV contains `posterior_prob` and `motif_occupancy`:
+Included automatically for default `hmmmph annotate` outputs (omitted only when `--no-posteriors` was passed), whenever the input TSV contains `posterior_prob` and `motif_occupancy`:
 - **`Mean P(hit)`:** average exact segment posterior $P(\text{motif } m \text{ at } [start, end) \mid X, S)$ across all calls of motif $m$ (highlighted green at `>= 0.80`, amber at `< 0.50`).
 - **`Mean P(any)`:** average per-position any-motif posterior occupancy across $[start, end)$. A motif with moderate `Mean P(hit)` but high `Mean P(any)` (e.g. `0.55` vs `0.97`) indicates strong genuine binding with paralog or shift ambiguity; low values on both indicate borderline background calls.
 

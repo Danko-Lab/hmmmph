@@ -4,10 +4,10 @@
 
 ## Overview
 
-Given a TF-MoDISco HDF5 motif library and sequence attribution maps (either `(n, 4, N)` DeepLIFT/SHAP `.npz` arrays + one-hot DNA, or a scalar contribution BigWig + indexed reference FASTA + peak BED), `hmmmph` segments each sequence into **non-overlapping motif instances** plus background by running exact semi-Markov Forward–Backward Maximum Expected Accuracy (MEA) decoding (or optional fast MAP Viterbi) over the joint `(sequence, attribution)` signal:
+Given a TF-MoDISco HDF5 motif library and sequence attribution maps (either `(n, 4, N)` DeepLIFT/SHAP `.npz` arrays + one-hot DNA, or a scalar contribution BigWig + indexed reference FASTA + peak BED), `hmmmph` segments each sequence into **non-overlapping motif instances** plus background by running exact semi-Markov Viterbi decoding over the joint `(sequence, attribution)` signal and attaches exact Forward–Backward posterior probabilities to every hit:
 
 - **Zero overlapping or self-fragmented hits** by construction — especially helpful for short and self-similar motifs (e.g., 4–5 bp Inr, TATA).
-- **Exact semi-Markov MEA posterior decoding by default (`--decode-mode posterior --posterior-mode segment --posterior-threshold 0.5`)** — emits calibrated `[0, 1]` per-hit `posterior_prob` (`P(hit)`) and `motif_occupancy` (`P(any)`) confidence scores on every call, cutting shuffled-null FPR (`-3.5%` to `-8.7%`) while improving ChIP precision, AUPRC, and core promoter grammar. Also supports `--posterior-mode occupancy --posterior-threshold 0.4` (max recall on split-mass palindromes/paralogs), `--decode-mode viterbi` (fastest MAP decoding), and opt-in out-of-core streaming (`--stream-batch-size`).
+- **Exact semi-Markov Forward–Backward posteriors by default (`--posteriors`)** — emits calibrated `[0, 1]` per-hit `posterior_prob` (`P(hit)`) and `motif_occupancy` (`P(any)`) on every Viterbi call so you can filter post-hoc (e.g., `P(hit) >= 0.5` for peak precision/grammar, or `P(any) >= 0.8` for highest ChIP F1 while preserving split-mass palindromes/paralogs), or filter inline with `--min-posterior` / `--min-occupancy`. Pass `--no-posteriors` for maximum raw Viterbi throughput, and `--stream-batch-size` for low-RAM out-of-core streaming.
 - **Shared-variance Bayesian emission (`gaussian_bayes`, default)** with an empirical seqlet-fitted positive-amplitude prior (`--alpha-prior seqlet`, default; optional `half_normal` for higher sensitivity), sticky **two-state background** (`bg_quiet` + `bg_active`, calibrated with `--active-bg-quantile 85.0 --active-bg-floor-frac 0.25` across PRO-cap, ATAC, DNase, and TF ChIP-seq), **projected** (`--attr-mode projected`, default) or **hybrid** attribution scoring, `--seq-weight 0.4`, forward & reverse-complement motif states, and automatic **diffuse-pattern quality filtering**.
 - **Self-contained Fi-NeMo-style HTML QC reports** with vector SVG logos, seqlet recall, projected & hypothetical R², empirical Hit–Seqlet CWM similarity, posterior summaries, and multi-threaded **`figwig` BigWig metaplots** (stranded and unstranded).
 
@@ -35,7 +35,7 @@ Standard `pip` is also supported (`pip install hmmmph`). For editable/developmen
 Recommended configurations validated across K562 PRO-cap BPNet and ENCODE GRAMMAR ATAC/DNase/TF ChIP-seq benchmarks ([docs/benchmarks.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/benchmarks.md)):
 
 ```bash
-# Default (segment MEA @ 0.5 + exact posterior columns) from .npz attributions + OHE
+# Default (Viterbi + exact Forward-Backward posteriors) from .npz attributions + OHE
 hmmmph annotate \
   --motifs motifs.h5 \
   --attr attr.npz --ohe ohe.npz --crop-width 1000 \
@@ -50,14 +50,15 @@ hmmmph annotate \
   --output-genomic hits_unique.tsv.gz --output-bed hits_unique.bed.gz \
   --workers 8 --verbose
 
-# Alternative decoding modes:
-#   --decode-mode viterbi                                   (fastest MAP decoding; ~2x faster end-to-end)
-#   --posterior-mode occupancy --posterior-threshold 0.4    (max recall / split-mass palindromes & paralogs)
-#   --attr-mode hybrid                                      (projected + 4-ch hypothetical on dense .npz)
-#   --stream-batch-size 16384                               (low-RAM streaming, byte-identical output)
+# Common options:
+#   --min-posterior 0.5         (or filter post-hoc: sharpest single-motif precision / lowest null FPR)
+#   --min-occupancy 0.8         (or filter post-hoc: highest ChIP F1 while keeping split-mass palindromes)
+#   --no-posteriors             (fastest Viterbi only; ~2x faster end-to-end)
+#   --attr-mode hybrid          (projected + 4-ch hypothetical on dense .npz)
+#   --stream-batch-size 16384   (low-RAM streaming, byte-identical output)
 ```
 
-Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score`, `posterior_prob`, `motif_occupancy` (the last two columns are omitted under `--decode-mode viterbi` unless `--posteriors` is passed). See [docs/cli.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/cli.md) for all modes and flags.
+Output is a tab-separated file with columns `sequence_id`, `motif_name`, `strand`, `start`, `end`, `alpha`, `log_score`, `posterior_prob`, `motif_occupancy` (all Viterbi hits are emitted by default so you can filter post-hoc on `posterior_prob` / `motif_occupancy`; pass `--no-posteriors` to omit the last two columns). See [docs/cli.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/cli.md) for all flags.
 
 ### 2. Generate an HTML QC report (`hmmmph report`)
 
@@ -104,16 +105,16 @@ For batch decoding, exact Forward–Backward tables (`ViterbiDecoder.forward_bac
 
 ## Performance & Memory
 
-The pipeline streams `.npz` or contribution BigWig inputs into **2-bit byte-packed DNA** + compact 2-D scalar projected arrays (`AttributionBatch`), then runs **length-bucketed OpenBLAS `float32` `SGEMM`**, **specialized `float32` Stage-0 + exact PWM-before-CDF branch-and-bound pruning**, **sparsity-guarded `nogil` Numba DP**, and **two-pass active-halo Forward–Backward & MEA posterior decoding**.
+The pipeline streams `.npz` or contribution BigWig inputs into **2-bit byte-packed DNA** + compact 2-D scalar projected arrays (`AttributionBatch`), then runs **length-bucketed OpenBLAS `float32` `SGEMM`**, **specialized `float32` Stage-0 + exact PWM-before-CDF branch-and-bound pruning**, **sparsity-guarded `nogil` Numba DP**, and **two-pass active-halo Forward–Backward** posterior inference.
 
 Measured on full datasets (`projected` + `gaussian_bayes` + `two_state`, `1,000 bp` windows):
 
-| Dataset (ENCODE ID) | Peaks | States (K) | Decode — Viterbi (8 CPU) | End-to-End — `v0.2.0` Default (16 CPU) | Peak RSS (8 CPU) |
+| Dataset (ENCODE ID) | Peaks | States (K) | Decode — `--no-posteriors` (8 CPU) | End-to-End — Default (16 CPU) | Peak RSS (8 CPU) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| K562 PRO-cap count (`ENCSR220XSM`) | 56,129 | 44 | **3.44s** (`16.3k seq/s`) | **30s** | **0.9 GiB** |
+| K562 PRO-cap count (`ENCSR220XSM`) | 56,129 | 44 | **3.44s** (`16.3k seq/s`) | **29s** | **0.9 GiB** |
 | K562 PRO-cap profile (`ENCSR220XSM`) | 56,129 | 76 | **4.19s** (`13.4k seq/s`) | **29s** | **0.9 GiB** |
-| K562 CTCF ChIP-seq (`ENCSR263BFL`) | 45,913 | 6 | **0.57s** (`80.5k seq/s`) | **34s** | **0.8 GiB** |
-| K562 ATAC-seq (`ENCSR893SUD`) | 269,718 | 120 | — | **115s** | **0.6–3.2 GiB*** |
+| K562 CTCF ChIP-seq (`ENCSR263BFL`) | 45,913 | 6 | **0.57s** (`80.5k seq/s`) | **39s** | **0.8 GiB** |
+| K562 ATAC-seq (`ENCSR893SUD`) | 269,718 | 120 | — | **128s** | **0.6–3.2 GiB*** |
 
 *\*`3.2 GiB` in-memory default or `0.6 GiB` with `--stream-batch-size 16384` (byte-identical output).*
 
@@ -123,8 +124,8 @@ Full-dataset `hmmmph report` (QC evaluation + empirical Hit CWMs + `figwig` BigW
 
 | Document | Description |
 | --- | --- |
-| [docs/cli.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/cli.md) | `hmmmph annotate` & `hmmmph report` CLI reference, decoding modes, and file formats |
-| [docs/model-and-calibration.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/model-and-calibration.md) | Semi-Markov HMM, MEA posterior decoding, emission models, two-state background, and diffuse-pattern filters |
+| [docs/cli.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/cli.md) | `hmmmph annotate` & `hmmmph report` CLI reference, posterior filtering, and file formats |
+| [docs/model-and-calibration.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/model-and-calibration.md) | Semi-Markov HMM, Forward–Backward posteriors, emission models, two-state background, and diffuse-pattern filters |
 | [docs/report-guide.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/report-guide.md) | Interpreting HTML QC metrics (Projected/Hyp R², Seqlet/Strand/Any recall, Hit–Seqlet CWM similarity, posteriors, metaplots) & TSVs |
 | [docs/benchmarks.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/benchmarks.md) | Full-dataset K562 benchmarks (`ATAC`, `DNase`, `PRO-cap`, `CTCF`), orthogonal ChIP-seq & promoter grammar vs. Fi-NeMo, and streaming |
 | [docs/architecture.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/architecture.md) | Package layout, 2-bit DNA data model, and SGEMM + Numba + active-halo performance architecture |

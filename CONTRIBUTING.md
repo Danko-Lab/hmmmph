@@ -55,7 +55,7 @@ src/hmmmph/
 ├── metaplot.py       # Stranded & unstranded hit-centered metaplots (figwig BigWig & .npz)
 ├── io/               # TF-MoDISco HDF5, streaming 2-bit .npz & BigWig, annotations & genomic export
 ├── emission/         # EmissionParams, PWM smoothing, SGEMM packing, gaussian_bayes / student_t / gaussian
-├── viterbi/          # Semi-Markov Viterbi & Forward–Backward/MEA kernels, fused SGEMM decoder, ViterbiDecoder
+├── viterbi/          # Semi-Markov Viterbi & Forward–Backward kernels, fused SGEMM decoder, ViterbiDecoder
 ├── eval/             # Seqlet recall, compiled reconstruction R^2, Hit-Seqlet CWM similarity, null FPR
 ├── report/           # Vector SVG logos/hists/metaplots, global QC plots, HTML builder & template.html
 └── cli/              # `hmmmph annotate` and `hmmmph report` CLI subcommands

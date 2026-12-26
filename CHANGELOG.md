@@ -10,23 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0] - 2026-12-25
 
 ### Added
-- **Exact semi-Markov MEA posterior decoding (`--decode-mode posterior`)**:
-  - Added `ViterbiDecoder.decode_posterior`, `VALID_DECODE_MODES`, `VALID_POSTERIOR_MODES`, and `decode_mode` / `posterior_mode` / `posterior_threshold` / `posterior_min_segment_prob` parameters across `ViterbiDecoder.annotate`, `annotate_batch`, `annotate_batches`, `annotate()`, and `hmmmph annotate`.
-  - Implemented compiled dense (`_mea_occupancy_dp_dense`, `_mea_segment_dp_dense`) and sparse (`_mea_dp_sparse_into`) semi-Markov Maximum Expected Accuracy DP kernels in `src/hmmmph/viterbi/forward_backward.py`, supporting both `--posterior-mode occupancy` (rescuing split-mass palindrome/paralog loci) and `--posterior-mode segment` (maximizing $\sum (P(m, s) - \tau)$ for peak precision, AUPRC, and lowest shuffled-null FPR).
-  - Implemented exact two-pass active-halo MEA decoding (`_find_posterior_seeds_proj_fast`, `_find_posterior_seeds_general`, `_fill_halo_lse_and_collect`, `_posterior_minibatch_gb`) in `src/hmmmph/viterbi/fused_gb.py` using the exact logit seed bound $P(m, s) \ge p_{\min} \implies \Delta(m, s) \ge \operatorname{logit}(p_{\min})$, matching dense `decode_posterior` hit-for-hit at `1.03–1.9×` the cost of `viterbi + --posteriors`.
-- **Zero-centered half-normal amplitude prior (`--alpha-prior half_normal`)**:
-  - Added `mode="half_normal"` to `fit_alpha_priors` (`src/hmmmph/params.py`) using zero-centered RMS scale $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$, and exposed `--alpha-prior {half_normal,seqlet}` in `hmmmph annotate`.
-- **Sublinear seqlet-prior exponent (`--seqlet-exponent`)**:
-  - Exposed `--seqlet-exponent EXP` (default `1.0`) in `hmmmph annotate`, enabling optional sublinear weighting (e.g., `--seqlet-exponent 0.5`) to rebalance high-count vs. moderate-count TFs on multi-TF chromatin assays.
 - **Out-of-core streaming annotation (`--stream-batch-size`)** ([#16](https://github.com/Danko-Lab/hmmmph/pull/16)):
   - Added streaming batch iterators `iter_attribution_batches` (`.npz`) and `iter_attribution_batches_from_bigwig` (reusing open FASTA index and `figwig.BigWigReader` handles), plus exact 0-ULP out-of-core calibration samplers `sample_calibration_from_npz` and `sample_calibration_from_bigwig`.
   - Added incremental TSV writer `AnnotationWriter`, streaming genomic projection/deduplication collector `GenomicHitCollector`, and `ViterbiDecoder.annotate_batches`.
   - Wired opt-in out-of-core streaming into `hmmmph annotate` via `--stream-batch-size N` (default `0`: single-pass in-memory for minimum runtime), cutting peak RSS up to 5.2× on 270k-peak ATAC-seq (`3,175 MiB → 614 MiB` at `16,384`) and 1.5× on 56k-peak `hybrid` `.npz` with **byte-for-byte identical outputs** (zero drift).
+- **Zero-centered half-normal amplitude prior (`--alpha-prior half_normal`)**:
+  - Added `mode="half_normal"` to `fit_alpha_priors` (`src/hmmmph/params.py`) using zero-centered RMS scale $\tau_{\text{rms},m} = \operatorname{clip}(\sqrt{\mu_m^2 + \tau_m^2}, 0.75, 2.0)$, and exposed `--alpha-prior {seqlet,half_normal}` (default `seqlet`) in `hmmmph annotate` for optional high-recall discovery.
+- **Sublinear seqlet-prior exponent (`--seqlet-exponent`)**:
+  - Exposed `--seqlet-exponent EXP` (default `1.0`) in `hmmmph annotate`, enabling optional sublinear weighting (e.g., `--seqlet-exponent 0.5`) to rebalance high-count vs. moderate-count TFs on multi-TF chromatin assays.
 
 ### Changed
-- **Upgraded `hmmmph annotate` defaults to exact segment-MEA posterior decoding + `--seq-weight 0.4`** (validated on 100% of peaks across 5 K562 datasets — ATAC `269,718`, DNase `210,783`, PRO-cap count & profile `56,129` each, and CTCF `45,913` — with 35 orthogonal ENCODE TF ChIP-seq pairs and core promoter grammar):
-  - Switched default decoding to `--decode-mode posterior --posterior-mode segment --posterior-threshold 0.5` with `--seq-weight 0.4` (keeping `--alpha-prior seqlet` as default; pass `--decode-mode viterbi --seq-weight 0.25` to reproduce `v0.1.0` MAP calls).
-  - Automatically emits exact `posterior_prob` and `motif_occupancy` columns on every hit while cutting shuffled-null FPR `-3.5%` to `-8.7%` across all 5 full datasets (`0.000/kb` zero-attribution FPR), raising orthogonal ChIP-seq precision (`+0.9%` to `+1.4%` on ATAC, DNase, and PRO-cap profile) and AUPRC, and sharpening `TATA`/`Inr` positioning and `TATA → Inr` canonical spacing (`31.6% → 32.4%`).
+- **Enabled exact Forward–Backward posteriors by default (`--posteriors`) and raised `--seq-weight` to `0.4`** (validated on 100% of peaks across 5 K562 datasets — ATAC `269,718`, DNase `210,783`, PRO-cap count & profile `56,129` each, and CTCF `45,913` — with 35 orthogonal ENCODE TF ChIP-seq pairs and core promoter grammar):
+  - `hmmmph annotate` now defaults to `--posteriors` (emitting `posterior_prob` and `motif_occupancy` on every Viterbi call with `--min-posterior 0.0` so users can filter post-hoc — e.g. `posterior_prob >= 0.5` or `motif_occupancy >= 0.8` — without re-running; pass `--no-posteriors` for fastest Viterbi-only runtime).
+  - Raised default `--seq-weight` from `0.25` to `0.4` (keeping `--alpha-prior seqlet`), improving seqlet recall on 4/5 full datasets, $R^2_\text{proj}$ on 4/5, lowering shuffled-null FPR on 4/5 (`0.000/kb` zero-attribution FPR), and lifting orthogonal ChIP-seq F1 and exclusive-hit enrichment on all 4 assays (`34/35` precision wins and `33/35` AUPRC wins vs. Fi-NeMo). Pass `--seq-weight 0.25 --no-posteriors` to reproduce `v0.1.0` default output.
 
 ## [0.1.0] - 2026-12-23
 

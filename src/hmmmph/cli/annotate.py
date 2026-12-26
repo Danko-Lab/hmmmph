@@ -62,8 +62,6 @@ from hmmmph.params import (
 from hmmmph.types import AttributionBatch, Motif, expand_revcomp_motifs
 from hmmmph.viterbi import (
     VALID_BACKGROUND_MODELS,
-    VALID_DECODE_MODES,
-    VALID_POSTERIOR_MODES,
     ViterbiDecoder,
 )
 
@@ -459,11 +457,11 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--posteriors",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=True,
         help=(
             "Compute exact semi-Markov forward–backward posterior probabilities "
             "(posterior_prob and motif_occupancy) for every called hit and append "
-            "them to the output TSVs."
+            "them to the output TSVs (default: enabled; pass --no-posteriors to skip)."
         ),
     )
     ann.add_argument(
@@ -473,7 +471,8 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         metavar="PROB",
         help=(
             "Minimum exact hit posterior probability in [0, 1] required to retain a "
-            "called motif instance. Values > 0 automatically enable --posteriors."
+            "called motif instance (default: 0.0; filter post-hoc or pass e.g. 0.5 "
+            "for higher precision / lower null FPR). Values > 0 auto-enable --posteriors."
         ),
     )
     ann.add_argument(
@@ -483,39 +482,9 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         metavar="PROB",
         help=(
             "Minimum mean per-position any-motif posterior occupancy (motif_occupancy) "
-            "in [0, 1] required to retain a called hit. Preserves paralog/shift-ambiguous "
-            "strong sites while filtering background-borderline calls. Values > 0 "
-            "automatically enable --posteriors."
-        ),
-    )
-    ann.add_argument(
-        "--decode-mode",
-        choices=VALID_DECODE_MODES,
-        default="posterior",
-        help=(
-            "Decoding algorithm: 'posterior' (default: exact semi-Markov Maximum Expected "
-            "Accuracy decoding over Forward–Backward posteriors, automatically emitting "
-            "posterior_prob and motif_occupancy) or 'viterbi' (exact semi-Markov MAP Viterbi)."
-        ),
-    )
-    ann.add_argument(
-        "--posterior-mode",
-        choices=VALID_POSTERIOR_MODES,
-        default="segment",
-        help=(
-            "MEA objective when --decode-mode posterior is enabled: 'segment' "
-            "(default: exact segment-MEA maximizing sum(P(m, s) - threshold)) or "
-            "'occupancy' (occupancy-guided MEA rescuing split-mass palindrome/paralog sites)."
-        ),
-    )
-    ann.add_argument(
-        "--posterior-threshold",
-        type=float,
-        default=0.5,
-        metavar="TAU",
-        help=(
-            "Posterior probability threshold in (0, 1) for --decode-mode posterior "
-            "(default: 0.5; lower values increase recall, higher values increase precision)."
+            "in [0, 1] required to retain a called hit (default: 0.0; pass e.g. 0.8 "
+            "to filter background noise while preserving split-mass palindromes/paralogs). "
+            "Values > 0 auto-enable --posteriors."
         ),
     )
     ann.add_argument(
@@ -690,20 +659,12 @@ def _run_annotate(args: argparse.Namespace) -> None:
     min_occupancy = float(getattr(args, "min_occupancy", 0.0))
     if not (0.0 <= min_occupancy <= 1.0):
         raise ValueError(f"--min-occupancy must be in [0, 1]; got {min_occupancy}")
-    decode_mode = getattr(args, "decode_mode", "posterior")
-    posterior_mode = getattr(args, "posterior_mode", "segment")
-    posterior_threshold = float(getattr(args, "posterior_threshold", 0.5))
-    if not (0.0 < posterior_threshold < 1.0):
-        raise ValueError(f"--posterior-threshold must be in (0, 1); got {posterior_threshold}")
     seqlet_exponent = float(getattr(args, "seqlet_exponent", 1.0))
     if seqlet_exponent < 0.0:
         raise ValueError(f"--seqlet-exponent must be non-negative; got {seqlet_exponent}")
 
     compute_posteriors = (
-        bool(getattr(args, "posteriors", False))
-        or min_posterior > 0.0
-        or min_occupancy > 0.0
-        or decode_mode == "posterior"
+        bool(getattr(args, "posteriors", True)) or min_posterior > 0.0 or min_occupancy > 0.0
     )
 
     has_npz = args.attr is not None or args.ohe is not None
@@ -1141,9 +1102,6 @@ def _run_annotate(args: argparse.Namespace) -> None:
                 chunk_size=chunk_size,
                 progress_cb=pbar.update,
                 compute_posteriors=compute_posteriors,
-                decode_mode=decode_mode,
-                posterior_mode=posterior_mode,
-                posterior_threshold=posterior_threshold,
             )
             del batch
             if min_posterior > 0.0 or min_occupancy > 0.0:

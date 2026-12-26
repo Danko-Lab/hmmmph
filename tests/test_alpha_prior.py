@@ -144,7 +144,7 @@ def _write_synthetic_cli_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 
 def test_cli_posterior_half_normal_streaming_byte_identical(tmp_path: Path) -> None:
-    """CLI with posterior + half_normal produces byte-identical streaming output."""
+    """CLI with default --posteriors + half_normal produces byte-identical streaming output."""
     h5_path, attr_path, ohe_path = _write_synthetic_cli_inputs(tmp_path)
     out_mem = tmp_path / "mem.tsv"
     out_stream = tmp_path / "stream.tsv"
@@ -158,12 +158,6 @@ def test_cli_posterior_half_normal_streaming_byte_identical(tmp_path: Path) -> N
         str(attr_path),
         "--ohe",
         str(ohe_path),
-        "--decode-mode",
-        "posterior",
-        "--posterior-mode",
-        "occupancy",
-        "--posterior-threshold",
-        "0.35",
         "--alpha-prior",
         "half_normal",
         "--workers",
