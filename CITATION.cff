@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+title: "hmmmph: Hidden Markov Model Motif Phinder"
+message: "If you use hmmmph in your research, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: He
+    given-names: Adam Youlin
+repository-code: "https://github.com/Danko-Lab/hmmmph"
+url: "https://pypi.org/project/hmmmph/"
+license: MIT
+version: "0.3.0"
+date-released: "2026-12-26"
+abstract: >-
+  A fast Python library and CLI for annotating deep learning sequence attribution
+  maps with curated transcription factor binding motifs using an exact semi-Markov
+  HMM with multivariate window Student-t emissions and Forward-Backward posteriors.
+keywords:
+  - bioinformatics
+  - genomics
+  - motif-finding
+  - transcription-factor
+  - hidden-markov-model
+  - semi-markov
+  - attribution-maps
+  - deep-learning
+  - tfmodisco
+  - bpnet
