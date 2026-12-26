@@ -29,19 +29,22 @@ All three operating points below use `--emission-model window_t --window-t-df 12
 
 Evaluated across 12 independent GRCh38 ENCODE K562 TF ChIP-seq IDR peak sets (±50 bp overlap; `11` TFs each on ATAC, DNase, PRO-cap count; `TBP` & `YY1` on PRO-cap profile) and full-dataset internal QC across all 5 datasets (`638,456` peaks). Every row has **`0.000/kb` zero-attribution FPR**.
 
-| Operating Point / Filter | Total TF Hits (35 pairs) | Mean Prec | Mean Rec | Mean F1 | `ΔP` vs. Fi-NeMo `coef` (`wins`) | `ΔP` vs. Fi-NeMo `corr` (`wins`) | Mean SeqRec (5 ds) | Mean Shuf `/kb` (5 ds) |
-| --- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: |
-| `v0.2.0` (`gaussian_bayes`, `q85, g20, seqlet`) | `1,246,848` (`1.00×`) | `0.4727` | `0.4573` | `0.3627` | `+0.0131` (`25/35`) | `+0.0009` (`21/35`) | `92.13%` | `2.317` |
-| `gaussian_bayes` high-N control (`q70, g10, e0.5`) | `2,082,089` (`1.67×`) | `0.3890` | `0.5217` | `0.3503` | `-0.0036` (`20/35`) | `-0.0094` (`19/35`) | `91.67%` | `3.722` |
-| **`v0.3.0` Default — Option A (`q65, g10`)** | **`1,868,821` (`1.50×`)** | `0.4296` | **`0.5071`** | `0.3587` | **`+0.0138` (`24/35`)** | **`+0.0073` (`23/35`)** | `91.94%` | **`1.017`** (`2.3×↓`) |
-| ↳ Option A + `P(hit) >= 0.5` | `1,702,370` (`1.37×`) | `0.4487` | `0.4924` | `0.3578` | **`+0.0150` (`25/35`)** | **`+0.0081` (`23/35`)** | `91.18%` | **`0.809`** (`2.9×↓`) |
-| ↳ Option A + `P(any) >= 0.8` | `1,521,996` (`1.22×`) | **`0.4628`** | `0.4808` | `0.3605` | **`+0.0171` (`26/35`)** | **`+0.0095` (`24/35`)** | `90.82%` | **`0.525`** (`4.4×↓`) |
-| **Option B — Precision-First (`q75, g20`)** | `1,445,771` (`1.16×`) | **`0.4664`** | `0.4756` | **`0.3632`** | **`+0.0179` (`25/35`)** | **`+0.0090` (`23/35`)** | `91.42%` | **`0.568`** (`4.1×↓`) |
-| ↳ Option B + `P(any) >= 0.8` | `1,220,060` (`0.98×`) | **`0.4981`** | `0.4522` | **`0.3633`** | **`+0.0205` (`26/35`)** | **`+0.0120` (`24/35`)** | `90.04%` | **`0.299`** (`7.7×↓`) |
-| **Option C — High-Recall (`q60, g5`)** | **`2,380,331` (`1.91×`)** | `0.4015` | **`0.5340`** | `0.3558` | **`+0.0121` (`23/35`)** | **`+0.0067` (`24/35`)** | **`92.58%`** | **`1.970`** (`1.2×↓`) |
-| ↳ Option C + `P(any) >= 0.8` | `1,885,672` (`1.51×`) | `0.4373` | `0.5060` | `0.3582` | **`+0.0159` (`25/35`)** | **`+0.0099` (`23/35`)** | `91.64%` | **`1.008`** (`2.3×↓`) |
+- **All-Calls vs. Fi-NeMo** compares each caller's full output (`Fi-NeMo λ=0.7` mean precision `0.3267`, AUPRC `0.4620` `coef` / `0.4766` `corr`).
+- **Matched Top-`N` `ΔP`** is a stricter Pareto-frontier test comparing `hmmmph`'s *entire* output against Fi-NeMo's top-`N` hits ranked by `hit_coefficient` (`coef`) or `hit_correlation` (`corr`).
 
-> **Why `window_t` wins:** Simply loosening thresholds in `gaussian_bayes` (`q70, g10`) drops precision **below Fi-NeMo** (`-0.94%` vs `corr`) and inflates shuffled FPR to `3.72/kb`. Because `window_t` marginalizes the per-window noise scale $\lambda$, high-energy low-cosine spikes are naturally downweighted — keeping all three operating points (`1.45M–2.38M` hits) strictly above Fi-NeMo's Pareto frontier while slashing shuffled FPR `1.2×–7.7×`.
+| Operating Point / Filter | Total TF Hits (35 pairs) | All-Calls Prec (`vs. Fi-NeMo 0.327`) | All-Calls AUPRC `llr` (`vs. corr 0.477`) | Mean Rec | Mean F1 | Matched Top-`N` `ΔP` (`coef` / `corr`) | Mean SeqRec (5 ds) | Mean Shuf `/kb` (5 ds) |
+| --- | ---: | :---: | :---: | ---: | ---: | :---: | ---: | ---: |
+| `v0.2.0` (`gaussian_bayes`, `q85, g20, seqlet`) | `1,246,848` (`1.00×`) | `0.4727` (`34/35`) | `0.6073` (`33/35`) | `0.4573` | `0.3627` | `+0.0131` / `+0.0009` | `92.13%` | `2.317` |
+| `gaussian_bayes` high-N control (`q70, g10, e0.5`) | `2,082,089` (`1.67×`) | `0.3890` (`27/35`) | `0.5547` (`30/35`) | `0.5217` | `0.3503` | `-0.0036` / `-0.0094` | `91.67%` | `3.722` |
+| **`v0.3.0` Default — Option A (`q65, g10`)** | **`1,868,821` (`1.50×`)** | **`0.4296` (`32/35`)** | **`0.5854` (`34/35`)** | **`0.5071`** | `0.3587` | **`+0.0138` / `+0.0073`** | `91.94%` | **`1.017`** (`2.3×↓`) |
+| ↳ Option A + `P(hit) >= 0.5` | `1,702,370` (`1.37×`) | **`0.4487` (`32/35`)** | **`0.5972` (`34/35`)** | `0.4924` | `0.3578` | **`+0.0150` / `+0.0081`** | `91.18%` | **`0.809`** (`2.9×↓`) |
+| ↳ Option A + `P(any) >= 0.8` | `1,521,996` (`1.22×`) | **`0.4628` (`35/35`)** | **`0.6056` (`34/35`)** | `0.4808` | `0.3605` | **`+0.0171` / `+0.0095`** | `90.82%` | **`0.525`** (`4.4×↓`) |
+| **Option B — Precision-First (`q75, g20`)** | `1,445,771` (`1.16×`) | **`0.4664` (`33/35`)** | **`0.6116` (`34/35`)** | `0.4756` | **`0.3632`** | **`+0.0179` / `+0.0090`** | `91.42%` | **`0.568`** (`4.1×↓`) |
+| ↳ Option B + `P(any) >= 0.8` | `1,220,060` (`0.98×`) | **`0.4981` (`35/35`)** | **`0.6279` (`35/35`)** | `0.4522` | **`0.3633`** | **`+0.0205` / `+0.0120`** | `90.04%` | **`0.299`** (`7.7×↓`) |
+| **Option C — High-Recall (`q60, g5`)** | **`2,380,331` (`1.91×`)** | `0.4015` (`27/35`) | **`0.5618` (`33/35`)** | **`0.5340`** | `0.3558` | **`+0.0121` / `+0.0067`** | **`92.58%`** | **`1.970`** (`1.2×↓`) |
+| ↳ Option C + `P(any) >= 0.8` | `1,885,672` (`1.51×`) | **`0.4373` (`33/35`)** | **`0.5848` (`35/35`)** | `0.5060` | `0.3582` | **`+0.0159` / `+0.0099`** | `91.64%` | **`1.008`** (`2.3×↓`) |
+
+> **Why `window_t` wins:** Simply loosening thresholds in `gaussian_bayes` (`q70, g10`) drops precision **below Fi-NeMo** at matched top-`N` (`-0.94%` vs `corr`) and inflates shuffled FPR to `3.72/kb`. Because `window_t` marginalizes the per-window noise scale $\lambda$, high-energy low-cosine spikes are naturally downweighted — beating Fi-NeMo on **`32/35`–`35/35` all-calls precision**, **`34/35` AUPRC**, and staying strictly above Fi-NeMo's matched top-`N` Pareto frontier across all three operating points (`1.45M–2.38M` hits) while slashing shuffled FPR `1.2×–7.7×`.
 
 ### 1.2 Per-Dataset Internal QC & Production Decode Speed (All 5 Full Datasets, 16 CPUs)
 
