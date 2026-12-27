@@ -9,7 +9,7 @@ repository-code: "https://github.com/Danko-Lab/hmmmph"
 url: "https://pypi.org/project/hmmmph/"
 license: MIT
 version: "0.4.0"
-date-released: "2026-12-26"
+date-released: "2026-12-27"
 abstract: >-
   A fast Python library and CLI for annotating deep learning sequence attribution
   maps with curated transcription factor binding motifs using an exact semi-Markov
