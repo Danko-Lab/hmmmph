@@ -23,6 +23,7 @@ from hmmmph.emission.params import (
     EmissionParams,
     _normalize_cap_len,
     _resolve_attr_weights,
+    _resolve_motif_attr_weights,
     normalize_bg_freqs,
     resolve_alpha_priors,
     resolve_emission_params,
@@ -105,6 +106,7 @@ def score_matrix_arrays(
     student_t_df: float = 4.0,
     window_t_df: float = 12.0,
     hybrid_proj_weight: float = 0.5,
+    short_motif_max_len: int = 5,
     sigma2_bg_proj: float | None = None,
     two_state_bg: bool = False,
     sigma2_bg_quiet: float | None = None,
@@ -125,6 +127,11 @@ def score_matrix_arrays(
         raise ValueError(f"student_t_df must be positive; got {student_t_df}")
     if window_t_df <= 0.0:
         raise ValueError(f"window_t_df must be positive; got {window_t_df}")
+    if attr_mode == "adaptive" and emission_model not in ("window_t", "gaussian_bayes"):
+        raise ValueError(
+            "attr_mode='adaptive' is supported only for emission_model='window_t' "
+            f"or 'gaussian_bayes'; got {emission_model!r}"
+        )
 
     w_proj, w_hyp = _resolve_attr_weights(attr_mode, hybrid_proj_weight)
 
@@ -232,6 +239,9 @@ def score_matrix_arrays(
 
     params = resolve_emission_params(motifs, emission_params, bg_arr, pwm_pseudocount, cap_len)
     mu_arr, sig_arr = resolve_alpha_priors(K, emission_model, alpha_mu, alpha_sigma)
+    m_w_proj, m_w_hyp, bg_w_proj, bg_w_hyp = _resolve_motif_attr_weights(
+        params.lengths, attr_mode, hybrid_proj_weight, short_motif_max_len
+    )
 
     if emission_model == "gaussian_bayes":
         _score_matrix_gaussian_bayes(
@@ -250,8 +260,10 @@ def score_matrix_arrays(
             sig_arr,
             s2_hyp,
             s2_proj,
-            w_proj,
-            w_hyp,
+            m_w_proj,
+            m_w_hyp,
+            bg_w_proj,
+            bg_w_hyp,
             float(seq_weight),
             bool(allow_negative_alpha),
             float(min_alpha),
@@ -276,8 +288,10 @@ def score_matrix_arrays(
             s2_hyp,
             s2_proj,
             float(window_t_df),
-            w_proj,
-            w_hyp,
+            m_w_proj,
+            m_w_hyp,
+            bg_w_proj,
+            bg_w_hyp,
             float(seq_weight),
             bool(allow_negative_alpha),
             float(min_alpha),
@@ -336,6 +350,7 @@ def score_matrix(
     student_t_df: float = 4.0,
     window_t_df: float = 12.0,
     hybrid_proj_weight: float = 0.5,
+    short_motif_max_len: int = 5,
     sigma2_bg_proj: float | None = None,
     two_state_bg: bool = False,
     sigma2_bg_quiet: float | None = None,
@@ -364,6 +379,7 @@ def score_matrix(
         student_t_df=student_t_df,
         window_t_df=window_t_df,
         hybrid_proj_weight=hybrid_proj_weight,
+        short_motif_max_len=short_motif_max_len,
         sigma2_bg_proj=sigma2_bg_proj,
         two_state_bg=two_state_bg,
         sigma2_bg_quiet=sigma2_bg_quiet,

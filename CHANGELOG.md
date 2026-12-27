@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Added
+- **Opt-in length-adaptive attribution mode (`--attr-mode adaptive`, `--short-motif-max-len 5`)**:
+  - Recommended opt-in mode for PRO-cap and other assays with ultra-short ($L_m \le 5$ bp) motifs when 4-channel DeepLIFT/SHAP `.npz` inputs are available: scores trimmed motifs with $L_m \le$ `--short-motif-max-len` using 4-channel `hybrid` attributions (`--hybrid-proj-weight 0.5`) and longer motifs ($L_m > 5$) using `projected` attributions under an exact shared projected background, maintaining exact Viterbi and active-halo Forward–Backward parity across both `window_t` and `gaussian_bayes`.
+  - Automatically falls back to compact scalar `projected` mode with zero memory/runtime overhead on 1-channel BigWig (`--attr-bw`) inputs or motif sets where all motifs exceed `--short-motif-max-len`.
+  - On full K562 PRO-cap profile (`56,129` peaks), lifts canonical 25–35 bp `TATA → Inr` spacing (`59.6% → 66.0%`, `+33%` pairs), 4 bp `CA-Inr` 1-bp TSS precision (`0.529 → 0.571`, cutting fragmentation `10.5% → 6.5%`), and 5 bp `TA-Inr` precision (`0.169 → 0.431`, `+9.5 pp` over matched top-`N` Fi-NeMo with `80%` lower fragmentation) in `7.4s`.
+
+### Changed
+- **Upgraded `hmmmph annotate` defaults to `--min-alpha 0.25 --seq-weight 0.25`** (validated across all 147 quality-passing ENCODE PRO-cap datasets [94 biosamples, `17.25M` windows] and 16 ENCODE GRAMMAR ChromBPNet/BPNet models across 5 Tier-1 cell lines [`2.31M` peaks, `285` orthogonal ChIP-seq pairs]):
+  - Enforcing `--min-alpha 0.25` with `--seq-weight 0.25` suppresses low-amplitude sequence-driven false positives while tightening exact Stage-0 pruning, lifting orthogonal ChIP-seq precision `+3.2–3.9 pp`, F1 `+1.4 pp`, and speeding up CPU decoding **`2.1–2.3×`** (`35.3s` end-to-end with `--posteriors` on 269,718 K562 ATAC peaks on 16 CPUs vs. `1,141.4s` for Fi-NeMo v0.42 on NVIDIA A100-80GB = **`32.3×`** end-to-end speedup; `7.6–39.8×` across all 5 K562 datasets in `622–898 MiB` streaming RSS).
+  - Across all 16 ENCODE GRAMMAR models (`n = 285` pairs), `v0.4.0` default beats Fi-NeMo (`λ = 0.7`) on **274/285 (96.1%)** precision (`0.324` vs. `0.234`), **271/285 (95.1%)** hit-level AUPRC (`0.456` vs. `0.403`; **273/285 = 95.8%** and `0.463` at `P(any) >= 0.8`), and **209/285 (73.3%)** F1 (`0.280` vs. `0.246`) with **`8.0–8.9×`** lower self-fragmentation, while every `v0.4.0` operating point sits strictly above the Fi-NeMo (`λ = 0.7–0.9`) Pareto frontier.
+  - Across 147 ENCODE PRO-cap datasets, `v0.4.0` sharpens canonical 28 bp `TATA → Inr` 1-bp SNR **`9.3–14.2×`** (`21.5–32.6×` vs. `2.3×` for post-processed Fi-NeMo filtered; **88/89** dataset wins) and wins **780/799 (97.6%)** count-head matched top-`N` pairs.
+  - Pass `--min-alpha 0.0 --seq-weight 0.4` to reproduce `v0.3.0` default calls.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
@@ -95,7 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed unreachable pure-NumPy fallback paths and `try: import numba` shims now that `numba>=0.59` is a required dependency ([#2](https://github.com/Danko-Lab/hmmmph/pull/2), [#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
 - Removed unused pre-release helpers `template_from_pwm` and `reverse_complement_motif` (use `Motif.reverse_complement()`) ([#4](https://github.com/Danko-Lab/hmmmph/pull/4)).
 
-[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Danko-Lab/hmmmph/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Danko-Lab/hmmmph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Danko-Lab/hmmmph/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Danko-Lab/hmmmph/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Danko-Lab/hmmmph/releases/tag/v0.1.0

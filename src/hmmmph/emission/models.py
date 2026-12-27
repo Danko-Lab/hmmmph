@@ -180,13 +180,15 @@ def precompute_gaussian_bayes_constants(
     params: EmissionParams,
     mu_arr: np.ndarray,
     sig_arr: np.ndarray,
-    w_hyp_inv_s2: float,
-    w_proj_inv_s2: float,
+    w_hyp_inv_s2: float | np.ndarray,
+    w_proj_inv_s2: float | np.ndarray,
     use_hyp: bool,
     use_proj: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Precompute per-motif truncated-normal posterior constants for ``gaussian_bayes``."""
     K = int(params.lengths.shape[0])
+    wh_arr = np.broadcast_to(np.asarray(w_hyp_inv_s2, dtype=np.float64), (K,))
+    wp_arr = np.broadcast_to(np.asarray(w_proj_inv_s2, dtype=np.float64), (K,))
     v_post_arr = np.zeros(K, dtype=np.float64)
     inv_v_post_arr = np.zeros(K, dtype=np.float64)
     inv_sqrt_v_post_arr = np.zeros(K, dtype=np.float64)
@@ -195,11 +197,13 @@ def precompute_gaussian_bayes_constants(
     motif_valid_arr = np.zeros(K, dtype=np.uint8)
 
     for m in range(K):
+        wh_m = float(wh_arr[m])
+        wp_m = float(wp_arr[m])
         f_sq = float(params.f_sq_norms[m])
         c_sq = float(params.c_sq_norms[m])
-        if (use_hyp and f_sq <= 0.0) or (use_proj and c_sq <= 0.0):
+        if (use_hyp and wh_m > 0.0 and f_sq <= 0.0) or (use_proj and wp_m > 0.0 and c_sq <= 0.0):
             continue
-        e_prec = w_hyp_inv_s2 * f_sq + w_proj_inv_s2 * c_sq
+        e_prec = wh_m * f_sq + wp_m * c_sq
         if e_prec <= 0.0:
             continue
         mu_m = float(mu_arr[m])
@@ -232,13 +236,15 @@ def precompute_window_t_constants(
     params: EmissionParams,
     mu_arr: np.ndarray,
     sig_arr: np.ndarray,
-    w_hyp_inv_s2: float,
-    w_proj_inv_s2: float,
+    w_hyp_inv_s2: float | np.ndarray,
+    w_proj_inv_s2: float | np.ndarray,
     use_hyp: bool,
     use_proj: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Precompute per-motif Normal-Inverse-Gamma posterior constants for ``window_t``."""
     K = int(params.lengths.shape[0])
+    wh_arr = np.broadcast_to(np.asarray(w_hyp_inv_s2, dtype=np.float64), (K,))
+    wp_arr = np.broadcast_to(np.asarray(w_proj_inv_s2, dtype=np.float64), (K,))
     v_post_arr = np.zeros(K, dtype=np.float64)
     inv_v_post_arr = np.zeros(K, dtype=np.float64)
     prior_const_arr = np.zeros(K, dtype=np.float64)
@@ -247,11 +253,13 @@ def precompute_window_t_constants(
     motif_valid_arr = np.zeros(K, dtype=np.uint8)
 
     for m in range(K):
+        wh_m = float(wh_arr[m])
+        wp_m = float(wp_arr[m])
         f_sq = float(params.f_sq_norms[m])
         c_sq = float(params.c_sq_norms[m])
-        if (use_hyp and f_sq <= 0.0) or (use_proj and c_sq <= 0.0):
+        if (use_hyp and wh_m > 0.0 and f_sq <= 0.0) or (use_proj and wp_m > 0.0 and c_sq <= 0.0):
             continue
-        e_prec = w_hyp_inv_s2 * f_sq + w_proj_inv_s2 * c_sq
+        e_prec = wh_m * f_sq + wp_m * c_sq
         if e_prec <= 0.0:
             continue
         mu_m = float(mu_arr[m])
@@ -294,8 +302,10 @@ def _score_matrix_window_t(
     sigma2_hyp: float,
     sigma2_proj: float,
     nu: float,
-    w_proj: float,
-    w_hyp: float,
+    m_w_proj: np.ndarray,
+    m_w_hyp: np.ndarray,
+    bg_w_proj: float,
+    bg_w_hyp: float,
     seq_weight: float,
     allow_negative_alpha: bool,
     min_alpha: float,
@@ -309,7 +319,11 @@ def _score_matrix_window_t(
     inv_s2_proj = 1.0 / sigma2_proj
     norm_hyp_1 = -1.5 * (_LOG2PI + math.log(sigma2_hyp))
     norm_proj_1 = -0.5 * (_LOG2PI + math.log(sigma2_proj))
-    dof_per_pos = 3.0 * w_hyp + 1.0 * w_proj
+    bg_norm_1 = bg_w_hyp * norm_hyp_1 + bg_w_proj * norm_proj_1
+    bg_wh_inv_s2 = bg_w_hyp * inv_s2_hyp
+    bg_wp_inv_s2 = bg_w_proj * inv_s2_proj
+    bg_use_hyp = bg_w_hyp > 0.0
+    bg_use_proj = bg_w_proj > 0.0
     neg_inf = -np.inf
 
     cs_hyp = np.empty(N + 1, dtype=np.float64)
@@ -325,11 +339,17 @@ def _score_matrix_window_t(
     a2 = attr[2]
     a3 = attr[3]
 
+    any_proj = bg_use_proj
+    for m in range(K):
+        if m_w_proj[m] > 0.0:
+            any_proj = True
+            break
+
     p0 = np.zeros(N, dtype=np.float64)
     p1 = np.zeros(N, dtype=np.float64)
     p2 = np.zeros(N, dtype=np.float64)
     p3 = np.zeros(N, dtype=np.float64)
-    if w_proj > 0.0:
+    if any_proj:
         for i in range(N):
             b = base_idx[i]
             v = obs_attr[i]
@@ -345,14 +365,17 @@ def _score_matrix_window_t(
     inner_hyp_buf = np.empty(N, dtype=np.float64)
     inner_proj_buf = np.empty(N, dtype=np.float64)
     log_seq_buf = np.empty(N, dtype=np.float64)
-    use_hyp = w_hyp > 0.0
-    use_proj = w_proj > 0.0
     use_seq = seq_weight > 0.0
 
     for m in range(K):
         L = lengths[m]
         if L > N:
             continue
+
+        w_p = m_w_proj[m]
+        w_h = m_w_hyp[m]
+        use_hyp = w_h > 0.0
+        use_proj = w_p > 0.0
 
         f_sq = f_sq_norms[m]
         c_sq = c_sq_norms[m]
@@ -362,7 +385,7 @@ def _score_matrix_window_t(
                 alphas[m, start] = 0.0
             continue
 
-        e_prec = w_hyp * f_sq * inv_s2_hyp + w_proj * c_sq * inv_s2_proj
+        e_prec = w_h * f_sq * inv_s2_hyp + w_p * c_sq * inv_s2_proj
         if e_prec <= 0.0:
             for start in range(N - L + 1):
                 scores[m, start] = neg_inf
@@ -375,12 +398,12 @@ def _score_matrix_window_t(
         inv_v_post = e_prec + inv_tau2
         v_post = 1.0 / inv_v_post
         prior_const = 0.5 * math.log(v_post * inv_tau2) - _log_norm_cdf(mu_m / tau_m)
-        bg_norm_window = L * (w_hyp * norm_hyp_1 + w_proj * norm_proj_1)
+        bg_norm_window = L * bg_norm_1
         mu_inv_tau2 = mu_m * inv_tau2
         mu2_inv_tau2 = mu_m * mu_m * inv_tau2
-        w_hyp_inv_s2 = w_hyp * inv_s2_hyp
-        w_proj_inv_s2 = w_proj * inv_s2_proj
-        d_win = dof_per_pos * L
+        w_hyp_inv_s2 = w_h * inv_s2_hyp
+        w_proj_inv_s2 = w_p * inv_s2_proj
+        d_win = (3.0 * w_h + 1.0 * w_p) * L
         half_nu_d = 0.5 * (nu + d_win)
         inv_nu_d = 1.0 / (nu + d_win)
         n_valid = N - L + 1
@@ -424,8 +447,10 @@ def _score_matrix_window_t(
                 scores[m, start] = neg_inf
                 continue
 
-            sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if use_hyp else 0.0
-            sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if use_proj else 0.0
+            sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if (use_hyp or bg_use_hyp) else 0.0
+            sq_proj_win = (
+                (cs_proj[start + L] - cs_proj[start]) if (use_proj or bg_use_proj) else 0.0
+            )
             q0 = w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win
             if q0 < 0.0:
                 q0 = 0.0
@@ -433,7 +458,9 @@ def _score_matrix_window_t(
             if q1 < 0.0:
                 q1 = 0.0
             s_post = math.sqrt((nu + q1) * inv_nu_d * v_post)
-            bg_attr_win = bg_norm_window - 0.5 * q0
+            bg_attr_win = bg_norm_window - 0.5 * (
+                bg_wh_inv_s2 * sq_hyp_win + bg_wp_inv_s2 * sq_proj_win
+            )
             llr_attr = (
                 prior_const
                 - half_nu_d * math.log((nu + q1) / (nu + q0))
@@ -460,8 +487,10 @@ def _score_matrix_gaussian_bayes(
     alpha_sigma: np.ndarray,
     sigma2_hyp: float,
     sigma2_proj: float,
-    w_proj: float,
-    w_hyp: float,
+    m_w_proj: np.ndarray,
+    m_w_hyp: np.ndarray,
+    bg_w_proj: float,
+    bg_w_hyp: float,
     seq_weight: float,
     allow_negative_alpha: bool,
     min_alpha: float,
@@ -475,6 +504,11 @@ def _score_matrix_gaussian_bayes(
     inv_s2_proj = 1.0 / sigma2_proj
     norm_hyp_1 = -1.5 * (_LOG2PI + math.log(sigma2_hyp))
     norm_proj_1 = -0.5 * (_LOG2PI + math.log(sigma2_proj))
+    bg_norm_1 = bg_w_hyp * norm_hyp_1 + bg_w_proj * norm_proj_1
+    bg_wh_inv_s2 = bg_w_hyp * inv_s2_hyp
+    bg_wp_inv_s2 = bg_w_proj * inv_s2_proj
+    bg_use_hyp = bg_w_hyp > 0.0
+    bg_use_proj = bg_w_proj > 0.0
     neg_inf = -np.inf
 
     cs_hyp = np.empty(N + 1, dtype=np.float64)
@@ -490,11 +524,17 @@ def _score_matrix_gaussian_bayes(
     a2 = attr[2]
     a3 = attr[3]
 
+    any_proj = bg_use_proj
+    for m in range(K):
+        if m_w_proj[m] > 0.0:
+            any_proj = True
+            break
+
     p0 = np.zeros(N, dtype=np.float64)
     p1 = np.zeros(N, dtype=np.float64)
     p2 = np.zeros(N, dtype=np.float64)
     p3 = np.zeros(N, dtype=np.float64)
-    if w_proj > 0.0:
+    if any_proj:
         for i in range(N):
             b = base_idx[i]
             v = obs_attr[i]
@@ -510,14 +550,17 @@ def _score_matrix_gaussian_bayes(
     inner_hyp_buf = np.empty(N, dtype=np.float64)
     inner_proj_buf = np.empty(N, dtype=np.float64)
     log_seq_buf = np.empty(N, dtype=np.float64)
-    use_hyp = w_hyp > 0.0
-    use_proj = w_proj > 0.0
     use_seq = seq_weight > 0.0
 
     for m in range(K):
         L = lengths[m]
         if L > N:
             continue
+
+        w_p = m_w_proj[m]
+        w_h = m_w_hyp[m]
+        use_hyp = w_h > 0.0
+        use_proj = w_p > 0.0
 
         f_sq = f_sq_norms[m]
         c_sq = c_sq_norms[m]
@@ -527,7 +570,7 @@ def _score_matrix_gaussian_bayes(
                 alphas[m, start] = 0.0
             continue
 
-        e_prec = w_hyp * f_sq * inv_s2_hyp + w_proj * c_sq * inv_s2_proj
+        e_prec = w_h * f_sq * inv_s2_hyp + w_p * c_sq * inv_s2_proj
         if e_prec <= 0.0:
             for start in range(N - L + 1):
                 scores[m, start] = neg_inf
@@ -545,10 +588,10 @@ def _score_matrix_gaussian_bayes(
             - 0.5 * mu_m * mu_m * inv_tau2
             - _log_norm_cdf(mu_m / tau_m)
         )
-        bg_norm_window = L * (w_hyp * norm_hyp_1 + w_proj * norm_proj_1)
+        bg_norm_window = L * bg_norm_1
         mu_inv_tau2 = mu_m * inv_tau2
-        w_hyp_inv_s2 = w_hyp * inv_s2_hyp
-        w_proj_inv_s2 = w_proj * inv_s2_proj
+        w_hyp_inv_s2 = w_h * inv_s2_hyp
+        w_proj_inv_s2 = w_p * inv_s2_proj
         n_valid = N - L + 1
 
         if use_hyp:
@@ -590,10 +633,10 @@ def _score_matrix_gaussian_bayes(
                 scores[m, start] = neg_inf
                 continue
 
-            sq_hyp_win = cs_hyp[start + L] - cs_hyp[start]
-            sq_proj_win = cs_proj[start + L] - cs_proj[start]
+            sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if bg_use_hyp else 0.0
+            sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if bg_use_proj else 0.0
             bg_attr_win = bg_norm_window - 0.5 * (
-                w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win
+                bg_wh_inv_s2 * sq_hyp_win + bg_wp_inv_s2 * sq_proj_win
             )
             llr_attr = (
                 prior_const

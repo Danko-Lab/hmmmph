@@ -1,240 +1,139 @@
 # Benchmarks
 
-All accuracy and speed benchmarks below are evaluated on **100% of peaks** (no subsampling) across five public GRCh38 K562 datasets totaling **638,456 peaks** (`1,000 bp` windows):
+All accuracy, ablation, and runtime benchmarks below are evaluated on **100% of peaks** (no subsampling) across two pan-ENCODE cohorts:
 
-- **K562 ATAC-seq counts** ([`ENCSR893SUD`](https://www.encodeproject.org/annotations/ENCSR893SUD/) / `ENCSR868FGK`, `269,718` peaks, ChromBPNet BigWig)
-- **K562 DNase-seq counts** ([`ENCSR281PSW`](https://www.encodeproject.org/annotations/ENCSR281PSW/) / `ENCSR000EOT`, `210,783` peaks, ChromBPNet BigWig)
-- **K562 PRO-cap count & profile** ([`ENCSR220XSM`](https://www.encodeproject.org/experiments/ENCSR220XSM/), `56,129` peaks each, BPNet `.npz`, `--crop-width 1000`)
-- **K562 CTCF ChIP-seq counts** ([`ENCSR263BFL`](https://www.encodeproject.org/annotations/ENCSR263BFL/) / `ENCSR000DWE`, `45,913` peaks, BPNet BigWig)
+- **ENCODE GRAMMAR (16 models, 5 Tier-1 cell lines, `2.31M` peaks, `285` orthogonal TF ChIP-seq pairs):** 10 ChromBPNet accessibility models (ATAC-seq & DNase-seq in K562, HepG2, GM12878, A549, MCF-7) and 6 BPNet TF ChIP-seq models (CTCF, GATA1, HNF4A, PAX5, FOXA1, NR3C1), validated against matched orthogonal ENCODE TF ChIP-seq IDR peaks and continuous signal BigWigs.
+- **ENCODE PRO-cap (147 quality-passing datasets, 94 human biosamples, `17.25M` decoded windows):** both profile and count heads validated against each dataset's 1-bp stranded experimental PRO-cap 5'-end TSS BigWigs, GENCODE v49 TSS annotations, and orthogonal K562 TF ChIP-seq.
 
 ---
 
-## Recommended Operating Points (`v0.3.0` `window_t`)
+## Recommended Operating Points (`v0.4.0` `window_t`)
 
-All three operating points below use `--emission-model window_t --window-t-df 12 --alpha-prior half_normal --seqlet-exponent 0.5 --seq-weight 0.4 --posteriors`, guarantee **`0%` overlapping hits** and **`0.000/kb` zero-attribution FPR**, and stay **strictly above Fi-NeMo's Precision–Recall Pareto frontier**:
+All operating points below use `--emission-model window_t --window-t-df 12 --alpha-prior half_normal --seqlet-exponent 0.5 --min-alpha 0.25 --seq-weight 0.25 --posteriors`, guarantee **`0%` overlapping hits** and **`0.000/kb` zero-attribution FPR**, and sit **strictly above Fi-NeMo's Precision–Recall Pareto frontier**:
 
 | Operating Point | Flags | When to Use |
 | --- | --- | --- |
-| **Default — Balanced Sweet Spot (Option A)** | *(default: `--active-bg-quantile 65 --expected-gap 10`)* | Calls **`+50%` more hits** than `v0.2.0` (`+5.0%` ChIP recall), slashes shuffled-null FPR **`2.3×`**, recovers full seqlet recall & `CA_Inr`, and lets you post-hoc filter (`P(any) >= 0.8` or `P(hit) >= 0.5`) up to Option B's precision without re-running. |
-| **Precision-First Alternative (Option B)** | `--active-bg-quantile 75 --expected-gap 20` | Highest ChIP F1 (`0.363`), widest Pareto margin over Fi-NeMo (`+1.8%` vs `coef`, `+0.9%` vs `corr`), **`4.1×` lower shuffled FPR** (`0.57/kb`), and sharpest `TATA → Inr` canonical spacing (`61.8%`). |
-| **High-Recall Alternative (Option C)** | `--active-bg-quantile 60 --expected-gap 5` | Fi-NeMo-scale hit counts (**`1.91×` `v0.2.0`**, `+7.7%` ChIP recall, `92.6%` mean seqlet recall, `94.0%` CTCF) while remaining above Fi-NeMo's Pareto frontier and below `v0.2.0` shuffled FPR; pair with post-hoc `posterior_prob`/`llr` filtering when strict precision is needed. |
-| **Post-hoc / CLI Posterior Filter** | `P(hit) >= 0.5` (`--min-posterior 0.5`) or `P(any) >= 0.8` (`--min-occupancy 0.8`) | Works directly on the default TSV without re-running: `P(any) >= 0.8` on Default lifts 35-pair precision `+3.3%` and cuts shuffled FPR to `0.53/kb` (`4.4×` below `v0.2.0`) while keeping split-mass palindromes/paralogs. |
-| **Fastest Viterbi Only** | `--no-posteriors` | Skips Forward–Backward (`~2–3.5×` faster decoding; still emits `llr` and `hit_cosine`). |
+| **Default — Balanced Sweet Spot** | *(default: `--active-bg-quantile 65 --expected-gap 10 --min-alpha 0.25 --seq-weight 0.25`)* | Best general-purpose balance across ATAC, DNase, ChIP-seq, and PRO-cap; beats Fi-NeMo (`λ = 0.7`) on **274/285 (96.1%)** precision, **271/285 (95.1%)** AUPRC, and **209/285 (73.3%)** F1 with **8.0× lower fragmentation**, and beats both `λ = 0.7` and `λ = 0.8` on ATAC-seq. |
+| **Precision-First Alternative** | `--active-bg-quantile 75 --expected-gap 20` | Highest precision (`0.339` on ATAC ladder) and lowest fragmentation (`1.9%`, `8.5×` lower than Fi-NeMo `λ = 0.7`) while tying for best F1 (`0.262`). |
+| **High-Recall Alternative** | `--active-bg-quantile 60 --expected-gap 5` | Highest recall among sparse `hmmmph` presets while maintaining best F1 (`0.262`) and staying strictly above Fi-NeMo (`λ = 0.7–0.9`). |
+| **PRO-cap / Short-Motif Assays (`L ≤ 5` bp)** | `--attr-mode adaptive` | **Recommended opt-in** when 4-channel DeepLIFT/SHAP `.npz` inputs are available: uses 4-channel `hybrid` for ultra-short (`L ≤ 5` bp) motifs and `projected` for longer motifs under an exact shared projected background (auto-falls back to `projected` on BigWig inputs). |
+| **Post-hoc / CLI Posterior Filter** | `P(any) >= 0.8` (`--min-occupancy 0.8`) or `P(hit) >= 0.5` (`--min-posterior 0.5`) | Filter directly on the default TSV without re-running: `P(any) >= 0.8` lifts 285-pair precision to `0.331`, AUPRC to `0.463` (**273/285 = 95.8%** wins), and cuts fragmentation `8.9×` while keeping split-mass palindromes/paralogs. |
+| **Fastest Viterbi Only** | `--no-posteriors` | Skips Forward–Backward (`15.1k seq/s` on 16 CPUs for K562 ATAC; still emits `llr` and `hit_cosine`). |
 
 ---
 
-## 1. Full-Dataset `v0.3.0` (`window_t`) vs. `v0.2.0` (`gaussian_bayes`)
+## 1. Pan-ENCODE Orthogonal ChIP-seq Benchmarks (`v0.4.0`)
 
-### 1.1 Global 35-`(assay, TF)` Orthogonal ChIP-seq & 5-Dataset Internal QC Summary
+### 1.1 Five-Tier ATAC-seq Ladder (`n = 101` pairs) & Full 16-Model Cohort (`n = 285` pairs)
 
-Evaluated across 12 independent GRCh38 ENCODE K562 TF ChIP-seq IDR peak sets (±50 bp overlap; `11` TFs each on ATAC, DNase, PRO-cap count; `TBP` & `YY1` on PRO-cap profile) and full-dataset internal QC across all 5 datasets (`638,456` peaks). Every row has **`0.000/kb` zero-attribution FPR**.
+TF-MoDISco motifs were objectively matched to JASPAR 2026 CORE vertebrate PWMs (IC-weighted cosine `≥ 0.80`) and evaluated against orthogonal ENCODE TF ChIP-seq IDR peaks in the same cell line. **Hit AUPRC** ranks each caller's hits by fitted amplitude (`hmmmph` `alpha` vs. Fi-NeMo `coef`).
 
-- **All-Calls vs. Fi-NeMo** compares each caller's full output (`Fi-NeMo λ=0.7` mean precision `0.3267`, AUPRC `0.4620` `coef` / `0.4766` `corr`).
-- **Matched Top-`N` `ΔP`** is a stricter Pareto-frontier test comparing `hmmmph`'s *entire* output against Fi-NeMo's top-`N` hits ranked by `hit_coefficient` (`coef`) or `hit_correlation` (`corr`).
+| Cohort / Method | Calls | Prec. | Rec. | F1 | Hit AUPRC | Frag. (`≤5 bp`) | Summary vs. Fi-NeMo |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| ***A. Five-tier ATAC-seq ladder (`n = 101` complete three-λ pairs across K562, HepG2, A549, MCF-7)*** | | | | | | | |
+| 1. JASPAR 2026 PWM (seq-only) | `8.87M` | `0.165` | `0.411` | `0.207` | `0.264` | `59.1%` | low prec., heavy dup. |
+| 2. Greedy CWM scan | `65.10M` | `0.152` | `0.852` | `0.244` | `0.216` | `81.4%` | `8.9×` calls, low AUPRC |
+| 3. Greedy CWM+PWM scan | `52.62M` | `0.147` | `0.813` | `0.236` | `0.267` | `77.1%` | `7.2×` calls, low AUPRC |
+| 4a. Fi-NeMo (`λ = 0.7`) | `7.28M` | `0.238` | `0.462` | `0.231` | `0.420` | `16.1%` | baseline |
+| 4b. Fi-NeMo (`λ = 0.8`) | `3.97M` | `0.290` | `0.390` | `0.236` | `0.460` | `12.2%` | baseline |
+| 4c. Fi-NeMo (`λ = 0.9`) | `1.67M` | `0.374` | `0.270` | `0.210` | `0.515` | `8.4%` | recall drops `-19%` |
+| **5a. `hmmmph` High-Recall (`q60, g5`)** | `2.88M` | `0.317` | `0.377` | **`0.262`** | `0.463` | `2.4%` | beats `λ ≤ 0.8` (P, F1, AP) |
+| **5b. `hmmmph` Default (`q65, g10`)** | `2.70M` | `0.327` | `0.370` | **`0.262`** | `0.471` | `2.1%` | beats `λ ≤ 0.8`, `7.7×↓` frag. |
+| **5c. `hmmmph` Default + `P(any) >= 0.8`** | `2.53M` | `0.336` | `0.362` | `0.261` | `0.478` | **`1.9%`** | `+4.6 pp` P vs. `λ = 0.8` |
+| **5d. `hmmmph` Precision-First (`q75, g20`)** | `2.48M` | `0.339` | `0.361` | **`0.262`** | `0.479` | **`1.9%`** | **best F1**, `8.5×↓` frag. |
+| ***B. Full 16-model ENCODE GRAMMAR cohort (`2.31M` peaks, `n = 285` pairs)*** | | | | | | | |
+| ChromBPNet (10 models, `n = 256`): Fi-NeMo (`λ = 0.7`) | `19.83M` | `0.218` | `0.480` | `0.228` | `0.393` | `15.8%` | baseline |
+| **ChromBPNet (10 models, `n = 256`): `hmmmph` Default** | `7.36M` | **`0.313`** | `0.378` | **`0.264`** | **`0.451`** | **`1.9%`** | **250/256** P, **247/256** AUPRC |
+| BPNet ChIP (6 models, `n = 29`): Fi-NeMo (`λ = 0.7`) | `0.87M` | `0.373` | `0.613` | `0.413` | `0.485` | `18.1%` | baseline |
+| **BPNet ChIP (6 models, `n = 29`): `hmmmph` Default** | `0.47M` | **`0.422`** | `0.542` | **`0.425`** | **`0.503`** | **`3.4%`** | **24/29** P, **24/29** AUPRC |
+| All 16 models (`n = 285`): Fi-NeMo (`λ = 0.7`) | `20.70M` | `0.234` | `0.493` | `0.246` | `0.403` | `16.0%` | baseline |
+| **All 16 models (`n = 285`): `hmmmph` Default** | `7.83M` | `0.324` | `0.395` | **`0.280`** | `0.456` | `2.0%` | **274/285** P, **271/285** AUPRC |
+| **All 16 models (`n = 285`): `hmmmph` `P(any) >= 0.8`** | `7.47M` | **`0.331`** | `0.386` | `0.278` | **`0.463`** | **`1.8%`** | **273/285** AUPRC, **`8.9×↓`** frag. |
 
-| Operating Point / Filter | Total TF Hits (35 pairs) | All-Calls Prec (`vs. Fi-NeMo 0.327`) | All-Calls AUPRC `llr` (`vs. corr 0.477`) | Mean Rec | Mean F1 | Matched Top-`N` `ΔP` (`coef` / `corr`) | Mean SeqRec (5 ds) | Mean Shuf `/kb` (5 ds) |
-| --- | ---: | :---: | :---: | ---: | ---: | :---: | ---: | ---: |
-| `v0.2.0` (`gaussian_bayes`, `q85, g20, seqlet`) | `1,246,848` (`1.00×`) | `0.4727` (`34/35`) | `0.6073` (`33/35`) | `0.4573` | `0.3627` | `+0.0131` / `+0.0009` | `92.13%` | `2.317` |
-| `gaussian_bayes` high-N control (`q70, g10, e0.5`) | `2,082,089` (`1.67×`) | `0.3890` (`27/35`) | `0.5547` (`30/35`) | `0.5217` | `0.3503` | `-0.0036` / `-0.0094` | `91.67%` | `3.722` |
-| **`v0.3.0` Default — Option A (`q65, g10`)** | **`1,868,821` (`1.50×`)** | **`0.4296` (`32/35`)** | **`0.5854` (`34/35`)** | **`0.5071`** | `0.3587` | **`+0.0138` / `+0.0073`** | `91.94%` | **`1.017`** (`2.3×↓`) |
-| ↳ Option A + `P(hit) >= 0.5` | `1,702,370` (`1.37×`) | **`0.4487` (`32/35`)** | **`0.5972` (`34/35`)** | `0.4924` | `0.3578` | **`+0.0150` / `+0.0081`** | `91.18%` | **`0.809`** (`2.9×↓`) |
-| ↳ Option A + `P(any) >= 0.8` | `1,521,996` (`1.22×`) | **`0.4628` (`35/35`)** | **`0.6056` (`34/35`)** | `0.4808` | `0.3605` | **`+0.0171` / `+0.0095`** | `90.82%` | **`0.525`** (`4.4×↓`) |
-| **Option B — Precision-First (`q75, g20`)** | `1,445,771` (`1.16×`) | **`0.4664` (`33/35`)** | **`0.6116` (`34/35`)** | `0.4756` | **`0.3632`** | **`+0.0179` / `+0.0090`** | `91.42%` | **`0.568`** (`4.1×↓`) |
-| ↳ Option B + `P(any) >= 0.8` | `1,220,060` (`0.98×`) | **`0.4981` (`35/35`)** | **`0.6279` (`35/35`)** | `0.4522` | **`0.3633`** | **`+0.0205` / `+0.0120`** | `90.04%` | **`0.299`** (`7.7×↓`) |
-| **Option C — High-Recall (`q60, g5`)** | **`2,380,331` (`1.91×`)** | `0.4015` (`27/35`) | **`0.5618` (`33/35`)** | **`0.5340`** | `0.3558` | **`+0.0121` / `+0.0067`** | **`92.58%`** | **`1.970`** (`1.2×↓`) |
-| ↳ Option C + `P(any) >= 0.8` | `1,885,672` (`1.51×`) | **`0.4373` (`33/35`)** | **`0.5848` (`35/35`)** | `0.5060` | `0.3582` | **`+0.0159` / `+0.0099`** | `91.64%` | **`1.008`** (`2.3×↓`) |
+Continuous K562 ATAC ChIP-seq fold-change metaplots across all 10 matched TFs (`CTCF`, `GATA1`, `NFYA`, `SP1`, `JUN`, `CREB1`, `ELF1`, `GABPA`, `YY1`, `ZNF143`) confirm these peak-overlap benchmarks without IDR cutoffs: `hmmmph` Default beats Fi-NeMo `λ = 0.7` on **9/10 TFs** (`+32%` aggregate normalized peak; `3.1–3.5×` on `ZNF143`, `+66%` on `GATA1`, `+66–80%` on `YY1`) and beats strict Fi-NeMo `λ = 0.8` on **8/10 TFs** (`+4.0%` aggregate peak; `+7.9%` at `P(any) >= 0.8`).
 
-> **Why `window_t` wins:** Simply loosening thresholds in `gaussian_bayes` (`q70, g10`) drops precision **below Fi-NeMo** at matched top-`N` (`-0.94%` vs `corr`) and inflates shuffled FPR to `3.72/kb`. Because `window_t` marginalizes the per-window noise scale $\lambda$, high-energy low-cosine spikes are naturally downweighted — beating Fi-NeMo on **`32/35`–`35/35` all-calls precision**, **`34/35`–`35/35` AUPRC**, and staying strictly above Fi-NeMo's matched top-`N` Pareto frontier across all three operating points (`1.45M–2.38M` hits) while slashing shuffled FPR `1.2×–7.7×`.
+### 1.2 Component Ablation (`K562 ATAC` `269,718` peaks & `HepG2 ATAC` `217,283` peaks)
 
-<details>
-<summary>Full <code>window_t</code> ablation sweep (100% full peak sets, all 5 datasets — ν, q, gap, seqlet-exponent, alpha-prior, &amp; length-scaled ν=κL)</summary>
+Every `hmmmph` `window_t` configuration guarantees exact **`0.000/kb`** zero-attribution FPR.
 
-| Config (`sw=0.4`) | Total TF Hits (35 pairs) | Mean Prec | Mean Rec | Mean F1 | Matched `@N` `ΔP` (`coef` / `corr`) | Mean SeqRec | Mean Shuf `/kb` | Profile `CA_Inr` (`gc`) | `TATA→Inr` `25–35bp` |
-| --- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
-| `gaussian_bayes` `v0.2.0` (`q85, g20, e1.0, seq`) | `1,246,848` | `0.4727` | `0.4573` | `0.3627` | `+0.0131` / `+0.0009` | `92.13%` | `2.317` | `21,594` (`50.5%`) | `31.3%` |
-| `gaussian_bayes` (`q70, g10, e0.5, seq`) | `2,082,089` | `0.3890` | `0.5217` | `0.3503` | `-0.0036` / `-0.0094` | `91.67%` | `3.722` | `24,304` (`48.6%`) | `29.3%` |
-| `gaussian_bayes` (`q60, g10, e0.5, hn`) | `2,669,047` | `0.3573` | `0.5508` | `0.3460` | `-0.0147` / `-0.0177` | `91.95%` | `4.927` | `26,142` (`47.8%`) | `28.6%` |
-| `window_t` `nu=4, q85, g20, e0.5, hn` | `1,076,947` | `0.5132` | `0.4380` | `0.3663` | `+0.0221` / `+0.0158` | `88.41%` | `0.164` | `6,793` (`62.6%`) | `88.4%` |
-| `window_t` `nu=4, q75, g20, e0.5, hn` | `1,265,287` | `0.4873` | `0.4545` | `0.3624` | `+0.0172` / `+0.0089` | `88.55%` | `0.193` | `7,304` (`61.8%`) | `88.1%` |
-| `window_t` `nu=8, q75, g20, e0.5, hn` | `1,368,268` | `0.4760` | `0.4675` | `0.3636` | `+0.0185` / `+0.0094` | `90.61%` | `0.357` | `11,532` (`58.1%`) | `76.7%` |
-| **`window_t` `nu=12, q75, g20, e0.5, hn` (Option B)** | `1,444,830` | `0.4665` | `0.4756` | `0.3632` | `+0.0181` / `+0.0091` | `91.42%` | `0.567` | `14,253` (`55.7%`) | `61.8%` |
-| `window_t` `nu=16, q75, g20, e0.5, hn` | `1,504,523` | `0.4591` | `0.4807` | `0.3624` | `+0.0169` / `+0.0085` | `91.74%` | `0.793` | `16,291` (`54.1%`) | `52.9%` |
-| `window_t` `nu=24, q75, g20, e0.5, hn` | `1,591,286` | `0.4486` | `0.4875` | `0.3608` | `+0.0150` / `+0.0069` | `91.89%` | `1.231` | `19,060` (`52.1%`) | `45.2%` |
-| `window_t` `nu=8, q65, g10, e0.5, hn` | `1,732,559` | `0.4393` | `0.4976` | `0.3602` | `+0.0148` / `+0.0079` | `91.42%` | `0.688` | `16,042` (`54.1%`) | `61.8%` |
-| **`window_t` `nu=12, q65, g10, e0.5, hn` (Default A)** | `1,867,350` | `0.4297` | `0.5071` | `0.3588` | `+0.0138` / `+0.0074` | `91.94%` | `1.013` | `18,942` (`52.3%`) | `50.3%` |
-| `window_t` `nu=16, q65, g10, e0.5, hn` | `1,969,589` | `0.4230` | `0.5133` | `0.3575` | `+0.0126` / `+0.0068` | `92.14%` | `1.341` | `21,017` (`50.8%`) | `45.7%` |
-| `window_t` `nu=20, q65, g10, e0.5, hn` | `2,047,492` | `0.4176` | `0.5171` | `0.3562` | `+0.0112` / `+0.0059` | `92.15%` | `1.648` | `22,531` (`49.9%`) | `42.4%` |
-| `window_t` `nu=12, q65, g10, e0.25, hn` *(exp ablation)* | `1,712,521` | `0.4336` | `0.4990` | `0.3601` | `+0.0117` / `+0.0058` | `90.51%` | `0.926` | `16,512` (`53.7%`) | `53.0%` |
-| `window_t` `nu=12, q65, g10, e0.5, seq` *(prior ablation)* | `1,645,218` | `0.4479` | `0.4922` | `0.3601` | `+0.0138` / `+0.0078` | `91.51%` | `0.910` | `17,224` (`53.4%`) | `54.0%` |
-| `window_t` `nu=8, q60, g5, e0.5, hn` | `2,215,873` | `0.4084` | `0.5269` | `0.3577` | `+0.0133` / `+0.0072` | `92.29%` | `1.487` | `26,910` (`47.4%`) | `43.7%` |
-| **`window_t` `nu=12, q60, g5, e0.5, hn` (Option C)** | `2,378,090` | `0.4016` | `0.5340` | `0.3559` | `+0.0123` / `+0.0068` | `92.58%` | `1.964` | `29,648` (`46.1%`) | `39.3%` |
-| `window_t` `nu=16, q60, g5, e0.5, hn` | `2,489,644` | `0.3961` | `0.5381` | `0.3542` | `+0.0099` / `+0.0049` | `92.65%` | `2.393` | `31,452` (`45.2%`) | `35.7%` |
-| `window_t` length-scaled `nu=0.5*L, q75` *(rejected)* | `1,179,389` | `0.4821` | `0.4347` | `0.3562` | `+0.0082` / `-0.0001` | `81.53%` | `0.211` | `3,270` (`62.5%`) | `90.0%` |
-| `window_t` length-scaled `nu=1.0*L, q75` *(rejected)* | `1,230,878` | `0.4658` | `0.4366` | `0.3529` | `+0.0019` / `-0.0066` | `80.14%` | `0.411` | `5,955` (`58.4%`) | `83.2%` |
+| Configuration | K562 Prec. | K562 Rec. | K562 F1 | K562 Frag. | K562 Shuf/kb | HepG2 Prec. | HepG2 Rec. | HepG2 F1 | HepG2 Frag. | HepG2 Shuf/kb |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| TF-MoDISco PWM (FIMO, seq-only) | `0.138` | `0.568` | `0.203` | `62.8%` | — | `0.150` | `0.442` | `0.194` | `62.0%` | — |
+| Fi-NeMo (`λ = 0.7`) | `0.218` | `0.509` | `0.245` | `13.3%` | — | `0.255` | `0.409` | `0.218` | `13.1%` | — |
+| **`v0.4.0` default (`window_t`, `ν = 12`)** | `0.299` | `0.434` | **`0.286`** | **`2.3%`** | `0.93` | `0.357` | `0.312` | **`0.251`** | `1.7%` | `1.12` |
+| `−` amplitude floor (`--min-alpha 0`) | `0.267` | **`0.459`** | `0.272` | `2.4%` | `0.93` | `0.318` | **`0.338`** | `0.237` | `1.7%` | `1.12` |
+| `−` `window_t` (`gaussian_bayes`) | `0.250` | `0.449` | `0.264` | `3.1%` | **`5.77`** (`6.2×↑`) | `0.312` | `0.334` | `0.253` | `2.5%` | **`6.00`** (`5.4×↑`) |
+| `−` two-state background (`single`) | `0.298` | `0.434` | `0.285` | **`2.3%`** | `0.94` | `0.357` | `0.312` | `0.251` | `1.7%` | `1.10` |
+| `−` sequence (`--seq-weight 0`) | `0.307` | `0.425` | `0.285` | **`2.3%`** | `0.84` | `0.363` | `0.305` | `0.248` | **`1.6%`** | `0.97` |
+| `−` half-normal / `γ = 0.5` | `0.312` | `0.430` | `0.287` | **`2.3%`** | `0.90` | `0.364` | `0.308` | `0.246` | **`1.6%`** | `1.05` |
+| `v0.2` legacy (`q75, g15`) | `0.317` | `0.416` | `0.281` | `2.5%` | `1.81` | `0.365` | `0.310` | `0.245` | `2.0%` | `2.86` |
 
-</details>
-
-### 1.2 Per-Dataset Internal QC & Production Decode Speed (All 5 Full Datasets, 16 CPUs)
-
-Steady-state production `ViterbiDecoder.annotate_batch` decode time on 16 CPUs (AMD EPYC, warm JIT, compact 2-D `projected` batch).
-
-| Dataset (Peaks, States) | Config | Decode `--no-posteriors` | Decode `--posteriors` | Hits/pk | SeqRec | $R^2_\text{proj}$ | CWM cos | Shuf FPR/kb |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ATAC counts** (`269,718`, `K=120`) | `v0.2.0` (`gaussian_bayes`) | — | — | `2.84` | `93.09%` | `0.5578` | `0.9954` | `1.803` |
-| | **`v0.3.0` Default (A: `q65, g10`)** | **`34.5s`** (`7.8k/s`) | **`113.5s`** (`2.4k/s`) | `6.27` | `91.41%` | **`0.5913`** | `0.9827` | **`1.136`** |
-| | Option B (`q75, g20`) | **`28.0s`** (`9.6k/s`) | **`83.9s`** (`3.2k/s`) | `3.82` | `91.26%` | `0.5642` | `0.9935` | **`0.546`** |
-| | Option C (`q60, g5`) | **`46.7s`** (`5.8k/s`) | **`151.7s`** (`1.8k/s`) | `8.77` | `91.39%` | **`0.6122`** | `0.9721` | `2.379` |
-| **DNase counts** (`210,783`, `K=82`) | `v0.2.0` (`gaussian_bayes`) | — | — | `4.05` | `93.55%` | `0.6964` | `0.9936` | `2.912` |
-| | **`v0.3.0` Default (A: `q65, g10`)** | **`15.4s`** (`13.7k/s`) | **`56.8s`** (`3.7k/s`) | `5.50` | `93.51%` | **`0.6977`** | `0.9909` | **`1.015`** |
-| | Option B (`q75, g20`) | **`12.7s`** (`16.7k/s`) | **`46.5s`** (`4.5k/s`) | `4.79` | `93.35%` | `0.6913` | `0.9936` | **`0.646`** |
-| | Option C (`q60, g5`) | **`22.6s`** (`9.3k/s`) | **`75.6s`** (`2.8k/s`) | `6.64` | **`93.66%`** | **`0.7058`** | `0.9861` | **`1.902`** |
-| **PRO-cap count** (`56,129`, `K=44`) | `v0.2.0` (`gaussian_bayes`) | — | — | `4.75` | `96.81%` | `0.6100` | `0.9988` | `2.739` |
-| | **`v0.3.0` Default (A: `q65, g10`)** | **`6.6s`** (`8.5k/s`) | **`15.3s`** (`3.7k/s`) | `7.04` | `95.29%` | **`0.6299`** | `0.9976` | **`1.518`** |
-| | Option B (`q75, g20`) | **`4.4s`** (`12.7k/s`) | **`15.8s`** (`3.6k/s`) | `5.79` | `95.23%` | `0.6184` | `0.9984` | **`0.786`** |
-| | Option C (`q60, g5`) | **`6.8s`** (`8.2k/s`) | **`21.1s`** (`2.7k/s`) | `7.89` | `95.44%` | **`0.6361`** | `0.9967` | `2.777` |
-| **PRO-cap profile** (`56,129`, `K=76`) | `v0.2.0` (`gaussian_bayes`) | — | — | `3.70` | `88.95%` | `0.4745` | `0.9939` | `2.694` |
-| | **`v0.3.0` Default (A: `q65, g10`)** | **`5.3s`** (`10.5k/s`) | **`14.1s`** (`4.0k/s`) | `3.70` | `87.46%` | `0.3844` | **`0.9974`** | **`1.288`** |
-| | Option B (`q75, g20`) | **`5.9s`** (`9.5k/s`) | **`13.3s`** (`4.2k/s`) | `3.23` | `86.63%` | `0.3669` | **`0.9976`** | **`0.800`** |
-| | Option C (`q60, g5`) | **`8.4s`** (`6.7k/s`) | **`17.3s`** (`3.2k/s`) | `4.62` | `88.37%` | `0.4133` | **`0.9970`** | **`2.463`** |
-| **CTCF ChIP** (`45,913`, `K=6`) | `v0.2.0` (`gaussian_bayes`) | — | — | `1.66` | `88.25%` | `0.7552` | `0.9948` | `1.439` |
-| | **`v0.3.0` Default (A: `q65, g10`)** | **`0.77s`** (`59.5k/s`) | **`1.54s`** (`29.8k/s`) | `1.33` | **`92.04%`** | `0.7484` | **`0.9971`** | **`0.125`** (`11.5×↓`) |
-| | Option B (`q75, g20`) | **`0.71s`** (`64.8k/s`) | **`2.03s`** (`22.6k/s`) | `1.27` | **`90.61%`** | `0.7479` | **`0.9970`** | **`0.064`** (`22.5×↓`) |
-| | Option C (`q60, g5`) | **`1.54s`** (`29.8k/s`) | **`1.90s`** (`24.2k/s`) | `1.49` | **`94.03%`** | `0.7494` | **`0.9974`** | **`0.331`** (`4.3×↓`) |
+> **Takeaways:** Replacing `window_t` with shared-variance `gaussian_bayes` inflates shuffled-null FPR **`5.4–6.2×`** and drops ChIP precision `4.5–4.9 pp`. Enforcing `--min-alpha 0.25` lifts ChIP precision **`+3.2–3.9 pp`** and F1 **`+1.4 pp`** while speeding up CPU decoding **`2.1–2.3×`** via tighter Stage-0 bounds.
 
 ---
 
-## 2. Orthogonal Biological Benchmarks vs. Fi-NeMo (`v0.3.0`)
+## 2. Pan-ENCODE PRO-cap Core Promoter Syntax (`147` Datasets, `94` Biosamples)
 
-### 2.1 Per-Assay ChIP-seq Performance (All-Calls & Matched Top-`N`)
+Across all 147 quality-passing non-perturbation ENCODE PRO-cap datasets (`8.62M` peaks × 2 heads = `17.25M` windows; median wall time `27.7s` profile and `29.7s` count on 16 CPUs), unsupervised out-of-the-box `hmmmph v0.4.0` was compared directly against the atlas's post-processed **Fi-NeMo filtered** calls (after dedensification and confidence filtering):
 
-Compared against exact-coordinate-deduplicated Fi-NeMo (`λ = 0.7`, ranked by both `hit_coefficient` and `hit_correlation`) on 100% of peaks:
+- **Canonical 28 bp `TATA → Inr` spacing (`89` datasets with `≥ 20` pairs within `80 bp`):** `hmmmph` beats both Fi-NeMo unique and Fi-NeMo filtered on **88/89 datasets (98.9%)**, raising mean canonical 25–35 bp spacing **`2.7–3.2×`** (`47.0%` default / `55.8%` at `P(any) >= 0.8` vs. `17.6%` Fi-NeMo filtered) and sharpening the 1-bp 28 bp peak-to-background SNR **`9.3–14.2×`** (`21.5×` / `32.6×` vs. `2.3×`).
+- **K562 hit-centered metaplots:** `17–21×` sharper 1-bp PRO-cap 5'-end TSS peak at `+28 bp` downstream of TATA, `4.3–4.9×` sharper spike at `0 bp` on CA-Inr, **`3.9–5.0×`** higher orthogonal K562 TBP ChIP-seq signal on TATA (`10.22` vs. `2.03` center FC), and **`4.2×`** higher YY1 ChIP-seq (`98.2` vs. `23.2`, exceeding matched top-`N` Fi-NeMo `94.4`).
+- **Count-head promoter TFs (`SP1`, `NFY`, `NRF1`, `CREB`, `ETS`, `YY1`; `n = 799` pairs):** `hmmmph` beats Fi-NeMo filtered on **798/799 (99.9%)** pairs in 1-bp PRO-cap TSS precision, wins **780/799 (97.6%)** at Fi-NeMo's matched top-`N` budget by `coef` (**147/147** on both `SP1` and `NFY`; `99.6%` by `corr`), achieves **`1.4–2.2×`** higher canonical TSS precision on method-exclusive calls across all 147 datasets, beats both Fi-NeMo filtered and matched top-`N` in K562 ChIP-seq on **6/6** count TFs (**`1.4–4.0×`** on exclusive calls), and cuts adjacent (`≤ 5 bp`) self-fragmentation **`1.7–4.8×`**.
 
-| Assay (TFs) | Caller / Config | TF Hits | All-Calls Prec (`wins`) | Rec | F1 | Matched `@N` (`coef` / `corr`) | AUPRC (`α` / `llr`; `wins vs corr`) |
-| --- | --- | ---: | :---: | ---: | ---: | :---: | :---: |
-| **K562 ATAC** (11) | Fi-NeMo (`λ=0.7`, all calls) | `1,680,878` | `0.3453` | `0.6002` | `0.3314` | — | `0.4728` / `0.4922` *(coef / corr)* |
-| | `v0.2.0` (`gaussian_bayes`) | `412,724` | `0.4645` (`11/11`) | `0.4634` | `0.3688` | `0.4538` / `0.4840` | `0.6148` / `0.6197` (`11/11`) |
-| | **`v0.3.0` Default (A)** | **`764,764`** | **`0.3931` (`10/11`)** | **`0.5351`** | `0.3472` | `0.3899` / `0.4056` | `0.5638` / **`0.5660` (`11/11`)** |
-| | ↳ Default + `P(any) >= 0.8` | `574,392` | **`0.4317` (`11/11`)** | `0.4998` | `0.3571` | `0.4218` / `0.4459` | `0.5957` / **`0.5955` (`11/11`)** |
-| | Option B (`q75, g20`) | `488,098` | **`0.4509` (`11/11`)** | `0.4837` | `0.3660` | `0.4365` / `0.4642` | `0.6107` / **`0.6153` (`11/11`)** |
-| | Option C (`q60, g5`) | `1,091,020` | `0.3613` (`7/11`) | **`0.5743`** | `0.3368` | `0.3647` / `0.3721` | `0.5289` / `0.5297` (`10/11`) |
-| **K562 DNase** (11) | Fi-NeMo (`λ=0.7`, all calls) | `1,540,513` | `0.2981` | `0.6100` | `0.3114` | — | `0.4299` / `0.4536` *(coef / corr)* |
-| | `v0.2.0` (`gaussian_bayes`) | `589,281` | `0.4236` (`10/11`) | `0.4909` | `0.3554` | `0.4101` / `0.4315` | `0.5999` / `0.6020` (`11/11`) |
-| | **`v0.3.0` Default (A)** | **`758,760`** | **`0.4025` (`10/11`)** | **`0.5168`** | `0.3459` | `0.3843` / `0.4055` | `0.5897` / **`0.5729` (`11/11`)** |
-| | ↳ Default + `P(any) >= 0.8` | `651,355` | **`0.4311` (`11/11`)** | `0.4991` | `0.3535` | `0.4118` / `0.4314` | `0.6050` / **`0.5871` (`11/11`)** |
-| | Option B (`q75, g20`) | `673,752` | **`0.4234` (`10/11`)** | `0.5033` | `0.3517` | `0.4045` / `0.4242` | `0.6019` / **`0.5848` (`11/11`)** |
-| | Option C (`q60, g5`) | `894,243` | `0.3746` (`8/11`) | **`0.5366`** | `0.3376` | `0.3613` / `0.3825` | `0.5712` / **`0.5559` (`11/11`)** |
-| **PRO-cap count** (11) | Fi-NeMo (`λ=0.7`, all calls) | `834,789` | `0.3630` | `0.6579` | `0.3888` | — | `0.5011` / `0.5043` *(coef / corr)* |
-| | `v0.2.0` (`gaussian_bayes`) | `237,487` | `0.5337` (`11/11`) | `0.4878` | `0.4077` | `0.5081` / `0.5066` | `0.6145` / `0.6168` (`9/11`) |
-| | **`v0.3.0` Default (A)** | **`338,757`** | **`0.4771` (`10/11`)** | **`0.5479`** | **`0.4246`** | `0.4541` / `0.4502` | `0.5862` / **`0.6057` (`10/11`)** |
-| | ↳ Default + `P(any) >= 0.8` | `291,687` | **`0.5046` (`11/11`)** | `0.5195` | `0.4161` | `0.4799` / `0.4747` | `0.6021` / **`0.6217` (`10/11`)** |
-| | Option B (`q75, g20`) | `278,846` | **`0.5079` (`10/11`)** | `0.5141` | `0.4162` | `0.4841` / `0.4790` | `0.6045` / **`0.6245` (`10/11`)** |
-| | Option C (`q60, g5`) | `382,808` | **`0.4614` (`10/11`)** | **`0.5711`** | **`0.4306`** | `0.4344` / `0.4303` | `0.5725` / **`0.5919` (`10/11`)** |
-| **PRO-cap profile** (2) | Fi-NeMo (`λ=0.7`, all calls) | `383,223` | `0.1817` | `0.3724` | `0.1948` | — | `0.3639` / `0.3649` *(coef / corr)* |
-| | `v0.2.0` (`gaussian_bayes`) | `7,356` | `0.4523` (`2/2`) | `0.0716` | `0.1224` | `0.4964` / `0.4345` | `0.5060` / `0.5161` (`2/2`) |
-| | **`v0.3.0` Default (A)** | `6,540` | **`0.5179` (`2/2`)** | **`0.0749`** | **`0.1295`** | `0.5210` / `0.4529` | `0.5829` / **`0.6492` (`2/2`)** |
-| | ↳ Default + `P(any) >= 0.8` | `4,562` | **`0.5785` (`2/2`)** | `0.0629` | `0.1129` | `0.5755` / `0.4976` | `0.6347` / **`0.6738` (`2/2`)** |
-| | Option B (`q75, g20`) | `5,075` | **`0.5592` (`2/2`)** | `0.0668` | `0.1187` | `0.5598` / `0.4844` | `0.6099` / **`0.6680` (`2/2`)** |
-| | Option C (`q60, g5`) | **`12,260`** | **`0.4409` (`2/2`)** | **`0.0944`** | **`0.1494`** | `0.4320` / `0.3934` | `0.5357` / **`0.6055` (`2/2`)** |
+### Opt-In `--attr-mode adaptive` on Full K562 PRO-cap (`56,129` peaks, 4-channel `.npz`)
 
-Notable per-TF recall & F1 gains from `v0.2.0` → `v0.3.0` Default (Option A) → Option C:
-- **PRO-cap count `NRF1`:** `N 8.6k → 14.5k → 18.9k`, F1 **`0.446 → 0.555 → 0.602`** (`+3–5%` over Fi-NeMo `corr`).
-- **PRO-cap count `YY1`:** `N 3.3k → 5.8k → 6.8k`, F1 **`0.230 → 0.319 → 0.338`** (`+7%` over Fi-NeMo `corr`).
-- **PRO-cap profile `YY1`:** flips from losing to Fi-NeMo (`0.694` vs `0.766`/`0.737`) to **beating both** (`0.813` vs `0.799`/`0.768`), F1 `0.162 → 0.175` (`0.201` at Option C).
-- **ATAC `NRF1` / `YY1` / `ELF1`:** `NRF1` `N 15.5k → 33.0k → 55.5k` (F1 `0.395 → 0.478 → 0.493`); `YY1` flips to beating both Fi-NeMo `coef` and `corr` (F1 `0.131 → 0.170 → 0.180`); `ELF1`/`GABPA` `N 49.5k → 137k → 243k`.
-- **Net `llr` ranking:** Under `window_t`, ranking by `llr` lifts AUPRC by `+0.020` on PRO-cap count and **`+0.066`** on PRO-cap profile (`0.649` vs `0.583`).
+When 4-channel DeepLIFT/SHAP `.npz` inputs are available, opt-in `--attr-mode adaptive` (`--short-motif-max-len 5`) gives ultra-short initiator motifs (`CA-Inr`, `TA-Inr`) 4-channel hybrid counterfactual information while preserving crisp projected scoring on `TATA` and longer TFs:
 
-<details>
-<summary>Complete per-TF breakdown across all 35 <code>(assay, TF)</code> pairs</summary>
+| Mode (K562 PRO-cap profile) | Wall Time | `TATA → Inr` `25–35 bp` (`pairs`) | `CA-Inr` 1-bp Prec. (`frag ≤ 5`) | `TA-Inr` 1-bp Prec. (`frag ≤ 5`) | `YY1` 1-bp Prec. (`frag ≤ 5`) |
+| --- | ---: | ---: | :---: | :---: | :---: |
+| Default (`--attr-mode projected`) | `9.0s` | `59.6%` (`654`) | `0.529` (`10.5%`) | `0.169` (`13.9%`) | `0.230` (`1.1%`) |
+| **Opt-in (`--attr-mode adaptive`, `L ≤ 5`)** | **`7.4s`** | **`66.0%`** (**`868`**, `+33%`) | **`0.571`** (**`6.5%`**) | **`0.431`** (**`2.8%`**, `80%↓` frag.) | `0.229` (`1.1%`) |
+| Matched top-`N` Fi-NeMo (`coef`) | — | — | `0.578` | `0.336` | `0.231` |
 
-| Assay | TF | Fi-NeMo All (`N` / `P` / `F1` / `AP_corr`) | `v0.2.0` (`N` / `P` / `F1`) | **`v0.3.0` Default A** (`N` / `P` / `F1` / `AP_llr`) | A + `occ≥0.8` (`N` / `P` / `F1`) | Option B (`N` / `P` / `F1`) | Option C (`N` / `P` / `F1`) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| ATAC | `GATA1` | `185,178` / `0.120` / `0.211` / `0.202` | `85,118` / `0.213` / `0.338` | **`118,039` / `0.169` / `0.282` / `0.322`** | `107,611` / `0.177` / `0.292` | `96,608` / `0.189` / `0.308` | `131,424` / `0.162` / `0.274` |
-| ATAC | `CTCF` | `49,243` / `0.728` / `0.716` / `0.892` | `42,851` / `0.783` / `0.716` | **`44,164` / `0.750` / `0.696` / `0.915`** | `39,645` / `0.795` / `0.701` | `39,834` / `0.799` / `0.706` | `49,506` / `0.696` / `0.678` |
-| ATAC | `SP1` | `313,734` / `0.130` / `0.229` / `0.296` | `117,209` / `0.229` / `0.364` | **`207,324` / `0.171` / `0.290` / `0.338`** | `171,955` / `0.188` / `0.313` | `151,238` / `0.202` / `0.331` | `252,406` / `0.158` / `0.271` |
-| ATAC | `JUN` | `42,112` / `0.046` / `0.076` / `0.058` | `25,747` / `0.054` / `0.084` | **`33,689` / `0.046` / `0.075` / `0.067`** | `31,239` / `0.048` / `0.077` | `29,579` / `0.049` / `0.079` | `36,545` / `0.044` / `0.073` |
-| ATAC | `ELF1` | `463,643` / `0.098` / `0.176` / `0.175` | `49,506` / `0.199` / `0.294` | **`137,204` / `0.129` / `0.219` / `0.322`** | `81,995` / `0.163` / `0.263` | `60,507` / `0.190` / `0.292` | `243,930` / `0.112` / `0.197` |
-| ATAC | `GABPA` | `463,643` / `0.190` / `0.314` / `0.288` | `49,506` / `0.363` / `0.447` | **`137,204` / `0.247` / `0.373` / `0.470`** | `81,995` / `0.299` / `0.414` | `60,507` / `0.340` / `0.441` | `243,930` / `0.219` / `0.348` |
-| ATAC | `NFYA` | `16,459` / `0.490` / `0.517` / `0.691` | `10,805` / `0.599` / `0.533` | **`13,578` / `0.547` / `0.534` / `0.745`** | `12,391` / `0.575` / `0.539` | `11,763` / `0.592` / `0.543` | `15,185` / `0.512` / `0.523` |
-| ATAC | `NRF1` | `64,297` / `0.459` / `0.507` / `0.678` | `15,533` / `0.594` / `0.395` | **`32,930` / `0.491` / `0.478` / `0.732`** | `19,164` / `0.591` / `0.444` | `16,357` / `0.625` / `0.429` | `55,295` / `0.427` / `0.493` |
-| ATAC | `CREB1` | `73,851` / `0.170` / `0.251` / `0.369` | `11,700` / `0.395` / `0.301` | **`34,661` / `0.214` / `0.269` / `0.484`** | `23,066` / `0.269` / `0.290` | `16,367` / `0.328` / `0.302` | `56,244` / `0.172` / `0.248` |
-| ATAC | `ZNF143` | `2,577` / `0.813` / `0.452` / `0.915` | `2,358` / `0.861` / `0.453` | **`2,527` / `0.785` / `0.433` / `0.919`** | `2,364` / `0.827` / `0.437` | `2,437` / `0.828` / `0.443` | `2,551` / `0.750` / `0.420` |
-| ATAC | `YY1` | `6,141` / `0.555` / `0.196` / `0.851` | `2,391` / `0.819` / `0.131` | **`3,444` / `0.775` / `0.170` / `0.911`** | `2,967` / `0.817` / `0.157` | `2,901` / `0.818` / `0.154` | `4,004` / `0.722` / `0.180` |
-| DNase | `GATA1` | `249,635` / `0.111` / `0.198` / `0.154` | `150,560` / `0.158` / `0.267` | **`180,175` / `0.139` / `0.240` / `0.248`** | `163,317` / `0.146` / `0.251` | `164,893` / `0.145` / `0.249` | `202,472` / `0.131` / `0.229` |
-| DNase | `CTCF` | `57,154` / `0.733` / `0.757` / `0.901` | `58,607` / `0.733` / `0.752` | **`55,577` / `0.746` / `0.758` / `0.931`** | `50,449` / `0.794` / `0.774` | `52,487` / `0.777` / `0.771` | `61,381` / `0.693` / `0.733` |
-| DNase | `SP1` | `366,383` / `0.111` / `0.199` / `0.260` | `189,710` / `0.167` / `0.283` | **`271,447` / `0.139` / `0.242` / `0.291`** | `228,748` / `0.152` / `0.261` | `238,965` / `0.148` / `0.256` | `319,634` / `0.129` / `0.227` |
-| DNase | `JUN` | `66,274` / `0.033` / `0.058` / `0.040` | `47,175` / `0.036` / `0.062` | **`55,373` / `0.033` / `0.058` / `0.048`** | `51,649` / `0.034` / `0.059` | `52,347` / `0.034` / `0.059` | `59,394` / `0.032` / `0.057` |
-| DNase | `ELF1` | `232,074` / `0.090` / `0.162` / `0.228` | `45,022` / `0.234` / `0.336` | **`64,367` / `0.195` / `0.301` / `0.389`** | `50,370` / `0.219` / `0.324` | `53,538` / `0.212` / `0.317` | `83,778` / `0.174` / `0.279` |
-| DNase | `GABPA` | `232,074` / `0.180` / `0.294` / `0.347` | `45,022` / `0.396` / `0.468` | **`64,367` / `0.338` / `0.440` / `0.558`** | `50,370` / `0.374` / `0.458` | `53,538` / `0.364` / `0.453` | `83,778` / `0.307` / `0.422` |
-| DNase | `NFYA` | `20,639` / `0.407` / `0.472` / `0.608` | `15,259` / `0.472` / `0.493` | **`17,333` / `0.456` / `0.495` / `0.689`** | `15,774` / `0.482` / `0.505` | `16,077` / `0.478` / `0.504` | `19,373` / `0.424` / `0.480` |
-| DNase | `NRF1` | `60,891` / `0.433` / `0.482` / `0.701` | `9,844` / `0.697` / `0.339` | **`10,405` / `0.726` / `0.369` / `0.906`** | `9,551` / `0.750` / `0.358` | `9,457` / `0.753` / `0.356` | `12,109` / `0.680` / `0.384` |
-| DNase | `CREB1` | `231,840` / `0.089` / `0.156` / `0.236` | `21,996` / `0.329` / `0.334` | **`32,604` / `0.253` / `0.305` / `0.448`** | `25,092` / `0.284` / `0.311` | `26,047` / `0.280` / `0.311` | `44,127` / `0.224` / `0.296` |
-| DNase | `ZNF143` | `2,436` / `0.842` / `0.445` / `0.941` | `2,430` / `0.826` / `0.438` | **`2,456` / `0.817` / `0.435` / `0.949`** | `2,329` / `0.849` / `0.437` | `2,390` / `0.838` / `0.438` | `2,549` / `0.783` / `0.430` |
-| DNase | `YY1` | `21,113` / `0.251` / `0.203` / `0.573` | `3,656` / `0.611` / `0.138` | **`4,656` / `0.586` / `0.162` / `0.845`** | `3,706` / `0.656` / `0.150` | `4,013` / `0.630` / `0.154` | `5,648` / `0.543` / `0.176` |
-| PRO-cap cnt | `SP1` | `187,732` / `0.220` / `0.358` / `0.298` | `69,655` / `0.295` / `0.443` | **`101,450` / `0.278` / `0.430` / `0.314`** | `89,237` / `0.285` / `0.436` | `85,298` / `0.287` / `0.437` | `109,879` / `0.280` / `0.433` |
-| PRO-cap cnt | `ELF1` | `187,001` / `0.199` / `0.331` / `0.307` | `44,504` / `0.300` / `0.434` | **`63,507` / `0.272` / `0.413` / `0.427`** | `53,906` / `0.282` / `0.421` | `51,431` / `0.286` / `0.424` | `72,532` / `0.269` / `0.412` |
-| PRO-cap cnt | `GABPA` | `187,001` / `0.385` / `0.551` / `0.490` | `44,504` / `0.531` / `0.649` | **`63,507` / `0.489` / `0.631` / `0.628`** | `53,906` / `0.504` / `0.637` | `51,431` / `0.509` / `0.638` | `72,532` / `0.483` / `0.631` |
-| PRO-cap cnt | `GATA1` | `84,339` / `0.111` / `0.197` / `0.229` | `27,814` / `0.238` / `0.362` | **`36,466` / `0.207` / `0.329` / `0.360`** | `33,494` / `0.214` / `0.336` | `31,844` / `0.219` / `0.342` | `40,012` / `0.200` / `0.321` |
-| PRO-cap cnt | `NFYA` | `40,571` / `0.260` / `0.386` / `0.518` | `12,959` / `0.506` / `0.542` | **`16,292` / `0.455` / `0.523` / `0.623`** | `14,717` / `0.476` / `0.530` | `14,265` / `0.482` / `0.533` | `18,224` / `0.432` / `0.515` |
-| PRO-cap cnt | `NRF1` | `43,525` / `0.607` / `0.624` / `0.763` | `8,553` / `0.860` / `0.446` | **`14,505` / `0.789` / `0.555` / `0.901`** | `10,900` / `0.828` / `0.501` | `10,368` / `0.840` / `0.491` | `18,916` / `0.762` / `0.601` |
-| PRO-cap cnt | `JUN` | `30,341` / `0.084` / `0.138` / `0.104` | `10,393` / `0.104` / `0.133` | **`12,804` / `0.099` / `0.136` / `0.127`** | `11,686` / `0.101` / `0.134` | `11,171` / `0.101` / `0.133` | `14,095` / `0.097` / `0.136` |
-| PRO-cap cnt | `CREB1` | `43,503` / `0.306` / `0.404` / `0.451` | `10,238` / `0.516` / `0.399` | **`15,725` / `0.452` / `0.433` / `0.587`** | `12,394` / `0.482` / `0.417` | `11,616` / `0.493` / `0.413` | `19,670` / `0.437` / `0.454` |
-| PRO-cap cnt | `CTCF` | `11,366` / `0.441` / `0.429` / `0.718` | `3,963` / `0.749` / `0.392` | **`6,731` / `0.604` / `0.443` / `0.852`** | `4,963` / `0.701` / `0.429` | `5,057` / `0.695` / `0.430` | `8,251` / `0.544` / `0.443` |
-| PRO-cap cnt | `ZNF143` | `1,721` / `0.894` / `0.449` / `0.976` | `1,628` / `0.931` / `0.454` | **`1,938` / `0.857` / `0.459` / `0.971`** | `1,769` / `0.897` / `0.452` | `1,831` / `0.889` / `0.459` | `1,884` / `0.858` / `0.453` |
-| PRO-cap cnt | `YY1` | `17,689` / `0.487` / `0.410` / `0.692` | `3,276` / `0.842` / `0.230` | **`5,832` / `0.746` / `0.319` / `0.873`** | `4,715` / `0.780` / `0.284` | `4,534` / `0.787` / `0.279` | `6,813` / `0.712` / `0.338` |
-| PRO-cap prof | `TBP` | `365,811` / `0.080` / `0.139` / `0.087` | `4,667` / `0.211` / `0.083` | **`4,108` / `0.223` / `0.084` / `0.361`** | `2,692` / `0.268` / `0.073` | `3,003` / `0.258` / `0.076` | `8,991` / `0.151` / `0.098` |
-| PRO-cap prof | `YY1` | `17,412` / `0.283` / `0.251` / `0.643` | `2,689` / `0.694` / `0.162` | **`2,432` / `0.813` / `0.175` / `0.938`** | `1,870` / `0.889` / `0.153` | `2,072` / `0.860` / `0.161` | `3,269` / `0.731` / `0.201` |
-
-</details>
-
-<details>
-<summary>Pinned GRCh38 ENCODE K562 TF ChIP-seq ground-truth accessions (12 TFs)</summary>
-
-| TF | Experiment | IDR Peaks | Fold-Change Signal |
-| --- | --- | --- | --- |
-| `CREB1` | [`ENCSR000BSO`](https://www.encodeproject.org/experiments/ENCSR000BSO/) | `ENCFF193LLN` | `ENCFF517YHP` |
-| `CTCF` | [`ENCSR000EGM`](https://www.encodeproject.org/experiments/ENCSR000EGM/) | `ENCFF660GHM` | `ENCFF682MFJ` |
-| `ELF1` | [`ENCSR744CXJ`](https://www.encodeproject.org/experiments/ENCSR744CXJ/) | `ENCFF763MXW` | `ENCFF865RUS` |
-| `GABPA` | [`ENCSR290MUH`](https://www.encodeproject.org/experiments/ENCSR290MUH/) | `ENCFF173GUD` | `ENCFF624HFG` |
-| `GATA1` | [`ENCSR000EFT`](https://www.encodeproject.org/experiments/ENCSR000EFT/) | `ENCFF657CTC` | `ENCFF932GTA` |
-| `JUN` | [`ENCSR946WBN`](https://www.encodeproject.org/experiments/ENCSR946WBN/) | `ENCFF865UPM` | `ENCFF612EKJ` |
-| `NFYA` | [`ENCSR163VTS`](https://www.encodeproject.org/experiments/ENCSR163VTS/) | `ENCFF786CRW` | `ENCFF300EJP` |
-| `NRF1` | [`ENCSR494TDU`](https://www.encodeproject.org/experiments/ENCSR494TDU/) | `ENCFF762CYI` | `ENCFF458LDQ` |
-| `SP1` | [`ENCSR991ELG`](https://www.encodeproject.org/experiments/ENCSR991ELG/) | `ENCFF553GPK` | `ENCFF949TXJ` |
-| `TBP` | [`ENCSR000EHA`](https://www.encodeproject.org/experiments/ENCSR000EHA/) | `ENCFF609UTS` | `ENCFF727KHF` |
-| `YY1` | [`ENCSR000BMH`](https://www.encodeproject.org/experiments/ENCSR000BMH/) | `ENCFF398UQZ` | `ENCFF914XSS` |
-| `ZNF143` | [`ENCSR427WZJ`](https://www.encodeproject.org/experiments/ENCSR427WZJ/) | `ENCFF596HNP` | `ENCFF594FWL` |
-
-</details>
-
-### 2.2 Core Promoter Positioning, Self-Fragmentation & `TATA → Inr` Spacing Grammar (`K562 PRO-cap ENCSR220XSM` Profile)
-
-Evaluated against independent **GENCODE v49** annotated protein-coding/lncRNA TSSs (`336,011` unique TSSs), self-fragmentation rate (adjacent same-motif hits `≤ 5 bp` apart), and same-strand `TATA → Inr` pairs `≤ 80 bp`:
-
-| Config | `TATA` (`N` / `GC [-36,-24]` / `frag≤5`) | `CA_Inr` (`N` / `GC [-3,+3]` / `frag≤5`) | `TA_Inr` (`N` / `GC [-3,+3]` / `frag≤5`) | `YY1` (`N` / `GC [-4,+10]` / `frag≤5`) | `TATA → Inr` `25–35 bp` (`pairs`) |
-| --- | :---: | :---: | :---: | :---: | ---: |
-| Fi-NeMo (`λ=0.7`) | `365,811` / `8.0%` / `54.7%` | `293,252` / `21.3%` / `23.9%` | `170,548` / `13.6%` / `23.4%` | `17,412` / `26.4%` / `3.1%` | `16.6%` (`17.7%` filt.) |
-| `v0.2.0` (`gaussian_bayes`) | `4,667` / `39.5%` / `19.2%` | `21,594` / `50.5%` / `18.4%` | `2,473` / `41.6%` / `15.3%` | `2,689` / `44.3%` / `1.9%` | `31.3%` (`2,559`) |
-| **`v0.3.0` Default (A)** | `4,108` / `38.9%` / **`8.1%`** | `18,981` / **`52.2%`** / **`11.0%`** | `1,832` / **`50.6%`** / **`6.1%`** | `2,432` / `44.2%` / **`1.1%`** | **`50.3%`** (`1,000`) |
-| **Option B (`q75, g20`)** | `3,003` / **`41.8%`** / **`7.4%`** | `14,277` / **`55.6%`** / **`8.0%`** | `1,347` / **`53.4%`** / **`4.4%`** | `2,072` / `44.2%` / **`1.1%`** | **`61.8%`** (`651`) |
-| **Option C (`q60, g5`)** | `8,991` / `34.7%` / `11.4%` | `29,726` / `46.1%` / `16.9%` | `2,849` / `44.4%` / `7.3%` | `3,269` / `42.5%` / `1.7%` | `39.2%` (`1,785`) |
+On K562 PRO-cap count (where motifs exceed 5 bp), `--attr-mode adaptive` matches `projected` (`Δ < 0.001` across all 6 count TFs).
 
 ---
 
-## 3. Peak RSS & Out-of-Core Streaming
+## 3. End-to-End CPU Runtime & Streaming Memory (`v0.4.0` vs. Fi-NeMo on NVIDIA A100-80GB)
 
-Two-pass active-halo Forward–Backward matches dense exact posteriors to `max |ΔP| ≤ 1.7e-5` under both `window_t` and `gaussian_bayes`.
+Measured end-to-end (including I/O, calibration, decoding, and output writing) across five full K562 datasets (`1,000 bp` windows), comparing **CPU-only `hmmmph v0.4.0`** (16 AMD EPYC 9384X cores) against **GPU-accelerated Fi-NeMo v0.42** (`extract-regions` + `call-hits` on **NVIDIA A100-SXM4-80GB**):
 
-**Out-of-core streaming (`--stream-batch-size`, full-dataset end-to-end CLI on 8 CPUs, `--no-posteriors`):**
+| Dataset (ENCODE ID, Peaks, States) | `hmmmph` 16c Viterbi | `hmmmph` 16c Default (`--posteriors`) | `hmmmph` 16c Streaming (`16384`) | `hmmmph` Peak RSS (in-mem / stream) | Fi-NeMo v0.42 A100 (extract + GPU = total) | Fi-NeMo Peak RSS | Speedup (End-to-End / vs. GPU only) |
+| --- | ---: | ---: | ---: | :---: | ---: | ---: | :---: |
+| **K562 ATAC** (`ENCSR893SUD`, `269,718`, `K=120`) | `36.2s` | **`35.3s`** | `44.4s` | `3.21 GiB` / **`821 MiB`** | `282.6s + 858.9s = 1,141.4s` | `5.65 GiB` | **`32.3×`** / **`24.3×`** |
+| **K562 DNase** (`ENCSR281PSW`, `210,783`, `K=82`) | `55.7s` | **`74.0s`** | `111.1s` | `2.66 GiB` / **`782 MiB`** | `258.3s + 597.6s = 855.9s` | `3.63 GiB` | **`11.6×`** / **`8.1×`** |
+| **K562 PRO-cap count** (`ENCSR220XSM`, `56,129`, `K=44`) | `26.8s` | **`15.1s`** | `24.0s` | `863 MiB` / **`768 MiB`** | `63.4s + 153.1s = 216.6s` | `4.88 GiB` | **`14.4×`** / **`10.1×`** |
+| **K562 PRO-cap profile** (`ENCSR220XSM`, `56,129`, `K=76`) | `14.5s` | **`14.0s`** | `23.6s` | `862 MiB` / **`898 MiB`** | `62.6s + 494.6s = 557.3s` | `4.88 GiB` | **`39.8×`** / **`35.3×`** |
+| **K562 CTCF ChIP** (`ENCSR263BFL`, `45,913`, `K=6`) | `20.1s` | **`20.0s`** | `35.1s` | `883 MiB` / **`622 MiB`** | `114.9s + 38.0s = 152.9s` | `1.47 GiB` | **`7.6×`** / **`1.9×`** |
 
-| Dataset (Peaks) | Input / Mode | `--stream-batch-size` | Wall Time | Peak RSS | Output Parity |
-| --- | --- | ---: | ---: | ---: | :---: |
-| K562 ATAC counts (`269,718`) | BigWig + FASTA | `0` (default) | `45.1s` | `3,175 MiB` | ref |
-| | | `65536` | `58.6s` | `1,122 MiB` (`2.8×` lower) | **byte-identical** |
-| | | `16384` | `57.4s` | **`614 MiB`** (`5.2×` lower) | **byte-identical** |
-| K562 PRO-cap count (`56,129`) | `.npz` (`projected`) | `0` / `16384` | `14.5s` / `22.9s` | `857` / **`700 MiB`** | **byte-identical** |
-| K562 PRO-cap count (`56,129`) | `.npz` (`hybrid`) | `0` / `16384` | `22.3s` / `27.3s` | `1,422` / **`939 MiB`** | **byte-identical** |
+**Engine throughput breakdown (`K562 ATAC`, `K = 120` states, `1,000 bp` windows):**
 
-**Full-dataset `hmmmph report`** (QC evaluation + empirical Hit CWMs + `figwig` BigWig metaplots + SVG HTML + TSVs, 8 CPUs): `17–24s` (`1.4 GiB` RSS) for `56,129` PRO-cap peaks; `37–43s` for all `269,718` ATAC peaks; `80–87s` for all `210,783` DNase peaks.
+| Engine Stage | 1 CPU Core | 16 CPU Cores | Speedup vs. 1-Core Dense |
+| --- | ---: | ---: | ---: |
+| Dense unfused Viterbi DP | `189 seq/s` | — | `1.0×` |
+| Fused SGEMM + Stage-0 + PWM-before-CDF Viterbi | `2,378 seq/s` | **`15,144 seq/s`** | **`80.3×`** (`12.6×` single-core) |
+| Dense unfused Forward–Backward | `175 seq/s` | — | `1.0×` |
+| Fused Active-Halo Forward–Backward (`max \|ΔP\| ≤ 1.7e-5`) | `1,310 seq/s` | **`9,514 seq/s`** | **`54.4×`** (`7.5×` single-core) |
+
+- **Byte-identical streaming (`--stream-batch-size 16384`):** caps peak RSS to **`622–898 MiB`** across all five datasets with **0-ULP calibration parity** and **byte-for-byte identical** annotation outputs.
+- **Full-dataset `hmmmph report`** (QC evaluation + empirical Hit CWMs + `figwig` BigWig metaplots + SVG HTML + TSVs, 8 CPUs): `17–24s` (`1.4 GiB` RSS) for `56,129` PRO-cap peaks; `37–43s` for all `269,718` ATAC peaks; `80–87s` for all `210,783` DNase peaks.
+
+---
+
+<details>
+<summary>Historical <code>v0.3.0</code> K562 35-pair orthogonal ChIP-seq &amp; <code>window_t</code> hyperparameter sweep reference</summary>
+
+The full `v0.3.0` (`--min-alpha 0.0 --seq-weight 0.4`) 35-`(assay, TF)` K562 ChIP-seq sweep (`12` ENCODE K562 TFs across ATAC, DNase, PRO-cap count, and PRO-cap profile) established the `window_t` (`ν = 12`, `half_normal`, `seqlet-exponent 0.5`) operating points carried forward into `v0.4.0`:
+
+| Operating Point (`v0.3.0`, `sw=0.4`, `min_alpha=0`) | Total TF Hits (35 pairs) | All-Calls Prec (`vs. Fi-NeMo 0.327`) | All-Calls AUPRC `llr` (`vs. corr 0.477`) | Mean Rec | Mean F1 | Matched Top-`N` `ΔP` (`coef` / `corr`) | Mean Shuf `/kb` |
+| --- | ---: | :---: | :---: | ---: | ---: | :---: | ---: |
+| `v0.2.0` (`gaussian_bayes`, `q85, g20, seqlet`) | `1,246,848` | `0.4727` (`34/35`) | `0.6073` (`33/35`) | `0.4573` | `0.3627` | `+0.0131` / `+0.0009` | `2.317` |
+| `v0.3.0` Default (`q65, g10`) | `1,868,821` | `0.4296` (`32/35`) | `0.5854` (`34/35`) | `0.5071` | `0.3587` | `+0.0138` / `+0.0073` | `1.017` |
+| ↳ Default + `P(any) >= 0.8` | `1,521,996` | `0.4628` (`35/35`) | `0.6056` (`34/35`) | `0.4808` | `0.3605` | `+0.0171` / `+0.0095` | `0.525` |
+| Precision-First (`q75, g20`) | `1,445,771` | `0.4664` (`33/35`) | `0.6116` (`34/35`) | `0.4756` | `0.3632` | `+0.0179` / `+0.0090` | `0.568` |
+| High-Recall (`q60, g5`) | `2,380,331` | `0.4015` (`27/35`) | `0.5618` (`33/35`) | `0.5340` | `0.3558` | `+0.0121` / `+0.0067` | `1.970` |
+
+</details>
 
 ---
 

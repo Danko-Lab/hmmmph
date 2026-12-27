@@ -360,13 +360,13 @@ class TestParser:
         assert args.min_occupancy == 0.0
         assert args.active_bg_quantile == 65.0
         assert args.active_bg_floor_frac == 0.25
-        assert args.seq_weight == 0.4
+        assert args.seq_weight == 0.25
         assert args.seq_weight_cap_len == 10.0
         assert args.length_neutral_transitions is True
         assert args.pwm_pseudocount == 1.0
         assert args.uniform_bg_freqs is False
         assert args.min_snr == 0.05
-        assert args.min_alpha == 0.0
+        assert args.min_alpha == 0.25
         assert args.min_mean_ic == 0.4
         assert args.min_seqlet_cosine == 0.4
         assert args.min_informative_cols == 0
