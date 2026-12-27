@@ -115,6 +115,8 @@ class TestPhase2KernelExactness:
             alpha_sigma,
             0.8,
             0.6,
+            np.full(len(motifs), w_proj, dtype=np.float64),
+            np.full(len(motifs), w_hyp, dtype=np.float64),
             w_proj,
             w_hyp,
             1.0,

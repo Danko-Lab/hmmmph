@@ -412,3 +412,141 @@ def test_window_t_df_validation() -> None:
         )
     with pytest.raises(ValueError, match="hit_cosine must be in"):
         Annotation("M1", 0, 8, 1.0, 1.0, hit_cosine=1.5)
+
+
+@pytest.mark.parametrize("emission_model", ["window_t", "gaussian_bayes"])
+@pytest.mark.parametrize("bg_model", ["single", "two_state"])
+def test_adaptive_short_motif_fused_matches_reference_and_fallback(
+    emission_model: str, bg_model: str
+) -> None:
+    """``attr_mode='adaptive'`` matches reference on mixed short/long motifs and falls back."""
+    motifs_fwd = [
+        _make_motif("INR4", "CAGT", scale=1.1, n_seqlets=150),  # L=4 <= 5 -> hybrid
+        _make_motif("INR5", "TATGA", scale=1.0, n_seqlets=120),  # L=5 <= 5 -> hybrid
+        _make_motif("TATA6", "TATAAA", scale=1.0, n_seqlets=100),  # L=6 > 5 -> projected
+        _make_motif("LONG8", "ACGTACGT", scale=0.9, n_seqlets=80),  # L=8 > 5 -> projected
+    ]
+    motifs = expand_revcomp_motifs(motifs_fwd)
+    maps, batch_4ch, batch_scalar = _implant_synthetic_batch(
+        motifs_fwd, n_seqs=10, seq_len=130, seed=123
+    )
+    trans = make_trans_motif(motifs, expected_gap=10.0, prior_mode="seqlet", seqlet_exponent=0.5)
+    decoder = ViterbiDecoder(
+        motifs,
+        trans,
+        background_model=bg_model,
+        length_neutral_transitions=True,
+        seq_weight_cap_len=10.0,
+    )
+
+    kwargs = dict(
+        sigma2=0.03,
+        sigma2_bg=0.03,
+        sigma2_bg_proj=0.02,
+        sigma2_bg_quiet=0.004,
+        sigma2_bg_quiet_proj=0.003,
+        emission_model=emission_model,
+        window_t_df=12.0,
+        attr_mode="adaptive",
+        short_motif_max_len=5,
+        alpha_mu=0.0,
+        alpha_sigma=0.75,
+        seq_weight=0.25,
+        min_alpha=0.25,
+        compute_posteriors=True,
+    )
+    ref_results = [decoder.annotate(am, **kwargs) for am in maps]
+    fused_results = decoder.annotate_batch(batch_4ch, n_workers=2, chunk_size=4, **kwargs)
+
+    total_hits = 0
+    saw_short = False
+    saw_long = False
+    for ref_anns, (_, fused_anns) in zip(ref_results, fused_results):
+        assert len(fused_anns) == len(ref_anns)
+        for ra, fa in zip(ref_anns, fused_anns):
+            total_hits += 1
+            if fa.end - fa.start <= 5:
+                saw_short = True
+            else:
+                saw_long = True
+            assert (fa.motif_name, fa.strand, fa.start, fa.end) == (
+                ra.motif_name,
+                ra.strand,
+                ra.start,
+                ra.end,
+            )
+            assert math.isclose(fa.alpha, ra.alpha, rel_tol=1e-4, abs_tol=1e-4)
+            assert math.isclose(fa.log_score, ra.log_score, rel_tol=1e-4, abs_tol=1e-4)
+            assert ra.llr is not None and fa.llr is not None
+            assert math.isclose(fa.llr, ra.llr, rel_tol=1e-4, abs_tol=1e-4)
+            assert ra.hit_cosine is not None and fa.hit_cosine is not None
+            assert math.isclose(fa.hit_cosine, ra.hit_cosine, rel_tol=1e-4, abs_tol=1e-4)
+            assert ra.posterior_prob is not None and fa.posterior_prob is not None
+            assert ra.motif_occupancy is not None and fa.motif_occupancy is not None
+            assert abs(fa.posterior_prob - ra.posterior_prob) < 1e-4
+            assert abs(fa.motif_occupancy - ra.motif_occupancy) < 1e-4
+    assert total_hits > 0 and saw_short and saw_long
+
+    # Automatic fallback to projected on 1-channel scalar batch OR short_motif_max_len=0
+    proj_kwargs = dict(kwargs, attr_mode="projected")
+    proj_scalar = decoder.annotate_batch(batch_scalar, n_workers=2, chunk_size=4, **proj_kwargs)
+    adapt_scalar = decoder.annotate_batch(batch_scalar, n_workers=2, chunk_size=4, **kwargs)
+    for (_, ps), (_, ads) in zip(proj_scalar, adapt_scalar):
+        assert [(a.motif_name, a.strand, a.start, a.end) for a in ads] == [
+            (a.motif_name, a.strand, a.start, a.end) for a in ps
+        ]
+
+    proj_4ch = decoder.annotate_batch(batch_4ch, n_workers=2, chunk_size=4, **proj_kwargs)
+    adapt_l0 = decoder.annotate_batch(
+        batch_4ch, n_workers=2, chunk_size=4, **dict(kwargs, short_motif_max_len=0)
+    )
+    for (_, p4), (_, a0) in zip(proj_4ch, adapt_l0):
+        assert [(a.motif_name, a.strand, a.start, a.end) for a in a0] == [
+            (a.motif_name, a.strand, a.start, a.end) for a in p4
+        ]
+
+    # Zero-attribution invariance under adaptive mode
+    zero_batch = AttributionBatch(
+        np.zeros_like(batch_4ch.attributions),
+        packed_bases=batch_4ch.packed_bases,
+    )
+    zero_res = decoder.annotate_batch(zero_batch, n_workers=1, **kwargs)
+    assert all(len(anns) == 0 for _, anns in zero_res)
+
+
+def test_adaptive_cli_and_validation() -> None:
+    """CLI parses ``--attr-mode adaptive --short-motif-max-len`` and validates emission model."""
+    from hmmmph.cli import _build_parser
+
+    parser = _build_parser()
+    args = parser.parse_args(
+        [
+            "annotate",
+            "--motifs",
+            "m.h5",
+            "--attr",
+            "a.npz",
+            "--ohe",
+            "o.npz",
+            "--output",
+            "out.tsv",
+            "--attr-mode",
+            "adaptive",
+            "--short-motif-max-len",
+            "5",
+        ]
+    )
+    assert args.attr_mode == "adaptive"
+    assert args.short_motif_max_len == 5
+
+    motif = _make_motif("M1", "CAGT")
+    am = AttributionMap(sequence="A" * 20, attributions=np.zeros((4, 20)))
+    with pytest.raises(ValueError, match="attr_mode='adaptive'"):
+        score_matrix(
+            am,
+            [motif],
+            sigma2=0.1,
+            sigma2_bg=0.1,
+            emission_model="student_t",
+            attr_mode="adaptive",
+        )

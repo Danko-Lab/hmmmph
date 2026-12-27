@@ -4,6 +4,14 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
+## Shipped in `v0.4.0`
+
+- **Amplitude-floored `window_t` defaults (`--min-alpha 0.25 --seq-weight 0.25`)**: suppresses weak sequence-driven false positives and tightens exact Stage-0 pruning, lifting orthogonal ChIP-seq precision `+3.2–3.9 pp`, F1 `+1.4 pp`, and speeding up CPU decoding `2.1–2.3×` (`7.6–39.8×` faster end-to-end on 16 CPUs than GPU-accelerated Fi-NeMo v0.42 on NVIDIA A100-80GB in `<0.9 GiB` streaming RSS).
+- **Opt-in length-adaptive attribution mode (`--attr-mode adaptive`, `--short-motif-max-len 5`)**: recommended opt-in for PRO-cap and assays with ultra-short ($L_m \le 5$ bp) initiator motifs on 4-channel DeepLIFT/SHAP `.npz` inputs (4-channel `hybrid` for $L_m \le 5$ + `projected` for $L_m > 5$ under an exact shared projected background, with automatic zero-overhead fallback to `projected` on BigWig inputs).
+- **Pan-ENCODE validation**: validated across all 147 quality-passing ENCODE PRO-cap datasets (94 biosamples, `17.25M` windows) and 16 ENCODE GRAMMAR ChromBPNet/BPNet models across 5 Tier-1 cell lines (`2.31M` peaks, `285` orthogonal TF ChIP-seq pairs).
+
+---
+
 ## Shipped in `v0.3.0`
 
 - **Multivariate window Student-t emission (`--emission-model window_t`, default)**: exact closed-form Normal–Inverse-Gamma marginal likelihood over both positive amplitude $\alpha > 0$ and per-window noise scale (`--window-t-df 12.0`), with exact `float32` Stage-0 pruning and active-halo Forward–Backward posteriors in `fused_gb.py`. Boosts hit counts `+50%` over `v0.2.0` (`+5.0%` ChIP recall) while staying strictly above Fi-NeMo's Precision–Recall Pareto frontier and cutting shuffled-null FPR `2.3×` (`0.000/kb` zero FPR).
@@ -32,7 +40,7 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
-## Near-Term (`v0.3`)
+## Near-Term (`v0.4+`)
 - **Broader assay & model coverage**
   - Extend cross-assay and orthogonal biological validation to additional architectures and modalities beyond PRO-cap, ATAC-seq, DNase-seq, and TF ChIP-seq — including ProCapNet, ReporterNet, Cherimoya, ChIP-nexus, and RNA-binding / splicing models.
 - **Python 3.15 support**
@@ -40,7 +48,7 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 
 ---
 
-## Medium-Term (v0.3+)
+## Medium-Term (`v0.5+`)
 
 - **Additional motif input formats & curation/renaming**
   - Support loading curated motifs from MEME, JASPAR, PFM/CWM TSVs, and Fi-NeMo `motif_data.tsv` files in addition to TF-MoDISco HDF5.

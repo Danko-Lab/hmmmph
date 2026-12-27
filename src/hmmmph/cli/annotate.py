@@ -191,21 +191,22 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
     ann.add_argument(
         "--min-alpha",
         type=float,
-        default=0.0,
+        default=0.25,
         metavar="A",
         help=(
             "Minimum alpha threshold enforced inside emission scoring before Viterbi "
-            "decoding. Useful for suppressing weak positive-alpha matches."
+            "and Forward-Backward decoding. Default 0.25 suppresses low-amplitude "
+            "sequence-driven false positives; set to 0.0 to disable."
         ),
     )
     ann.add_argument(
         "--seq-weight",
         type=float,
-        default=0.4,
+        default=0.25,
         metavar="W",
         help=(
             "Weight applied to both motif and background sequence log-probabilities. "
-            "Default 0.4 balances recall, ChIP F1, and low shuffled-null FPR while "
+            "Default 0.25 balances recall, ChIP F1, and low shuffled-null FPR while "
             "preventing sequence-only false positives; set to 0.0 for attribution-only "
             "scoring or 1.0 for full PWM weight."
         ),
@@ -336,9 +337,25 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         default="projected",
         help=(
             "Attribution channel representation: 'projected' (default: OHE-masked "
-            "contrib_scores matching Fi-NeMo and compatible with --attr-bw), 'hybrid' "
-            "(projected CWM + hypothetical channels; requires --attr/--ohe), or "
-            "'hypothetical' (full 4-channel hypothetical contributions; requires --attr/--ohe)."
+            "contrib_scores matching Fi-NeMo and compatible with --attr-bw), 'adaptive' "
+            "(recommended opt-in for PRO-cap and other assays with ultra-short L <= 5 "
+            "motifs when 4-channel DeepLIFT/SHAP .npz inputs are available: uses 4-channel "
+            "hybrid scoring for motifs with length <= --short-motif-max-len and projected "
+            "for longer motifs under a shared projected background, falling back to "
+            "'projected' on 1-channel BigWig inputs), 'hybrid' (projected CWM + hypothetical "
+            "channels for all motifs; requires --attr/--ohe), or 'hypothetical' (full "
+            "4-channel hypothetical contributions; requires --attr/--ohe)."
+        ),
+    )
+    ann.add_argument(
+        "--short-motif-max-len",
+        type=int,
+        default=5,
+        metavar="BP",
+        help=(
+            "Maximum trimmed motif length (bp) scored with 4-channel hybrid attributions "
+            "under --attr-mode adaptive (default: 5; targets ultra-short elements such as "
+            "4–5 bp Initiator motifs while keeping longer motifs on projected attributions)."
         ),
     )
     ann.add_argument(
@@ -373,7 +390,7 @@ def _add_annotate_subparser(sub: argparse._SubParsersAction) -> None:
         type=float,
         default=0.5,
         metavar="W",
-        help="Projected-channel weight in (0, 1) for --attr-mode hybrid.",
+        help="Projected-channel weight in (0, 1) for --attr-mode hybrid and adaptive.",
     )
     ann.add_argument(
         "--prior-mode",
@@ -694,16 +711,21 @@ def _run_annotate(args: argparse.Namespace) -> None:
     if has_bw:
         if attr_bw is None or fasta is None:
             raise ValueError("Provide both --attr-bw and --fasta together")
-        if args.attr_mode != "projected":
+        if args.attr_mode not in ("projected", "adaptive"):
             raise ValueError(
                 "--attr-bw provides scalar observed-base attributions and only supports "
-                f"--attr-mode projected (got {args.attr_mode!r})"
+                f"--attr-mode projected or adaptive (got {args.attr_mode!r})"
             )
         if args.emission_model == "gaussian":
             raise ValueError(
                 "--attr-bw requires --emission-model window_t, gaussian_bayes, or student_t "
                 "(legacy 'gaussian' requires dense 4-channel hypothetical .npz inputs)"
             )
+    if args.attr_mode == "adaptive" and args.emission_model not in ("window_t", "gaussian_bayes"):
+        raise ValueError(
+            "--attr-mode adaptive requires --emission-model window_t or gaussian_bayes "
+            f"(got {args.emission_model!r})"
+        )
 
     if regions_npz is not None and regions_bed is not None:
         raise ValueError("Provide either --regions-npz or --regions-bed, not both")
@@ -728,7 +750,9 @@ def _run_annotate(args: argparse.Namespace) -> None:
     _log_step(verbose, f"  {len(windows)} seqlet windows.", t0)
 
     t0 = time.perf_counter()
-    use_compact_proj = args.attr_mode == "projected" and args.emission_model != "gaussian"
+    use_compact_proj = (
+        args.attr_mode == "projected" or (args.attr_mode == "adaptive" and has_bw)
+    ) and args.emission_model != "gaussian"
     stream_batch_size_arg = int(getattr(args, "stream_batch_size", 0) or 0)
     eff_batch_size = stream_batch_size_arg if stream_batch_size_arg > 0 else None
     bw_region_intervals: dict[str, tuple[str, int]] | None = None
@@ -1121,6 +1145,7 @@ def _run_annotate(args: argparse.Namespace) -> None:
                 student_t_df=args.student_t_df,
                 window_t_df=window_t_df,
                 hybrid_proj_weight=args.hybrid_proj_weight,
+                short_motif_max_len=int(getattr(args, "short_motif_max_len", 5)),
                 sigma2_bg_proj=sigma2_bg_proj,
                 sigma2_bg_quiet=sigma2_bg_quiet,
                 sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,

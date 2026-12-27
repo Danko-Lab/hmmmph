@@ -13,7 +13,7 @@ _LOG2PI = float(np.log(2.0 * np.pi))
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 
 VALID_EMISSION_MODELS = ("gaussian", "gaussian_bayes", "window_t", "student_t")
-VALID_ATTR_MODES = ("hypothetical", "projected", "hybrid")
+VALID_ATTR_MODES = ("hypothetical", "projected", "hybrid", "adaptive")
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ def _normalize_cap_len(seq_weight_cap_len: float | None) -> float | None:
 
 
 def _resolve_attr_weights(attr_mode: str, hybrid_proj_weight: float) -> tuple[float, float]:
-    """Return ``(w_proj, w_hyp)`` channel weights for *attr_mode*."""
+    """Return ``(w_proj, w_hyp)`` background channel weights for *attr_mode*."""
     if attr_mode not in VALID_ATTR_MODES:
         raise ValueError(f"attr_mode must be one of {VALID_ATTR_MODES}; got {attr_mode!r}")
     if attr_mode == "hypothetical":
@@ -67,7 +67,44 @@ def _resolve_attr_weights(attr_mode: str, hybrid_proj_weight: float) -> tuple[fl
         return 1.0, 0.0
     if not (0.0 < hybrid_proj_weight < 1.0):
         raise ValueError(f"hybrid_proj_weight must be strictly in (0, 1); got {hybrid_proj_weight}")
+    if attr_mode == "adaptive":
+        return 1.0, 0.0
     return float(hybrid_proj_weight), 1.0 - float(hybrid_proj_weight)
+
+
+def _resolve_motif_attr_weights(
+    lengths: np.ndarray,
+    attr_mode: str,
+    hybrid_proj_weight: float,
+    short_motif_max_len: int = 5,
+    *,
+    is_projected_scalar: bool = False,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Return ``(m_w_proj, m_w_hyp, bg_w_proj, bg_w_hyp)`` for uniform or ``adaptive`` modes.
+
+    In ``adaptive`` mode, the shared background uses projected attributions ``(1.0, 0.0)``
+    while motifs with ``length <= short_motif_max_len`` use 4-channel ``hybrid`` weights
+    ``(hybrid_proj_weight, 1 - hybrid_proj_weight)`` when full 4-channel attributions are
+    available (automatically falling back to ``projected`` on 1-channel inputs).
+    """
+    bg_w_proj, bg_w_hyp = _resolve_attr_weights(attr_mode, hybrid_proj_weight)
+    K = int(lengths.shape[0])
+    if attr_mode != "adaptive":
+        return (
+            np.full(K, bg_w_proj, dtype=np.float64),
+            np.full(K, bg_w_hyp, dtype=np.float64),
+            bg_w_proj,
+            bg_w_hyp,
+        )
+    if short_motif_max_len < 0:
+        raise ValueError(f"short_motif_max_len must be non-negative; got {short_motif_max_len}")
+    m_w_proj = np.ones(K, dtype=np.float64)
+    m_w_hyp = np.zeros(K, dtype=np.float64)
+    if not is_projected_scalar and short_motif_max_len > 0 and K > 0:
+        short_mask = lengths <= int(short_motif_max_len)
+        m_w_proj[short_mask] = float(hybrid_proj_weight)
+        m_w_hyp[short_mask] = 1.0 - float(hybrid_proj_weight)
+    return m_w_proj, m_w_hyp, 1.0, 0.0
 
 
 def resolve_sigma2_scales(

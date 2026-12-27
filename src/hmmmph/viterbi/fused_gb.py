@@ -17,7 +17,7 @@ from hmmmph.emission import (
     _LOG2PI,
     EmissionParams,
     _log_norm_cdf,
-    _resolve_attr_weights,
+    _resolve_motif_attr_weights,
     normalize_bg_freqs,
     precompute_gaussian_bayes_constants,
     precompute_window_t_constants,
@@ -621,8 +621,10 @@ def _fill_halo_group_lse(
     m_inv_nu_D: np.ndarray,
     m_s_prec_min_fb: np.ndarray,
     m_ip_min_fb_f32: np.ndarray,
-    w_hyp_inv_s2: float,
-    w_proj_inv_s2: float,
+    m_w_hyp_inv_s2: np.ndarray,
+    m_w_proj_inv_s2: np.ndarray,
+    bg_w_hyp_inv_s2: float,
+    bg_w_proj_inv_s2: float,
     use_window_t: bool,
     nu: float,
     seq_weight: float,
@@ -669,6 +671,8 @@ def _fill_halo_group_lse(
                 gl_row[i] = neg_inf
 
     fast_proj = use_proj and not use_hyp and not allow_negative_alpha
+    bg_use_hyp = bg_w_hyp_inv_s2 > 0.0
+    bg_use_proj = bg_w_proj_inv_s2 > 0.0
     for row_idx in range(K):
         m = sgemm_motif_order[row_idx]
         if m_valid[m] == 0:
@@ -687,6 +691,10 @@ def _fill_halo_group_lse(
         inv_nu_d = m_inv_nu_D[m]
         s_min_m = m_s_prec_min_fb[m]
         ip_min_m = m_ip_min_fb_f32[m]
+        wh_is2_m = m_w_hyp_inv_s2[m]
+        wp_is2_m = m_w_proj_inv_s2[m]
+        m_use_hyp = wh_is2_m > 0.0
+        m_use_proj = wp_is2_m > 0.0
         lt_m = log_trans_eff[m]
         stay_m = float(L) * log_bg_stay
         gl_row = group_lse[g]
@@ -706,7 +714,7 @@ def _fill_halo_group_lse(
                     ip_f32 = ip_row[col_off + start]
                     if ip_f32 <= ip_min_m:
                         continue
-                    s_prec = w_proj_inv_s2 * float(ip_f32)
+                    s_prec = wp_is2_m * float(ip_f32)
                     if s_prec <= s_min_m:
                         continue
                     alpha_map = vp * (s_prec + mu_it2)
@@ -722,7 +730,7 @@ def _fill_halo_group_lse(
                     thresh = ref_fb - fb_margin
 
                     sq_proj_win = cs_proj[start + L] - cs_proj[start]
-                    q0 = w_proj_inv_s2 * sq_proj_win
+                    q0 = wp_is2_m * sq_proj_win
                     if use_window_t:
                         if q0 < 0.0:
                             q0 = 0.0
@@ -763,12 +771,12 @@ def _fill_halo_group_lse(
             else:
                 for start in range(r_s, r_e):
                     c_pos = col_off + start
-                    ih = float(ih_all[row_idx, c_pos]) if use_hyp else 0.0
-                    ip = float(ip_all[row_idx, c_pos]) if use_proj else 0.0
+                    ih = float(ih_all[row_idx, c_pos]) if m_use_hyp else 0.0
+                    ip = float(ip_all[row_idx, c_pos]) if m_use_proj else 0.0
                     if not allow_negative_alpha:
-                        if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0):
+                        if (m_use_hyp and ih <= 0.0) or (m_use_proj and ip <= 0.0):
                             continue
-                    s_prec = w_hyp_inv_s2 * ih + w_proj_inv_s2 * ip
+                    s_prec = wh_is2_m * ih + wp_is2_m * ip
                     if s_prec <= s_min_m:
                         continue
                     alpha_map = vp * (s_prec + mu_it2)
@@ -783,21 +791,33 @@ def _fill_halo_group_lse(
                         ref_fb = gl_cur
                     thresh = ref_fb - fb_margin
 
-                    sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if use_hyp else 0.0
-                    sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if use_proj else 0.0
-                    q0 = w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win
+                    sq_hyp_win = (
+                        (cs_hyp[start + L] - cs_hyp[start]) if (m_use_hyp or bg_use_hyp) else 0.0
+                    )
+                    sq_proj_win = (
+                        (cs_proj[start + L] - cs_proj[start])
+                        if (m_use_proj or bg_use_proj)
+                        else 0.0
+                    )
+                    bg_q0 = bg_w_hyp_inv_s2 * sq_hyp_win + bg_w_proj_inv_s2 * sq_proj_win
                     if use_window_t:
+                        q0 = wh_is2_m * sq_hyp_win + wp_is2_m * sq_proj_win
                         if q0 < 0.0:
                             q0 = 0.0
                         q1 = q0 + mu2_it2 - alpha_map * alpha_map * inv_vp
                         if q1 < 0.0:
                             q1 = 0.0
                         attr_ub = (
-                            bg_nw - 0.5 * q0 + p_const - half_nu_d * math.log((nu + q1) / (nu + q0))
+                            bg_nw
+                            - 0.5 * bg_q0
+                            + p_const
+                            - half_nu_d * math.log((nu + q1) / (nu + q0))
                         )
                     else:
                         q1 = 0.0
-                        attr_ub = bg_nw - 0.5 * q0 + p_const + 0.5 * alpha_map * alpha_map * inv_vp
+                        attr_ub = (
+                            bg_nw - 0.5 * bg_q0 + p_const + 0.5 * alpha_map * alpha_map * inv_vp
+                        )
                     if attr_ub + lt_m <= thresh:
                         continue
 
@@ -857,10 +877,12 @@ def _viterbi_minibatch_gb(
     m_ip_min_f32: np.ndarray,
     m_s_prec_min_fb: np.ndarray,
     m_ip_min_fb_f32: np.ndarray,
-    w_hyp: float,
-    w_proj: float,
-    w_hyp_inv_s2: float,
-    w_proj_inv_s2: float,
+    m_w_hyp: np.ndarray,
+    m_w_proj: np.ndarray,
+    m_w_hyp_inv_s2: np.ndarray,
+    m_w_proj_inv_s2: np.ndarray,
+    bg_w_hyp_inv_s2: float,
+    bg_w_proj_inv_s2: float,
     use_window_t: bool,
     nu: float,
     seq_weight: float,
@@ -945,6 +967,8 @@ def _viterbi_minibatch_gb(
 
     log_bg_stay = log_aa if two_state_bg else log_stay
     fast_proj = use_proj and not use_hyp and not allow_negative_alpha
+    bg_use_hyp = bg_w_hyp_inv_s2 > 0.0
+    bg_use_proj = bg_w_proj_inv_s2 > 0.0
     halo_radius = max_L + _FB_HALO_PAD
 
     for bi in range(n_batch):
@@ -997,7 +1021,7 @@ def _viterbi_minibatch_gb(
                 m_inv_nu_D,
                 m_s_prec_min,
                 m_ip_min_f32,
-                w_proj_inv_s2,
+                bg_w_proj_inv_s2,
                 nu,
                 seq_weight,
                 use_seq,
@@ -1028,7 +1052,7 @@ def _viterbi_minibatch_gb(
                 m_mu_inv_tau2,
                 m_s_prec_min,
                 m_ip_min_f32,
-                w_proj_inv_s2,
+                bg_w_proj_inv_s2,
                 seq_weight,
                 use_seq,
                 min_alpha,
@@ -1057,6 +1081,10 @@ def _viterbi_minibatch_gb(
                 half_nu_d = m_half_nu_D[m]
                 inv_nu_d = m_inv_nu_D[m]
                 s_min_m = m_s_prec_min[m]
+                wh_is2_m = m_w_hyp_inv_s2[m]
+                wp_is2_m = m_w_proj_inv_s2[m]
+                m_use_hyp = wh_is2_m > 0.0
+                m_use_proj = wp_is2_m > 0.0
                 lt_m = log_trans_eff[m]
                 gb_v_row = group_best_val[g]
                 gb_r_row = group_best_raw[g]
@@ -1066,12 +1094,12 @@ def _viterbi_minibatch_gb(
 
                 for start in range(n_valid):
                     c_pos = col_off + start
-                    ih = float(ih_all[row_idx, c_pos]) if use_hyp else 0.0
-                    ip = float(ip_all[row_idx, c_pos]) if use_proj else 0.0
+                    ih = float(ih_all[row_idx, c_pos]) if m_use_hyp else 0.0
+                    ip = float(ip_all[row_idx, c_pos]) if m_use_proj else 0.0
                     if not allow_negative_alpha:
-                        if (use_hyp and ih <= 0.0) or (use_proj and ip <= 0.0):
+                        if (m_use_hyp and ih <= 0.0) or (m_use_proj and ip <= 0.0):
                             continue
-                    s_prec = w_hyp_inv_s2 * ih + w_proj_inv_s2 * ip
+                    s_prec = wh_is2_m * ih + wp_is2_m * ip
                     if s_prec <= s_min_m:
                         continue
                     alpha_map = vp * (s_prec + mu_it2)
@@ -1080,21 +1108,33 @@ def _viterbi_minibatch_gb(
                     if min_alpha > 0.0 and alpha_map < min_alpha:
                         continue
 
-                    sq_hyp_win = (cs_hyp[start + L] - cs_hyp[start]) if use_hyp else 0.0
-                    sq_proj_win = (cs_proj[start + L] - cs_proj[start]) if use_proj else 0.0
-                    q0 = w_hyp_inv_s2 * sq_hyp_win + w_proj_inv_s2 * sq_proj_win
+                    sq_hyp_win = (
+                        (cs_hyp[start + L] - cs_hyp[start]) if (m_use_hyp or bg_use_hyp) else 0.0
+                    )
+                    sq_proj_win = (
+                        (cs_proj[start + L] - cs_proj[start])
+                        if (m_use_proj or bg_use_proj)
+                        else 0.0
+                    )
+                    bg_q0 = bg_w_hyp_inv_s2 * sq_hyp_win + bg_w_proj_inv_s2 * sq_proj_win
                     if use_window_t:
+                        q0 = wh_is2_m * sq_hyp_win + wp_is2_m * sq_proj_win
                         if q0 < 0.0:
                             q0 = 0.0
                         q1 = q0 + mu2_it2 - alpha_map * alpha_map * inv_vp
                         if q1 < 0.0:
                             q1 = 0.0
                         attr_ub = (
-                            bg_nw - 0.5 * q0 + p_const - half_nu_d * math.log((nu + q1) / (nu + q0))
+                            bg_nw
+                            - 0.5 * bg_q0
+                            + p_const
+                            - half_nu_d * math.log((nu + q1) / (nu + q0))
                         )
                     else:
                         q1 = 0.0
-                        attr_ub = bg_nw - 0.5 * q0 + p_const + 0.5 * alpha_map * alpha_map * inv_vp
+                        attr_ub = (
+                            bg_nw - 0.5 * bg_q0 + p_const + 0.5 * alpha_map * alpha_map * inv_vp
+                        )
                     cur_best = gb_v_row[start]
                     if attr_ub + lt_m <= cur_best:
                         continue
@@ -1222,8 +1262,10 @@ def _viterbi_minibatch_gb(
                 m_inv_nu_D,
                 m_s_prec_min_fb,
                 m_ip_min_fb_f32,
-                w_hyp_inv_s2,
-                w_proj_inv_s2,
+                m_w_hyp_inv_s2,
+                m_w_proj_inv_s2,
+                bg_w_hyp_inv_s2,
+                bg_w_proj_inv_s2,
                 use_window_t,
                 nu,
                 seq_weight,
@@ -1348,7 +1390,9 @@ def _viterbi_minibatch_gb(
             r_idx = motif_to_sgemm_row[m_hit]
             c_pos = col_off + st
             cos_val = 0.0
-            if use_proj:
+            w_p_hit = m_w_proj[m_hit]
+            w_h_hit = m_w_hyp[m_hit]
+            if w_p_hit > 0.0:
                 sq_p = cs_proj[en] - cs_proj[st]
                 denom_p = math.sqrt(sq_p) * m_sqrt_c[m_hit] if sq_p > 0.0 else 0.0
                 if denom_p > 0.0:
@@ -1357,8 +1401,8 @@ def _viterbi_minibatch_gb(
                         cos_p = 1.0
                     elif cos_p < -1.0:
                         cos_p = -1.0
-                    cos_val += w_proj * cos_p
-            if use_hyp:
+                    cos_val += w_p_hit * cos_p
+            if w_h_hit > 0.0:
                 sq_h = cs_hyp[en] - cs_hyp[st]
                 denom_h = math.sqrt(sq_h) * m_sqrt_f[m_hit] if sq_h > 0.0 else 0.0
                 if denom_h > 0.0:
@@ -1367,7 +1411,7 @@ def _viterbi_minibatch_gb(
                         cos_h = 1.0
                     elif cos_h < -1.0:
                         cos_h = -1.0
-                    cos_val += w_hyp * cos_h
+                    cos_val += w_h_hit * cos_h
             out_cos[n_total_hits] = cos_val
 
             if compute_posteriors:
@@ -1421,6 +1465,7 @@ def annotate_batch_gaussian_bayes(
     compute_posteriors: bool = False,
     emission_model: str = "gaussian_bayes",
     window_t_df: float = 12.0,
+    short_motif_max_len: int = 5,
 ) -> list[tuple[str, list[Annotation]]]:
     """Run the fused zero-GIL ``gaussian_bayes`` / ``window_t`` minibatch SGEMM + Viterbi path."""
     use_window_t = emission_model == "window_t"
@@ -1433,7 +1478,14 @@ def annotate_batch_gaussian_bayes(
     n_seqs = batch.n_sequences
     allow_neg = not filter_negative_alpha
 
-    w_proj, w_hyp = _resolve_attr_weights(attr_mode, hybrid_proj_weight)
+    is_scalar_proj = batch.is_projected_scalar
+    m_w_proj, m_w_hyp, bg_w_proj, bg_w_hyp = _resolve_motif_attr_weights(
+        params.lengths,
+        attr_mode,
+        hybrid_proj_weight,
+        short_motif_max_len,
+        is_projected_scalar=is_scalar_proj,
+    )
     bg_arr = normalize_bg_freqs(bg_freqs)
     bg_log_freqs = np.log(np.clip(bg_arr, 1e-9, 1.0))
     ep = resolve_emission_params(motifs, cached_emission_params, bg_arr, pwm_pseudocount, cap_len)
@@ -1446,30 +1498,32 @@ def annotate_batch_gaussian_bayes(
     log_trans_eff = log_trans_active if two_state_bg else params.log_trans
 
     attrs_arr = batch.attributions
-    is_scalar_proj = batch.is_projected_scalar
     packed_arr = batch.packed_bases
     G = params.unique_lengths.shape[0]
     n_buckets = ep.sgemm_bucket_L.shape[0]
     max_L = int(ep.sgemm_bucket_L[n_buckets - 1]) if n_buckets > 0 else 0
-    use_hyp = w_hyp > 0.0
-    use_proj = w_proj > 0.0
+    use_hyp = bool(bg_w_hyp > 0.0 or np.any(m_w_hyp > 0.0))
+    use_proj = bool(bg_w_proj > 0.0 or np.any(m_w_proj > 0.0))
     use_seq = seq_weight > 0.0
     if is_scalar_proj and use_hyp:
-        raise ValueError("Compact 2-D scalar AttributionBatch only supports attr_mode='projected'")
+        raise ValueError(
+            "Compact 2-D scalar AttributionBatch only supports attr_mode='projected' or 'adaptive'"
+        )
 
-    w_hyp_inv_s2 = w_hyp / s2_hyp
-    w_proj_inv_s2 = w_proj / s2_proj
-    bg_const_active = w_hyp * (-1.5 * (_LOG2PI + math.log(s2_hyp))) + w_proj * (
+    bg_w_hyp_inv_s2 = bg_w_hyp / s2_hyp
+    bg_w_proj_inv_s2 = bg_w_proj / s2_proj
+    bg_const_active = bg_w_hyp * (-1.5 * (_LOG2PI + math.log(s2_hyp))) + bg_w_proj * (
         -0.5 * (_LOG2PI + math.log(s2_proj))
     )
-    w_hyp_inv_s2_q = w_hyp / s2_quiet_hyp
-    w_proj_inv_s2_q = w_proj / s2_quiet_proj
-    bg_const_quiet = w_hyp * (-1.5 * (_LOG2PI + math.log(s2_quiet_hyp))) + w_proj * (
+    bg_w_hyp_inv_s2_q = bg_w_hyp / s2_quiet_hyp
+    bg_w_proj_inv_s2_q = bg_w_proj / s2_quiet_proj
+    bg_const_quiet = bg_w_hyp * (-1.5 * (_LOG2PI + math.log(s2_quiet_hyp))) + bg_w_proj * (
         -0.5 * (_LOG2PI + math.log(s2_quiet_proj))
     )
 
-    dof_per_pos = 3.0 * w_hyp + 1.0 * w_proj
-    d_win_arr = dof_per_pos * params.lengths.astype(np.float64)
+    m_w_hyp_inv_s2 = m_w_hyp / s2_hyp
+    m_w_proj_inv_s2 = m_w_proj / s2_proj
+    d_win_arr = (3.0 * m_w_hyp + 1.0 * m_w_proj) * params.lengths.astype(np.float64)
     m_half_nu_D = 0.5 * (nu + d_win_arr)
     m_inv_nu_D = 1.0 / (nu + d_win_arr)
 
@@ -1482,7 +1536,7 @@ def annotate_batch_gaussian_bayes(
             m_mu2_inv_tau2,
             m_valid,
         ) = precompute_window_t_constants(
-            ep, mu_arr, sig_arr, w_hyp_inv_s2, w_proj_inv_s2, use_hyp, use_proj
+            ep, mu_arr, sig_arr, m_w_hyp_inv_s2, m_w_proj_inv_s2, use_hyp, use_proj
         )
         m_inv_sqrt_v_post = np.sqrt(np.maximum(m_inv_v_post, 0.0))
     else:
@@ -1494,7 +1548,7 @@ def annotate_batch_gaussian_bayes(
             m_mu_inv_tau2,
             m_valid,
         ) = precompute_gaussian_bayes_constants(
-            ep, mu_arr, sig_arr, w_hyp_inv_s2, w_proj_inv_s2, use_hyp, use_proj
+            ep, mu_arr, sig_arr, m_w_hyp_inv_s2, m_w_proj_inv_s2, use_hyp, use_proj
         )
         m_mu2_inv_tau2 = np.zeros(K, dtype=np.float64)
 
@@ -1566,15 +1620,17 @@ def annotate_batch_gaussian_bayes(
                     s_min_fb = max(s_min_fb, s_bg_fb - 1e-7)
             m_s_prec_min_fb[m] = s_min_fb
 
-            if use_proj and not use_hyp and w_proj_inv_s2 > 0.0:
+            if use_proj and not use_hyp and bg_w_proj_inv_s2 > 0.0:
                 if s_min > 0.0:
-                    m_ip_min_f32[m] = np.float32(min((s_min / w_proj_inv_s2) * (1.0 - 1e-6), 1e38))
+                    m_ip_min_f32[m] = np.float32(
+                        min((s_min / bg_w_proj_inv_s2) * (1.0 - 1e-6), 1e38)
+                    )
                 if s_min_fb > 0.0:
                     m_ip_min_fb_f32[m] = np.float32(
-                        min((s_min_fb / w_proj_inv_s2) * (1.0 - 1e-6), 1e38)
+                        min((s_min_fb / bg_w_proj_inv_s2) * (1.0 - 1e-6), 1e38)
                     )
 
-    bucket_specs: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
+    bucket_specs: list[tuple[int, int, int, np.ndarray, np.ndarray, bool, bool]] = []
     for b_idx in range(n_buckets):
         k0 = int(ep.sgemm_bucket_k_offsets[b_idx])
         k1 = int(ep.sgemm_bucket_k_offsets[b_idx + 1])
@@ -1584,7 +1640,10 @@ def annotate_batch_gaussian_bayes(
         w1 = int(ep.sgemm_bucket_w_offsets[b_idx + 1])
         W_h = ep.sgemm_W_hyp[w0:w1].reshape((K_b, D_b))
         W_p = ep.sgemm_W_proj[w0:w1].reshape((K_b, D_b))
-        bucket_specs.append((k0, k1, D_b, W_h, W_p))
+        b_motifs = ep.sgemm_motif_order[k0:k1]
+        b_has_hyp = bool(use_hyp and np.any(m_w_hyp[b_motifs] > 0.0))
+        b_has_proj = bool(use_proj and np.any(m_w_proj[b_motifs] > 0.0))
+        bucket_specs.append((k0, k1, D_b, W_h, W_p, b_has_hyp, b_has_proj))
 
     mb_size = 8
     tls_mb = threading.local()
@@ -1630,9 +1689,9 @@ def annotate_batch_gaussian_bayes(
                     B,
                     max_L,
                     bg_log_freqs,
-                    w_proj_inv_s2,
+                    bg_w_proj_inv_s2,
                     bg_const_active,
-                    w_proj_inv_s2_q,
+                    bg_w_proj_inv_s2_q,
                     bg_const_quiet,
                     float(seq_weight),
                     use_seq,
@@ -1652,11 +1711,11 @@ def annotate_batch_gaussian_bayes(
                     B,
                     max_L,
                     bg_log_freqs,
-                    w_hyp_inv_s2,
-                    w_proj_inv_s2,
+                    bg_w_hyp_inv_s2,
+                    bg_w_proj_inv_s2,
                     bg_const_active,
-                    w_hyp_inv_s2_q,
-                    w_proj_inv_s2_q,
+                    bg_w_hyp_inv_s2_q,
+                    bg_w_proj_inv_s2_q,
                     bg_const_quiet,
                     float(seq_weight),
                     use_hyp,
@@ -1674,10 +1733,10 @@ def annotate_batch_gaussian_bayes(
                     bufs.p_pad,
                 )
 
-            for k0, k1, D_b, W_h, W_p in bucket_specs:
-                if use_hyp:
+            for k0, k1, D_b, W_h, W_p, b_has_hyp, b_has_proj in bucket_specs:
+                if b_has_hyp:
                     np.matmul(W_h, X_h[:D_b], out=ih_v[k0:k1])
-                if use_proj:
+                if b_has_proj:
                     np.matmul(W_p, X_p[:D_b], out=ip_v[k0:k1])
 
             (
@@ -1725,10 +1784,12 @@ def annotate_batch_gaussian_bayes(
                 m_ip_min_f32,
                 m_s_prec_min_fb,
                 m_ip_min_fb_f32,
-                w_hyp,
-                w_proj,
-                w_hyp_inv_s2,
-                w_proj_inv_s2,
+                m_w_hyp,
+                m_w_proj,
+                m_w_hyp_inv_s2,
+                m_w_proj_inv_s2,
+                bg_w_hyp_inv_s2,
+                bg_w_proj_inv_s2,
                 use_window_t,
                 nu,
                 float(seq_weight),

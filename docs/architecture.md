@@ -54,7 +54,7 @@ src/hmmmph/
 - **`AttributionMap`**: single-sequence container (`sequence: str`, `attributions: (4, N)`).
 - **`AttributionBatch`**: contiguous dataset container for batch decoding:
   - `packed_bases`: 2-bit byte-packed DNA (4 bases/byte; ~14 MiB for 56k × 1 kb).
-  - `attributions`: `float32` array shaped `(M, N)` in compact scalar `projected` mode (default, including `--attr-bw`), or `(M, 4, N)` in dense `hybrid`/`hypothetical` mode.
+  - `attributions`: `float32` array shaped `(M, N)` in compact scalar `projected` mode (default, including `--attr-bw` and `adaptive` when no motifs have $L_m \le$ `--short-motif-max-len`), or `(M, 4, N)` in dense `adaptive` (with short motifs), `hybrid`, or `hypothetical` mode.
   - Streamed directly from `.npz` or BigWigs without materializing uncropped arrays or Python strings.
 - **`Annotation` / `GenomicHit` / `SeqletInterval`**: half-open `[start, end)` motif hits (`motif_name`, `strand`, `alpha`, `log_score`, optional `llr`, `hit_cosine`, `posterior_prob`, and `motif_occupancy`), genomic projections, and TF-MoDISco seqlet intervals.
 
@@ -78,7 +78,7 @@ For both the default `window_t` and `gaussian_bayes` emission models, `ViterbiDe
 
 ### Stage-0 Pruning, Branch-and-Bound & Sparsity-Guarded Viterbi
 
-- **Stage-0 pruning:** precomputed per-motif background-stay lower bounds (`m_s_prec_min`, `m_ip_min_f32`) eliminate 91–99% of candidate windows with one `float32` comparison and no runtime mode branches.
+- **Stage-0 pruning:** precomputed per-motif background-stay lower bounds (`m_s_prec_min`, `m_ip_min_f32`) combined with `--min-alpha 0.25` eliminate 91–99% of candidate windows with one `float32` comparison and no runtime mode branches. In `--attr-mode adaptive`, per-motif `(m_w_proj, m_w_hyp)` weights score $L_m \le 5$ motifs with 4-channel `hybrid` attributions and $L_m > 5$ motifs with `projected` attributions under a shared projected background, preserving exact Viterbi and active-halo Forward–Backward parity (and auto-falling back to the scalar `projected` path whenever all motifs exceed `short_motif_max_len` or on BigWig inputs).
 - **PWM-before-CDF bound:** because smoothed motif log-PWMs satisfy $\log p_m \le 0$ and $\log \Phi(z) \le 0$, evaluating the cheap PWM sum before transcendental `_log_norm_cdf` (`erfc`) skips ~70% of remaining CDF evaluations with exact Viterbi parity (within `float32` rounding).
 - **Sparsity-guarded DP:** 1-byte `has_motif_end` guards in `_dp_single_grouped` and `_dp_two_state_grouped` skip length-group scans on >95% of positions with zero ending motifs.
 

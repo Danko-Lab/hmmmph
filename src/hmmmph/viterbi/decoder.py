@@ -13,7 +13,7 @@ import numpy as np
 from hmmmph.emission import (
     EmissionParams,
     _normalize_cap_len,
-    _resolve_attr_weights,
+    _resolve_motif_attr_weights,
     make_emission_params,
     score_matrix,
     score_matrix_arrays,
@@ -368,24 +368,24 @@ class ViterbiDecoder:
         attr_4ch: np.ndarray,
         base_idx: np.ndarray,
         ep: EmissionParams,
-        w_proj: float,
-        w_hyp: float,
+        m_w_proj: np.ndarray,
+        m_w_hyp: np.ndarray,
     ) -> list[Annotation]:
         """Populate exact ``hit_cosine`` on each decoded annotation."""
         if not anns:
             return anns
-        use_proj = w_proj > 0.0
-        use_hyp = w_hyp > 0.0
         idx_map = self._motif_index_by_key
         for ann in anns:
             m_i = idx_map.get((ann.motif_name, ann.strand))
             if m_i is None:
                 continue
+            w_p = float(m_w_proj[m_i])
+            w_h = float(m_w_hyp[m_i])
             st = ann.start
             en = ann.end
             L = en - st
             cos_val = 0.0
-            if use_proj:
+            if w_p > 0.0:
                 b_win = base_idx[st:en]
                 pos_win = np.arange(L, dtype=np.intp)
                 obs_win = attr_4ch[b_win, st + pos_win].astype(np.float64, copy=False)
@@ -395,8 +395,8 @@ class ViterbiDecoder:
                 denom_p = math.sqrt(sq_p * c_sq) if (sq_p > 0.0 and c_sq > 0.0) else 0.0
                 if denom_p > 0.0:
                     cos_p = float(np.dot(obs_win, tmpl_win)) / denom_p
-                    cos_val += w_proj * max(-1.0, min(1.0, cos_p))
-            if use_hyp:
+                    cos_val += w_p * max(-1.0, min(1.0, cos_p))
+            if w_h > 0.0:
                 a_win = attr_4ch[:, st:en].astype(np.float64, copy=False)
                 t_win = ep.templates[m_i, :, :L]
                 sq_h = float(np.sum(a_win * a_win))
@@ -404,7 +404,7 @@ class ViterbiDecoder:
                 denom_h = math.sqrt(sq_h * f_sq) if (sq_h > 0.0 and f_sq > 0.0) else 0.0
                 if denom_h > 0.0:
                     cos_h = float(np.sum(a_win * t_win)) / denom_h
-                    cos_val += w_hyp * max(-1.0, min(1.0, cos_h))
+                    cos_val += w_h * max(-1.0, min(1.0, cos_h))
             ann.hit_cosine = cos_val
         return anns
 
@@ -427,6 +427,7 @@ class ViterbiDecoder:
         student_t_df: float = 4.0,
         window_t_df: float = 12.0,
         hybrid_proj_weight: float = 0.5,
+        short_motif_max_len: int = 5,
         sigma2_bg_proj: float | None = None,
         sigma2_bg_quiet: float | None = None,
         sigma2_bg_quiet_proj: float | None = None,
@@ -452,10 +453,12 @@ class ViterbiDecoder:
                 progress_cb(n_seqs)
             return [(sid, []) for sid in seq_ids]
 
-        if batch.is_projected_scalar and (attr_mode != "projected" or emission_model == "gaussian"):
+        if batch.is_projected_scalar and (
+            attr_mode not in ("projected", "adaptive") or emission_model == "gaussian"
+        ):
             raise ValueError(
                 "Compact 2-D scalar AttributionBatch only supports attr_mode='projected' "
-                "with emission_model='window_t', 'gaussian_bayes', or 'student_t'"
+                "or 'adaptive' with emission_model='window_t', 'gaussian_bayes', or 'student_t'"
             )
 
         two_state_bg = self.background_model == "two_state"
@@ -490,15 +493,22 @@ class ViterbiDecoder:
                 compute_posteriors=compute_posteriors,
                 emission_model=emission_model,
                 window_t_df=window_t_df,
+                short_motif_max_len=short_motif_max_len,
             )
 
         N = batch.seq_len
         n_bg_rows = 2 if two_state_bg else 1
         allow_neg = not filter_negative_alpha
-        w_proj, w_hyp = (
-            (0.0, 1.0)
+        m_w_proj, m_w_hyp = (
+            (np.zeros(K, dtype=np.float64), np.ones(K, dtype=np.float64))
             if emission_model == "gaussian"
-            else _resolve_attr_weights(attr_mode, hybrid_proj_weight)
+            else _resolve_motif_attr_weights(
+                self.params.lengths,
+                attr_mode,
+                hybrid_proj_weight,
+                short_motif_max_len,
+                is_projected_scalar=batch.is_projected_scalar,
+            )[:2]
         )
         tls = threading.local()
 
@@ -541,6 +551,7 @@ class ViterbiDecoder:
                     student_t_df=student_t_df,
                     window_t_df=window_t_df,
                     hybrid_proj_weight=hybrid_proj_weight,
+                    short_motif_max_len=short_motif_max_len,
                     sigma2_bg_proj=sigma2_bg_proj,
                     two_state_bg=two_state_bg,
                     sigma2_bg_quiet=sigma2_bg_quiet,
@@ -555,7 +566,7 @@ class ViterbiDecoder:
                 if min_alpha > 0.0:
                     anns = [a for a in anns if a.alpha >= min_alpha]
                 self._attach_hit_cosine(
-                    anns, row_4ch, base_buf, self.emission_params, w_proj, w_hyp
+                    anns, row_4ch, base_buf, self.emission_params, m_w_proj, m_w_hyp
                 )
                 out.append((seq_ids[idx], anns))
             return out
@@ -581,6 +592,7 @@ class ViterbiDecoder:
         student_t_df: float = 4.0,
         window_t_df: float = 12.0,
         hybrid_proj_weight: float = 0.5,
+        short_motif_max_len: int = 5,
         sigma2_bg_proj: float | None = None,
         sigma2_bg_quiet: float | None = None,
         sigma2_bg_quiet_proj: float | None = None,
@@ -608,6 +620,7 @@ class ViterbiDecoder:
                 student_t_df=student_t_df,
                 window_t_df=window_t_df,
                 hybrid_proj_weight=hybrid_proj_weight,
+                short_motif_max_len=short_motif_max_len,
                 sigma2_bg_proj=sigma2_bg_proj,
                 sigma2_bg_quiet=sigma2_bg_quiet,
                 sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,
@@ -639,6 +652,7 @@ class ViterbiDecoder:
         student_t_df: float = 4.0,
         window_t_df: float = 12.0,
         hybrid_proj_weight: float = 0.5,
+        short_motif_max_len: int = 5,
         sigma2_bg_proj: float | None = None,
         sigma2_bg_quiet: float | None = None,
         sigma2_bg_quiet_proj: float | None = None,
@@ -670,6 +684,7 @@ class ViterbiDecoder:
             student_t_df=student_t_df,
             window_t_df=window_t_df,
             hybrid_proj_weight=hybrid_proj_weight,
+            short_motif_max_len=short_motif_max_len,
             sigma2_bg_proj=sigma2_bg_proj,
             two_state_bg=(self.background_model == "two_state"),
             sigma2_bg_quiet=sigma2_bg_quiet,
@@ -680,18 +695,21 @@ class ViterbiDecoder:
             anns = [a for a in anns if a.alpha > 0]
         if min_alpha > 0.0:
             anns = [a for a in anns if a.alpha >= min_alpha]
-        w_proj, w_hyp = (
-            (0.0, 1.0)
+        K = len(self.motifs)
+        m_w_proj, m_w_hyp = (
+            (np.zeros(K, dtype=np.float64), np.ones(K, dtype=np.float64))
             if emission_model == "gaussian"
-            else _resolve_attr_weights(attr_mode, hybrid_proj_weight)
+            else _resolve_motif_attr_weights(
+                self.params.lengths, attr_mode, hybrid_proj_weight, short_motif_max_len
+            )[:2]
         )
         self._attach_hit_cosine(
             anns,
             attr_map.attributions,
             attr_map.base_indices(),
             self.emission_params,
-            w_proj,
-            w_hyp,
+            m_w_proj,
+            m_w_hyp,
         )
         return anns
 
@@ -733,6 +751,7 @@ def annotate(
     student_t_df: float = 4.0,
     window_t_df: float = 12.0,
     hybrid_proj_weight: float = 0.5,
+    short_motif_max_len: int = 5,
     sigma2_bg_proj: float | None = None,
     sigma2_bg_quiet: float | None = None,
     sigma2_bg_quiet_proj: float | None = None,
@@ -772,6 +791,7 @@ def annotate(
         student_t_df=student_t_df,
         window_t_df=window_t_df,
         hybrid_proj_weight=hybrid_proj_weight,
+        short_motif_max_len=short_motif_max_len,
         sigma2_bg_proj=sigma2_bg_proj,
         sigma2_bg_quiet=sigma2_bg_quiet,
         sigma2_bg_quiet_proj=sigma2_bg_quiet_proj,

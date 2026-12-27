@@ -34,18 +34,20 @@ hmmmph annotate \
 
 ### Common Options & Alternatives
 
-| Goal | Flags to Add | Tradeoff vs. `v0.3.0` Default |
+| Goal | Flags to Add | Tradeoff vs. `v0.4.0` Default |
 | --- | --- | --- |
-| **Default (Balanced Sweet Spot)** | *(none: `--emission-model window_t --window-t-df 12 --active-bg-quantile 65 --expected-gap 10 --seqlet-exponent 0.5 --alpha-prior half_normal --seq-weight 0.4 --posteriors`)* | Calls `+50%` more hits than `v0.2.0` (`+5.0%` ChIP recall) while staying strictly above Fi-NeMo's Pareto frontier and slashing shuffled-null FPR `2.3×` (`0.000/kb` zero FPR). |
+| **Default (Balanced Sweet Spot)** | *(none: `--emission-model window_t --window-t-df 12 --active-bg-quantile 65 --expected-gap 10 --seqlet-exponent 0.5 --alpha-prior half_normal --min-alpha 0.25 --seq-weight 0.25 --posteriors`)* | Suppresses low-amplitude sequence-driven false positives, stays strictly above Fi-NeMo's Pareto frontier with higher ChIP-seq F1 and AUPRC, and guarantees `0.000/kb` zero-attribution FPR. |
 | **Precision-First alternative (Option B)** | `--active-bg-quantile 75 --expected-gap 20` | Highest ChIP F1, widest Pareto margin over Fi-NeMo, `4.1×` lower shuffled-null FPR than `v0.2.0`, and sharpest `TATA → Inr` canonical spacing (`61.8%`); calls fewer weak/short hits. |
 | **High-Recall / Fi-NeMo-Scale alternative (Option C)** | `--active-bg-quantile 60 --expected-gap 5` | Calls `~1.9×` `v0.2.0` hit count (`+7.7%` ChIP recall, highest seqlet recall `92.6%`) while remaining strictly above Fi-NeMo's Pareto frontier and below `v0.2.0` shuffled FPR; pair with post-hoc `posterior_prob`/`llr` filtering when strict precision is needed. |
 | **Filter for precision / clean motif ID** | `--min-posterior 0.5` *(or filter post-hoc)* | Drops ambiguous/weak hits; sharpens ChIP precision and canonical promoter positioning. |
 | **Filter while keeping palindromes/paralogs** | `--min-occupancy 0.8` *(or filter post-hoc)* | Retains split-mass sites (`NRF1`, `CREB1`, `ELF1`/`GABPA`) while dropping background noise. |
 | **Fastest Viterbi only** | `--no-posteriors` | Skips Forward–Backward (`~2×` faster end-to-end; omits posterior columns while keeping `llr` and `hit_cosine`). |
-| **Dense hypothetical `.npz`** | `--attr-mode hybrid` | Combines projected + 4-channel hypothetical attributions to maximize hypothetical $R^2$ (requires dense `.npz`). |
-| **Low-RAM genome-scale runs** | `--stream-batch-size 16384` | Byte-identical output with up to 5.2× lower peak RSS (~614 MiB on 270k × 1 kb ATAC-seq). |
+| **PRO-cap / short motifs ($L \le 5$ bp) on 4-ch `.npz`** | `--attr-mode adaptive` | **Recommended opt-in** for assays with ultra-short initiator motifs (`CA-Inr`, `TA-Inr`): scores $L_m \le 5$ motifs with 4-channel `hybrid` attributions and longer motifs with `projected` under an exact shared projected background (auto-falls back to `projected` on BigWig inputs). |
+| **Dense hypothetical `.npz`** | `--attr-mode hybrid` | Combines projected + 4-channel hypothetical attributions across all motifs to maximize hypothetical $R^2$ (requires dense `.npz`). |
+| **Low-RAM genome-scale runs** | `--stream-batch-size 16384` | Byte-identical output with up to 5.2× lower peak RSS (`622–898 MiB` across K562 ATAC/DNase/PRO-cap/CTCF). |
 | **Drop low-SNR repeats** | `--min-snr 0.25` | Excludes weak repeat elements (e.g., Alu) while keeping core TFs. |
-| **Reproduce `v0.2.0` calls** | `--emission-model gaussian_bayes --active-bg-quantile 85 --expected-gap 20 --seqlet-exponent 1.0 --alpha-prior seqlet` | Matches `v0.2.0` shared-variance Gaussian Bayes defaults. |
+| **Reproduce `v0.3.0` calls** | `--min-alpha 0.0 --seq-weight 0.4` | Matches `v0.3.0` `window_t` defaults (without the amplitude floor). |
+| **Reproduce `v0.2.0` calls** | `--emission-model gaussian_bayes --active-bg-quantile 85 --expected-gap 20 --seqlet-exponent 1.0 --alpha-prior seqlet --min-alpha 0.0 --seq-weight 0.4` | Matches `v0.2.0` shared-variance Gaussian Bayes defaults. |
 
 ### Required Inputs & Output
 
@@ -56,7 +58,7 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--motifs MOTIFS_H5` | TF-MoDISco HDF5 file (`pos_patterns`, `neg_patterns`). |
 | `--attr ATTR_NPZ` | Attribution maps `.npz`, shape `(n, 4, N)` (pair with `--ohe`). |
 | `--ohe OHE_NPZ` | One-hot encoded sequences `.npz`, shape `(n, 4, N)` (`A, C, G, T`; pair with `--attr`). |
-| `--attr-bw ATTR_BW` | Scalar contribution BigWig (pair with `--fasta` + regions; requires `--attr-mode projected`). |
+| `--attr-bw ATTR_BW` | Scalar contribution BigWig (pair with `--fasta` + regions; supports `--attr-mode projected` or `adaptive` with automatic projected fallback). |
 | `--fasta GENOME_FA` | Reference genome FASTA (uses `<fasta>.fai` when present). |
 | `--output OUT_TSV` | Output annotation TSV (plain or `.tsv.gz`). |
 
@@ -95,7 +97,8 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | --- | --- | --- |
 | `--emission-model` | `window_t` | `window_t` (multivariate window Student-t marginalizing $\alpha > 0$ and window noise scale), `gaussian_bayes`, `student_t`, or `gaussian` (legacy). |
 | `--window-t-df NU` | `12.0` | Degrees of freedom ($\nu > 0$) for `--emission-model window_t` (lower penalizes low-cosine outliers harder; $\nu \to \infty$ approaches `gaussian_bayes`). |
-| `--attr-mode` | `projected` | `projected` (observed-base `contrib_scores`), `hybrid` (`--hybrid-proj-weight 0.5`), or `hypothetical`. |
+| `--attr-mode` | `projected` | `projected` (default: observed-base `contrib_scores`), `adaptive` (**recommended opt-in for PRO-cap and other assays with ultra-short $L \le 5$ motifs** when 4-channel DeepLIFT/SHAP `.npz` inputs are available: uses 4-channel `hybrid` for $L_m \le \text{short-motif-max-len}$ and `projected` for longer motifs under a shared projected background, falling back to `projected` on BigWig inputs), `hybrid` (`--hybrid-proj-weight 0.5`), or `hypothetical`. |
+| `--short-motif-max-len BP` | `5` | Maximum trimmed motif length (bp) scored with 4-channel hybrid attributions under `--attr-mode adaptive`. |
 | `--alpha-prior` | `half_normal` | `half_normal` (zero-centered half-normal with seqlet RMS scale) or `seqlet` (truncated normal at seqlet median $\mu_m$). |
 | `--background-model` | `two_state` | `two_state` (`bg_quiet` + sticky `bg_active`) or `single`. |
 | `--active-bg-quantile Q` | `65.0` | Background variance quantile calibrating `bg_active` (raise e.g. `75` for precision-first; lower e.g. `60` for high-recall). |
@@ -106,11 +109,11 @@ Provide `--motifs`, `--output`, and **either** `--attr` + `--ohe` **or** `--attr
 | `--seqlet-exponent EXP` | `0.5` | Exponent on smoothed seqlet counts under `--prior-mode seqlet` (`0.5` sublinear rebalancing; `1.0` linear). |
 | `--expected-gap BP` | `10.0` | Expected background bp between motif hits (sets transition mass `1 / expected_gap`; `20` for precision-first, `5` for high-recall). |
 | `--length-neutral-transitions` | enabled | Compensate background self-transition cost across motif lengths (`--no-...` disables). |
-| `--seq-weight W` | `0.4` | Weight on sequence log-likelihood ratio vs. attribution log-likelihood. |
+| `--seq-weight W` | `0.25` | Weight on sequence log-likelihood ratio vs. attribution log-likelihood. |
 | `--seq-weight-cap-len BP` | `10.0` | Cap sequence LLR scaling above `BP` (`0` disables). |
 | `--pwm-pseudocount C` | `1.0` | Dirichlet pseudocount for PWM smoothing. |
 | `--uniform-bg-freqs` | `False` | Use uniform `0.25` base frequencies instead of empirical `--ohe` frequencies. |
-| `--min-alpha A` | `0.0` | Minimum allowed amplitude inside emission scoring. |
+| `--min-alpha A` | `0.25` | Minimum allowed amplitude inside emission scoring (`0.0` disables). |
 | `--keep-negative-alpha` | `False` | Allow $\alpha \le 0$ placements during decoding. |
 | `--sigma2-floor-frac F` | `1.0` | Legacy `--emission-model gaussian` variance floor relative to `sigma2_bg`. |
 | `--decode-cwm-trim-threshold F` | `0.3` | Trim motif flanks to CWM/contrib support before filtering & decoding (`0.0` disables). |
