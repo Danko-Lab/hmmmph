@@ -74,23 +74,31 @@ Every `hmmmph` `window_t` configuration guarantees exact **`0.000/kb`** zero-att
 
 ## 2. Pan-ENCODE PRO-cap Core Promoter Syntax (`147` Datasets, `94` Biosamples)
 
-Across all 147 quality-passing non-perturbation ENCODE PRO-cap datasets (`8.62M` peaks × 2 heads = `17.25M` windows; median wall time `27.7s` profile and `29.7s` count on 16 CPUs), unsupervised out-of-the-box `hmmmph v0.4.0` was compared directly against the atlas's post-processed **Fi-NeMo filtered** calls (after dedensification and confidence filtering):
+Across all 147 quality-passing non-perturbation ENCODE PRO-cap datasets (`8.62M` peaks × 2 heads = `17.25M` windows), unsupervised `hmmmph v0.4.0` (`--attr-mode adaptive`, `L ≤ 5`, median wall time `35.1s` profile and `35.5s` count on 16 CPUs; vs. `27.7s` / `29.7s` in default `projected` mode) was compared directly against the atlas's post-processed **Fi-NeMo filtered** calls (after dedensification and confidence filtering):
 
-- **Canonical 28 bp `TATA → Inr` spacing (`89` datasets with `≥ 20` pairs within `80 bp`):** `hmmmph` beats both Fi-NeMo unique and Fi-NeMo filtered on **88/89 datasets (98.9%)**, raising mean canonical 25–35 bp spacing **`2.7–3.2×`** (`47.0%` default / `55.8%` at `P(any) >= 0.8` vs. `17.6%` Fi-NeMo filtered) and sharpening the 1-bp 28 bp peak-to-background SNR **`9.3–14.2×`** (`21.5×` / `32.6×` vs. `2.3×`).
-- **K562 hit-centered metaplots:** `17–21×` sharper 1-bp PRO-cap 5'-end TSS peak at `+28 bp` downstream of TATA, `4.3–4.9×` sharper spike at `0 bp` on CA-Inr, **`3.9–5.0×`** higher orthogonal K562 TBP ChIP-seq signal on TATA (`10.22` vs. `2.03` center FC), and **`4.2×`** higher YY1 ChIP-seq (`98.2` vs. `23.2`, exceeding matched top-`N` Fi-NeMo `94.4`).
-- **Count-head promoter TFs (`SP1`, `NFY`, `NRF1`, `CREB`, `ETS`, `YY1`; `n = 799` pairs):** `hmmmph` beats Fi-NeMo filtered on **798/799 (99.9%)** pairs in 1-bp PRO-cap TSS precision, wins **780/799 (97.6%)** at Fi-NeMo's matched top-`N` budget by `coef` (**147/147** on both `SP1` and `NFY`; `99.6%` by `corr`), achieves **`1.4–2.2×`** higher canonical TSS precision on method-exclusive calls across all 147 datasets, beats both Fi-NeMo filtered and matched top-`N` in K562 ChIP-seq on **6/6** count TFs (**`1.4–4.0×`** on exclusive calls), and cuts adjacent (`≤ 5 bp`) self-fragmentation **`1.7–4.8×`**.
+- **Canonical 28 bp `TATA → Inr` spacing (`89` datasets with `≥ 20` pairs within `80 bp`):** `adaptive` beats both Fi-NeMo filtered and `projected` `hmmmph` on **88/89 datasets (98.9%)**, raising mean canonical 25–35 bp spacing **`3.4–3.9×`** over Fi-NeMo filtered (`59.7%` default / `68.8%` at `P(any) >= 0.8` vs. `47.0%` / `55.8%` in `projected` mode and `17.6%` Fi-NeMo filtered) and sharpening the 1-bp `TATA → CA-Inr` 28 bp peak-to-background SNR **`13.0–19.8×`** (`29.9×` / `45.5×` vs. `2.3×`, with `65.4%` / `73.9%` canonical spacing).
+- **K562 hit-centered metaplots (`adaptive`):** `16.2–19.9×` sharper 1-bp PRO-cap 5'-end TSS peak at `+28 bp` downstream of TATA, `4.6–5.1×` on CA-Inr, and `14.5–16.2×` on TA-Inr, paired with **`4.9–5.8×`** higher orthogonal K562 TBP ChIP-seq signal on TATA (`10.05` / `11.82` vs. `2.03` center FC) and **`4.2–4.7×`** higher YY1 ChIP-seq (`94.8` / `106.0` vs. `22.7`, exceeding matched top-`N` Fi-NeMo `91.7`).
+- **Count-head promoter TFs (`SP1`, `NFY`, `NRF1`, `CREB`, `ETS`, `YY1`; `n = 799` pairs):** `adaptive` matches `projected` closely, beating Fi-NeMo filtered on **798/799 (99.9%)** pairs in both PRO-cap and GENCODE v49 TSS precision, winning **780/799 (97.6%)** at Fi-NeMo's matched top-`N` budget by `coef` (**785/799** vs. Fi-NeMo filtered), beating both Fi-NeMo filtered and matched top-`N` in K562 ChIP-seq on **6/6** count TFs, and achieving **`1.4–4.0×`** higher K562 ChIP-seq occupancy across all **8/8** tested profile and count TFs on method-exclusive calls.
+- **Self-fragmentation (`≤ 5 bp`) across all 10 elements:** even after Fi-NeMo's dedicated dedensification pipeline, TATA and Inr retain `25.7–35.8%` fragmentation (`27.7–49.4%` raw), whereas unsupervised `adaptive` `hmmmph` reduces fragmentation **`2.4–6.0×`** across every element.
 
-### Opt-In `--attr-mode adaptive` on Full K562 PRO-cap (`56,129` peaks, 4-channel `.npz`)
+### Pan-ENCODE 147 Head-to-Head: `--attr-mode adaptive` vs. `projected` vs. Fi-NeMo Filtered
 
-When 4-channel DeepLIFT/SHAP `.npz` inputs are available, opt-in `--attr-mode adaptive` (`--short-motif-max-len 5`) gives ultra-short initiator motifs (`CA-Inr`, `TA-Inr`) 4-channel hybrid counterfactual information while preserving crisp projected scoring on `TATA` and longer TFs:
+When 4-channel DeepLIFT/SHAP `.npz` inputs are available, opt-in `--attr-mode adaptive` (`--short-motif-max-len 5`) gives ultra-short initiator motifs (`CA-Inr`, `TA-Inr`) 4-channel hybrid counterfactual information while keeping longer motifs on `projected` scoring under a shared projected background:
 
-| Mode (K562 PRO-cap profile) | Wall Time | `TATA → Inr` `25–35 bp` (`pairs`) | `CA-Inr` 1-bp Prec. (`frag ≤ 5`) | `TA-Inr` 1-bp Prec. (`frag ≤ 5`) | `YY1` 1-bp Prec. (`frag ≤ 5`) |
-| --- | ---: | ---: | :---: | :---: | :---: |
-| Default (`--attr-mode projected`) | `9.0s` | `59.6%` (`654`) | `0.529` (`10.5%`) | `0.169` (`13.9%`) | `0.230` (`1.1%`) |
-| **Opt-in (`--attr-mode adaptive`, `L ≤ 5`)** | **`7.4s`** | **`66.0%`** (**`868`**, `+33%`) | **`0.571`** (**`6.5%`**) | **`0.431`** (**`2.8%`**, `80%↓` frag.) | `0.229` (`1.1%`) |
-| Matched top-`N` Fi-NeMo (`coef`) | — | — | `0.578` | `0.336` | `0.231` |
+| Element (`n` datasets) | Frag `≤ 5 bp` (Ad / Pr / FF) | 1-bp PRO-cap Prec. (Ad / Pr / FF) | `P(any) ≥ 0.8` (Ad / Pr) | GENCODE Prec. (Ad / Pr / FF) | Matched Top-`N` vs. `coef` (Ad wins) | Adaptive > Projected (PC / Frag) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`profile:TA-Inr`** (134) | **`5.5%`** / `19.1%` / `33.3%` | **`0.365`** / `0.201` / `0.037` | **`0.421`** / `0.226` | **`0.137`** / `0.087` / `0.010` | **`0.365` vs `0.322`** (**99/134**) | **128/134** / **126/134** |
+| **`profile:CA-Inr`** (147) | **`10.8%`** / `12.8%` / `25.7%` | **`0.515`** / `0.471` / `0.139` | **`0.556`** / `0.529` | **`0.172`** / `0.158` / `0.033` | **`0.515` vs `0.512`** (**81/147**) | **143/147** / **128/147** |
+| **`profile:TATA`** (89) | **`7.6%`** / `7.5%` / `35.8%` | **`0.311`** / `0.306` / `0.046` | **`0.349`** / `0.341` | **`0.094`** / `0.089` / `0.007` | `0.312` vs `0.349` (18/89) | 44/89 / 13/89 |
+| **`profile:YY1`** (95) | **`1.0%`** / `1.0%` / `4.3%` | `0.188` / **`0.197`** / `0.106` | `0.202` / **`0.210`** | `0.281` / `0.283` / `0.104` | `0.189` vs `0.207` (16/95) | 7/95 / 30/95 |
+| **`count:SP1`** (147) | **`10.8%`** / `10.8%` / `26.7%` | **`0.538`** / `0.538` / `0.379` | **`0.541`** / `0.541` | **`0.157`** / `0.156` / `0.101` | **`0.538` vs `0.508`** (**147/147**) | identical |
+| **`count:NRF1`** (147) | **`7.1%`** / `7.1%` / `23.7%` | **`0.535`** / `0.535` / `0.363` | **`0.548`** / `0.548` | **`0.223`** / `0.223` / `0.134` | **`0.535` vs `0.516`** (**144/147**) | identical |
+| **`count:CREB`** (146) | **`4.8%`** / `4.8%` / `18.0%` | **`0.439`** / `0.440` / `0.297` | **`0.441`** / `0.441` | **`0.111`** / `0.111` / `0.071` | **`0.439` vs `0.424`** (**141/146**) | identical |
+| **`count:ETS`** (147) | **`4.4%`** / `4.4%` / `14.2%` | **`0.219`** / `0.219` / `0.143` | **`0.220`** / `0.220` | **`0.075`** / `0.075` / `0.041` | **`0.219` vs `0.210`** (**145/147**) | identical |
+| **`count:NFY`** (147) | **`1.6%`** / `1.3%` / `4.3%` | **`0.542`** / `0.546` / `0.334` | **`0.543`** / `0.548` | **`0.168`** / `0.171` / `0.087` | **`0.542` vs `0.502`** (**147/147**) | `-0.004` |
+| **`count:YY1`** (65) | **`0.7%`** / `0.7%` / `2.1%` | **`0.149`** / `0.149` / `0.096` | **`0.160`** / `0.160` | **`0.155`** / `0.155` / `0.077` | **`0.149` vs `0.143`** (**56/65**) | identical |
 
-On K562 PRO-cap count (where motifs exceed 5 bp), `--attr-mode adaptive` matches `projected` (`Δ < 0.001` across all 6 count TFs).
+*(Ad = `adaptive`, Pr = `projected`, FF = Fi-NeMo filtered; total matched top-`N` wins rise from `820/1,264` [`64.9%`] in `projected` to **`994/1,264` [`78.6%`]** in `adaptive`.)*
 
 ---
 

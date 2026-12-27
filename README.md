@@ -38,7 +38,7 @@ Standard `pip` is also supported (`pip install hmmmph`). For editable/developmen
 
 ### 1. Call motif instances (`hmmmph annotate`)
 
-Recommended configurations validated across 147 ENCODE PRO-cap datasets (94 biosamples, 17.25M windows) and 16 ENCODE GRAMMAR ChromBPNet/BPNet models across 5 Tier-1 cell lines (2.31M peaks, 285 orthogonal TF ChIP-seq pairs; see [docs/benchmarks.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/benchmarks.md)):
+Recommended configurations validated across 147 ENCODE PRO-cap datasets (94 biosamples, 17.25M windows; `--attr-mode adaptive` sharpens 28 bp `TATA → CA-Inr` SNR **13.0–19.8×** over Fi-NeMo filtered on 88/89 datasets and cuts self-fragmentation **2.4–6.0×**) and 16 ENCODE GRAMMAR ChromBPNet/BPNet models across 5 Tier-1 cell lines (2.31M peaks, 285 orthogonal TF ChIP-seq pairs; see [docs/benchmarks.md](https://github.com/Danko-Lab/hmmmph/blob/main/docs/benchmarks.md)):
 
 ```bash
 # Default (Viterbi + exact Forward-Backward posteriors) from .npz attributions + OHE
