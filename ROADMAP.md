@@ -41,6 +41,8 @@ This document outlines planned and likely future additions to **hmmmph**. Items 
 ---
 
 ## Near-Term (`v0.4+`)
+- **Subwindow-IC motif QC for composite & gapped TF-MoDISco patterns**
+  - Replace or augment full-span mean information content (`--min-ic 0.4`) with max-subwindow / core-window IC (e.g., peak 6 bp subwindow IC) so genuine composite or gapped patterns (such as 31–32 bp TATA+GC-flank/Inr PRO-cap composites whose low-IC spacer pulls full-span mean IC down to `0.28–0.31 bits/bp`) pass QC while genuinely diffuse GC noise is still rejected.
 - **Broader assay & model coverage**
   - Extend cross-assay and orthogonal biological validation to additional architectures and modalities beyond PRO-cap, ATAC-seq, DNase-seq, and TF ChIP-seq — including ProCapNet, ReporterNet, Cherimoya, ChIP-nexus, and RNA-binding / splicing models.
 - **Python 3.15 support**
